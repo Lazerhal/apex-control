@@ -4,18 +4,19 @@ import os
 import re
 import unicodedata
 import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from email.header import decode_header, make_header
 from email.utils import parseaddr, parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from telegram import Update
-from telegram.error import RetryAfter, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, TypeHandler,
     ContextTypes, filters
 )
 from src import approval_rules, log_safety
-from src.telegram_bot import plain, sending
+from src.telegram_bot import intake, plain, sending
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 from src.grok_rules import MAX_DECIDED, LessonRefProblem, lesson_ids
@@ -68,7 +69,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/decide <KEY> <what> because <why> — log a decision (without a text: the ones that stand)\n"
         "/summary <KEY> — last handoff, documents score and open tasks\n"
         "/missing <KEY> — what the project's documents still lack\n"
-        "/idea <title> | <description> — log an idea\n"
+        "/idea <your idea> — log an idea; I ask about what it leaves out\n"
+        "/idea <ref> — what is known of an idea; /idea <ref> ask goes on with the questions\n"
         "/build — the ideas; /build <ref> drafts a build spec for one (you approve it first)\n"
         "/recommend [KEY] — open findings; /recommend <ref> <status> marks one\n"
         "/weekly review — the last weekly review Oracle wrote\n"
@@ -372,26 +374,269 @@ async def cmd_costs(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @owner_only
 async def cmd_idea(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = " ".join(context.args) if context.args else ""
-    if "|" not in text:
-        await update.effective_message.reply_text(
-            "Usage: /idea <title> | <description>\n"
-            "Example: /idea New tool | A calculator for X"
-        )
-        return
-    if is_edit(update):
-        await update.effective_message.reply_text(NOT_ADDED_AGAIN)
-        return
-    parts = text.split("|", 1)
-    title = parts[0].strip()
-    description = parts[1].strip()
+    """A new idea, kept word for word, or /idea <ref> [ask|stop|<word> <text>] for one that is
+    there (src/idea_intake.py)."""
+    message = update.effective_message
+    # The whole message, not context.args: the idea keeps its line breaks
+    text = (message.text or "").split(maxsplit=1)[1:]
+    text = text[0].strip() if text else ""
     try:
-        idea = await api_json("POST", "/api/ideas", "log the idea", json={
-            "title": title, "raw_description": description, "source": "telegram"})
-        reply = f"Idea logged\nTitle: {idea['title']}\nStatus: {idea['status']}"
+        reply = await known_idea(update, text)
+        if reply is None and (parts := plain.idea_parts(text)) is None:
+            reply = intake.USAGE
+        elif reply is None:
+            reply = NOT_ADDED_AGAIN if is_edit(update) else await new_idea(*parts)
     except ApiProblem as e:
         reply = str(e)
-    await update.effective_message.reply_text(reply)
+    for piece in split_message(reply):
+        await message.reply_text(piece, disable_web_page_preview=True)
+
+
+async def new_idea(title: str, description: str) -> str:
+    idea = await api_json("POST", "/api/ideas", "log the idea", json={
+        "title": title, "raw_description": description, "source": "telegram", "ask": True})
+    intake_wake.set()
+    return (f"Idea logged ({short_ref(idea['id'])})\nTitle: {idea['title']}\n\n"
+            "I read it on this PC now, then ask about what it leaves out, one question at a time.")
+
+
+async def known_idea(update: Update, text: str) -> str | None:
+    """The reply to /idea <ref> ..., or None when the text is a new idea. A first word such as
+    "facade" reads as a ref too: it is one only if an idea has it, the next word goes with a ref, and
+    there is no bar, which makes it a title.
+    With a digit in it, it is no word: then a slip is said to be one, and never logged as an idea."""
+    global asked_about_idea
+    words = text.split(maxsplit=2)
+    if not words or not intake.REF.fullmatch(words[0].lower()):
+        return None
+    action = words[1].lower().rstrip(":,") if len(words) > 1 else None
+    is_word = not any(map(str.isdigit, words[0]))
+    if is_word and ("|" in text or action not in (None, intake.ASK, intake.STOP, *intake.WORDS)):
+        return None
+    try:
+        idea = by_ref(await api_json("GET", "/api/ideas", "fetch the ideas"), words[0], "idea")
+    except NoSuchRef:
+        if action is None or intake.names_an_idea(text) and not is_word:
+            raise
+        return None
+    ref, path = short_ref(idea["id"]), f"/api/ideas/{idea['id']}/intake"
+    if action is None:
+        return intake.idea_text(idea, ref)
+    if action not in (intake.ASK, intake.STOP, *intake.WORDS):
+        return (f"{words[0]} is the idea {one_line(idea['title'])}, and I don't know "
+                f"\"{one_line(action, 40)}\". Nothing was changed.\n\n{intake.USAGE}")
+    if (action in intake.WORDS) != (len(words) == 3):
+        return intake.USAGE
+    if is_edit(update):
+        return NOT_ADDED_AGAIN
+    title = one_line(idea["title"])
+    if action == intake.ASK:
+        now = await api_json("POST", f"{path}/ask", "ask about the idea", check_first="")
+        reply = f"I go on with the questions about {title}."
+    elif action == intake.STOP:
+        now = await api_json("POST", f"{path}/stop", "stop the questions", check_first="")
+        reply = f"OK, no more questions about {title}."
+    else:
+        done = await api_json("POST", f"{path}/field", "keep that", check_first="",
+                              json={"field": intake.WORDS[action], "value": words[2],
+                                    "message": message_id_of(update.effective_message)})
+        now = done["intake"]
+        label = next(f["label"] for f in now["fields"] if f["word"] == action)
+        reply = f"Kept for {title}. {label}: {words[2]}" + was_text(done["was"])
+    if asked_about_idea and asked_about_idea.idea_id == idea["id"] and not now["question"]:
+        asked_about_idea = None  # its questions are over: what he says next is no lost answer
+    intake_wake.set()
+    return reply
+
+
+def message_id_of(message) -> int | None:
+    found = getattr(message, "message_id", None)
+    return found if isinstance(found, int) else None
+
+
+def was_text(was: str | None) -> str:
+    return f"\n\nIt was: {was}" if was else ""
+
+
+# Set when Austin may have something to ask or tell about an idea, so intake_watch looks at once
+intake_wake = asyncio.Event()
+INTAKE_POLL_SECONDS = 15
+# The API's worst case for reading an idea: the wait for the GPU, then the model's own limit
+INTAKE_READ_TIMEOUT = 270
+INTAKE_READ_AGAIN_SECONDS = 60  # after a read the API gave no answer for
+INTAKE_HINT_SECONDS = 15 * 60
+# After a send whose answer was lost, the wait before the next one: it may have arrived, so it is
+# repeated seldom, but a question that never came would leave the idea waiting for good
+INTAKE_SEND_AGAIN_SECONDS = (60, 600, 3600)
+
+
+@dataclass(frozen=True)
+class AskedAbout:
+    at: float  # _monotonic
+    idea_id: str
+    title: str
+    message: int | None  # the question's id in Telegram, where ids only go up
+
+
+# Austin's last question about an idea, while nothing he sent since answered it or got the hint
+asked_about_idea: AskedAbout | None = None
+
+
+async def intake_reply(message, text: str) -> bool:
+    """Whether the message was a reply to one of Austin's questions about an idea, and then kept
+    (or refused, with why). Only a Telegram reply to the question counts, so no other message is
+    ever taken for an answer."""
+    global asked_about_idea, last_command_id
+    if (question := intake.question_replied_to(message)) is None:
+        return False
+    # Like a command, it means the owner moved on: a yes after it runs nothing asked before
+    sent_in = message_id_of(message)
+    if sent_in is not None and (last_command_id is None or sent_in > last_command_id):
+        last_command_id = sent_in
+    asked_about_idea = None
+    ref, number = question
+    try:
+        done = await api_json("POST", "/api/ideas/intake/reply", "keep that answer",
+                              check_first=" Reply to the question once more.",
+                              json={"ref": ref, "number": number, "text": text,
+                                    "message": sent_in})
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return True
+    label = done["label"]
+    reply = {"changed": f"Kept. {label}: {one_line(text, intake.ANSWER_SHOWN)}" + was_text(done["was"]),
+             "older": f"You sent something newer about this ({label.lower()}), so I kept that.",
+             "unchanged": f"Nothing to change: that question ({label.lower()}) is over already."
+             }.get(done["what"])
+    if done["last"]:
+        reply = "That was the last question. I put it together now."
+    if reply:  # else the next question, or the summary, is the answer
+        for piece in split_message(reply):
+            await message.reply_text(piece, disable_web_page_preview=True)
+    intake_wake.set()
+    return True
+
+
+async def intake_hint(message, text: str) -> None:
+    """Says once that an answer has to be a reply, when what looks like one came as an ordinary
+    message soon after a question. The message itself goes where it always goes."""
+    global asked_about_idea
+    if asked_about_idea is None or text.rstrip().endswith("?"):
+        return
+    if getattr(message, "reply_to_message", None) is not None:
+        return  # a reply to something else, so he knows how
+    sent_in = message_id_of(message)
+    if None not in (sent_in, asked_about_idea.message) and sent_in < asked_about_idea.message:
+        return  # sent before the question, and waited for Hermes: no answer to it
+    asked, asked_about_idea = asked_about_idea, None
+    if _monotonic() - asked.at < INTAKE_HINT_SECONDS:
+        await message.reply_text(
+            f"This goes to Hermes. If it was your answer about {one_line(asked.title)}, reply to my "
+            "question's message with it: only then do I keep it.")
+
+
+class IntakeWatch:
+    """What intake_watch keeps between looks. The questions themselves are the API's to keep."""
+
+    def __init__(self):
+        self.reading: asyncio.Task | None = None  # one idea is read at a time
+        self.read_after: dict[str, float] = {}    # by idea: no read until then (_monotonic)
+        # Sent, but the API did not record it yet: never sent again by this process
+        # (the idea's id, "number" or "round", which one)
+        self.unrecorded: set[tuple[str, str, int]] = set()
+        # Sends whose answer was lost: how many, and no other until then (_monotonic)
+        self.unconfirmed: dict[tuple[str, str, int], tuple[int, float]] = {}
+        # What Telegram won't take, whatever it is about them: /idea <ref> still shows it
+        self.refused: set[tuple[str, str, int]] = set()
+
+
+async def intake_once(bot, watch: IntakeWatch) -> None:
+    """Does what is due for each idea: has it read, sends its question or its summary."""
+    global asked_about_idea
+    for key in list(watch.unrecorded):
+        await intake_sent(watch, key)
+    for item in await api_json("GET", "/api/ideas/intake/due", "look at the ideas"):
+        if item["what"] == "read":
+            if ((watch.reading is None or watch.reading.done())
+                    and _monotonic() >= watch.read_after.get(item["idea_id"], 0)):
+                # Apart, so that a read of some minutes holds up no other idea's questions
+                watch.reading = asyncio.create_task(intake_read(watch, item["idea_id"]))
+            continue
+        asks = item["what"] == "question"
+        key = ((item["idea_id"], "number", item["intake"]["question"]["number"]) if asks
+               else (item["idea_id"], "round", item["round"]))
+        lost, not_before = watch.unconfirmed.get(key, (0, 0))
+        if key in watch.unrecorded or key in watch.refused or lost and _monotonic() < not_before:
+            continue
+        text = intake.question_text(item) if asks else intake.summary_text(item)
+        try:
+            for piece in split_message(text):
+                sent = await bot.send_message(chat_id=OWNER_ID, text=piece,
+                                              disable_web_page_preview=True)
+        except BadRequest as e:
+            logger.error("Idea %s: Telegram refused the %s (%s)", item["ref"], item["what"], e)
+            watch.refused.add(key)
+            continue
+        except TelegramError as e:  # not reachable: tried again on the next look
+            logger.warning("Idea %s: %s not sent (%s)", item["ref"], item["what"], type(e).__name__)
+            if sending.may_have_arrived(e):
+                waits = INTAKE_SEND_AGAIN_SECONDS
+                watch.unconfirmed[key] = (lost + 1, _monotonic() + waits[min(lost, len(waits) - 1)])
+            return
+        watch.unconfirmed.pop(key, None)
+        watch.unrecorded.add(key)
+        if asks:
+            asked_about_idea = AskedAbout(_monotonic(), item["idea_id"], item["title"],
+                                          message_id_of(sent))
+        await intake_sent(watch, key)
+
+
+async def intake_sent(watch: IntakeWatch, key: tuple[str, str, int]) -> None:
+    """Has the API record that it went out, or leaves it for the next look."""
+    idea_id, what, which = key
+    try:
+        await api_json("POST", f"/api/ideas/{idea_id}/intake/sent", "record the question",
+                       json={what: which})
+    except ApiProblem as e:
+        if "(404)" not in str(e):  # a deleted idea is asked about no more
+            return
+    watch.unrecorded.discard(key)
+
+
+async def intake_read(watch: IntakeWatch, idea_id: str) -> None:
+    import httpx
+    try:
+        async with httpx.AsyncClient() as client:
+            res = await client.post(f"{API_URL}/api/ideas/{idea_id}/intake/read",
+                                    headers=_api_headers(), timeout=INTAKE_READ_TIMEOUT)
+        # 404 or 409: deleted, or stopped meanwhile, so there is nothing to try again
+        failed = res.status_code >= 400 and res.status_code not in (404, 409) and res.status_code
+    except Exception as e:
+        failed = type(e).__name__
+    if failed:
+        logger.warning("Idea intake: no reading (%s); trying again later", failed)
+        watch.read_after[idea_id] = _monotonic() + INTAKE_READ_AGAIN_SECONDS
+    else:
+        watch.read_after.pop(idea_id, None)
+        intake_wake.set()
+
+
+async def intake_watch(bot, interval: float = INTAKE_POLL_SECONDS):
+    watch = IntakeWatch()
+    try:
+        while True:
+            intake_wake.clear()
+            try:
+                await intake_once(bot, watch)
+            except Exception as e:
+                logger.warning("Idea intake: poll failed (%s)", type(e).__name__)
+            try:
+                await asyncio.wait_for(intake_wake.wait(), interval)
+            except TimeoutError:
+                pass
+    finally:
+        if watch.reading:
+            watch.reading.cancel()
 
 
 # ── Forge ─────────────────────────────────────────────────────────
@@ -699,11 +944,12 @@ async def stop_forge_watch(app: Application):
 
 
 async def start_background(app: Application):
-    """The Forge, approval and Grok lesson notices, and the morning brief if MORNING_BRIEF_TIME is
-    set."""
+    """The Forge, approval and Grok lesson notices, the questions about new ideas, and the morning
+    brief if MORNING_BRIEF_TIME is set."""
     await start_forge_watch(app)
     app.bot_data["approval_watch"] = asyncio.create_task(approval_watch(app.bot))
     app.bot_data["lesson_watch"] = asyncio.create_task(lesson_watch(app.bot))
+    app.bot_data["intake_watch"] = asyncio.create_task(intake_watch(app.bot))
     if settings.morning_brief_time:
         app.bot_data["morning_brief"] = asyncio.create_task(
             morning_brief_loop(app.bot, settings.morning_brief_time))
@@ -718,7 +964,7 @@ async def stop_background(app: Application):
             await task
         except asyncio.CancelledError:
             pass
-    for name in ("lesson_watch", "morning_brief"):
+    for name in ("lesson_watch", "intake_watch", "morning_brief"):
         if task := app.bot_data.get(name):
             task.cancel()
             try:  # it ends before the bot it sends with is closed
@@ -1636,8 +1882,12 @@ class ApiProblem(Exception):
     """The API did not do what was asked; the text is for the owner."""
 
 
+class NoSuchRef(ApiProblem):
+    """Nothing has the ref that was given."""
+
+
 async def api_json(method: str, path: str, what: str, owner: bool = False,
-                   check_first: str | None = None, **kwargs):
+                   check_first: str | None = None, timeout: float = 10, **kwargs):
     """The API's answer as data. `what` says in the error what did not work: "add the note".
     owner: the call passes on a message from the owner (an approval decision), so it says who
     sent it; only owner_only handlers may set it."""
@@ -1656,7 +1906,7 @@ async def api_json(method: str, path: str, what: str, owner: bool = False,
     try:
         async with httpx.AsyncClient() as client:
             res = await client.request(method, f"{API_URL}{path}", headers=headers,
-                                       timeout=10, **kwargs)
+                                       timeout=timeout, **kwargs)
     except Exception as e:
         logger.error("Could not %s: %s", what, type(e).__name__)
         raise ApiProblem("Could not reach the APEX API." + check_first) from None
@@ -1976,13 +2226,16 @@ BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
                "/build <ref> approve <version> — the spec is good to build from\n"
                "/build <ref> redo <what to change> — another draft with that changed; without a "
                "change, a new one from the idea as it is now\n"
-               "/build <ref> v1 — an earlier version")
+               "/build <ref> v1 — an earlier version\n"
+               "/build <ref> repo — a repo and project from the approved spec (you approve it first). "
+               "To choose: /build <ref> repo key=ABC name=My tool type=saas folder=my-tool\n"
+               "/build <ref> repo github — put that repo on GitHub, private (you approve it first)")
 IDEAS_SHOWN = 10
 REF_MIN_CHARS = 4
 WITH_SPEC = ("spec_ready", "spec_approved")  # src/idea_spec.py
+CLOSED = intake.MOVED_ON  # their spec is only there to read
 SPEC_COMMENT_MAX = 2_000  # the API's limit (MAX_COMMENT_CHARS there)
-SCAFFOLD_LATER = ("Scaffolding a repo from the spec (L3, with a confirm code) comes with the idea "
-                  "pipeline in Stage 6.")
+REPO_OPTION = re.compile(r"(?:^|\s)(name|key|type|folder)\s*=", re.IGNORECASE)
 
 
 def short_ref(item_id: str) -> str:
@@ -1999,7 +2252,7 @@ def by_ref(items: list[dict], ref: str, what: str) -> dict:
                          f"in the list (at least {REF_MIN_CHARS}).")
     found = [item for item in items if str(item["id"]).replace("-", "").startswith(wanted)]
     if not found:
-        raise ApiProblem(f"No {what} {wanted}.")
+        raise NoSuchRef(f"No {what} {wanted}.")
     if len(found) > 1:
         raise ApiProblem(f"More than one {what} starts with {wanted}: give more of its id.")
     return found[0]
@@ -2149,7 +2402,7 @@ async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def idea_list(ideas: list[dict]) -> str:
     if not ideas:
-        return "No ideas yet. Log one with /idea <title> | <description>"
+        return "No ideas yet. Log one with /idea <your idea>"
     lines = [f"Ideas ({len(ideas)}), newest first:"]
     for idea in ideas[:IDEAS_SHOWN]:
         score = f", {idea['score_total']}/100" if idea.get("score_total") is not None else ""
@@ -2158,8 +2411,13 @@ def idea_list(ideas: list[dict]) -> str:
         lines.append(f"{short_ref(idea['id'])} [{idea['status']}{score}] {one_line(idea['title'])}")
     if len(ideas) > IDEAS_SHOWN:
         lines.append(f"… and {len(ideas) - IDEAS_SHOWN} more on the Ideas page")
-    lines.append("\n/build <ref> drafts a build spec for one (you approve it first)")
+    lines.append("\n/idea <ref> shows what is known of one\n"
+                 "/build <ref> drafts a build spec for one (you approve it first)")
     return "\n".join(lines)
+
+
+def repo_next(ref: str) -> str:
+    return f"Its repo and project: /build {ref} repo shows what would be made, and asks for your OK."
 
 
 def spec_text(idea: dict, spec: dict) -> str:
@@ -2170,11 +2428,14 @@ def spec_text(idea: dict, spec: dict) -> str:
     if now["comment"]:
         lines.append(f"You asked for: {one_line(now['comment'])}")
     lines += ["", now["text"].strip(), ""]
+    if spec["closed"]:
+        lines.append(f"The idea is {spec['idea_status']}, so its spec is only there to read.")
+        return "\n".join(lines)
     if spec["missing"]:
         lines.append(f"Nothing under: {', '.join(spec['missing'])}. Fill that in on the Ideas page, "
                      "or ask for another draft.")
     if spec["state"] == "approved":
-        lines.append(f"You approved this version. {SCAFFOLD_LATER}")
+        lines.append(f"You approved this version. {repo_next(ref)}")
     elif not spec["missing"]:
         lines.append(f"Good to build from? /build {ref} approve {now['number']}")
     if req := spec["request"]:
@@ -2204,8 +2465,64 @@ def filed_text(filed: dict, what: str, ref: str) -> str:
             "the local model on this PC then drafts it, and I tell you when it's ready.")
 
 
+def repo_options(rest: str) -> dict:
+    """key=ABC name=My tool: a value goes on until the next of the four words."""
+    parts = REPO_OPTION.split(rest)
+    names = [name.lower() for name in parts[1::2]]
+    if parts[0].strip() or len(names) != len(set(names)):
+        raise ApiProblem(BUILD_USAGE)
+    return dict(zip(names, (value.strip() for value in parts[2::2])))
+
+
+def made_text(idea: dict, repo: dict) -> str:
+    """Where an idea that became a project stands."""
+    project, ref = repo["project"], repo["idea_ref"]
+    if project is None:
+        return f"{one_line(idea['title'])} ({ref}) became a project that is deleted now."
+    lines = [f"{one_line(idea['title'])} ({ref}) is a project: {project['key']}, {one_line(project['name'])}"]
+    if project["local_path"]:
+        lines.append(f"Folder: {project['local_path']}")
+    if project["github_repo"]:
+        lines.append(f"GitHub: {project['github_repo']}")
+    elif req := repo["request"]:
+        lines.append(f"GitHub: {req['key']} " + ("starts within a minute, or after /resume" if req["approved"]
+                                               else f"waits for your OK, /approve {req['key']}"))
+    else:
+        lines.append(f"GitHub: not there. /build {ref} repo github asks to put it there, private")
+    return "\n".join(lines)
+
+
+def repo_filed(filed: dict, description: str) -> str:
+    """What the request would make, and how to say yes."""
+    key = filed["key"]
+    if filed["level"] == "L1":
+        return (f"{key} filed, but idea.scaffold is at L1 (suggest only) after a failure or a correction, so "
+                "APEX won't do it. /promote idea.scaffold moves it back to L3; then ask again.")
+    return (f"{description}\n\n{key} filed ({filed['level']}). Approve it with /approve {key}, then "
+            f"/confirm {key} <code> within 60 seconds. It starts within a minute of that, or after /resume while "
+            "APEX is paused, and I tell you when it is done.")
+
+
+async def repo_step(idea: dict, rest: str) -> str:
+    """/build <ref> repo: files the request for the repo and project, or for GitHub, and shows it."""
+    path = f"/api/ideas/{idea['id']}/repo"
+    if rest.lower() == "github":
+        filed = await api_json("POST", f"{path}/github", "ask for GitHub", owner=True,
+                               timeout=60)  # every file in its history is looked through first
+    else:
+        filed = await api_json("POST", path, "ask for the repo", owner=True, json=repo_options(rest),
+                               timeout=60)  # every file of the template is read first
+    if filed["level"] == "L1":
+        return repo_filed(filed, "")
+    try:
+        req = await api_json("GET", f"/api/approvals/{filed['key']}", "fetch the request")
+    except ApiProblem as e:
+        return repo_filed(filed, f"{e} But the request is there. Read what it would make on the Approvals page.")
+    return repo_filed(filed, req["description"])
+
+
 async def spec_step(idea: dict, step: str, rest: str) -> str:
-    """/build <ref> approve, redo or v<number>: the answer for Hunter."""
+    """/build <ref> approve, redo, repo or v<number>: the answer for Hunter."""
     path, ref = f"/api/ideas/{idea['id']}/spec", short_ref(idea["id"])
     if re.fullmatch(r"v\d{1,6}", step) and not rest:
         old = await api_json("GET", f"{path}/versions/{int(step[1:])}", "fetch that version")
@@ -2224,7 +2541,9 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
                        check_first=f" /build {ref} shows whether it is approved.",
                        json={"version": number})
         return (f"Approved: version {number} of the spec for "
-                f"{one_line(idea['title'])}.\n{SCAFFOLD_LATER}")
+                f"{one_line(idea['title'])}.\n{repo_next(ref)}")
+    if step == "repo":
+        return await repo_step(idea, rest)
     if step == "redo":
         if len(rest) > SPEC_COMMENT_MAX:
             raise ApiProblem(f"That is {len(rest):,} characters: keep what to change to "
@@ -2246,8 +2565,9 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
 
 @owner_only
 async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """The idea pipeline's first step: a build spec (idea.to_spec, L2) and Hunter's approval of it,
-    see src/idea_build.py and src/idea_spec.py."""
+    """The idea pipeline from an idea to a repo: a build spec (idea.to_spec, L2) and Hunter's approval of
+    it, see src/idea_build.py and src/idea_spec.py, then its repo and project (idea.scaffold, L3), see
+    src/scaffold.py."""
     message = update.effective_message
     # What to change keeps its line breaks
     words = (message.text or "").split(None, 3)
@@ -2258,9 +2578,14 @@ async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             idea = by_ref(ideas, words[1], "idea")
             ref, spec = short_ref(idea["id"]), None
-            if idea["status"] in WITH_SPEC and len(words) == 2:
+            if idea["status"] in (*WITH_SPEC, *CLOSED) and len(words) == 2:
                 spec = await api_json("GET", f"/api/ideas/{idea['id']}/spec", "fetch the spec")
-            if spec and spec["now"]:
+            if spec and idea["status"] == "promoted":
+                reply = made_text(idea, await api_json("GET", f"/api/ideas/{idea['id']}/repo",
+                                                       "fetch its repo"))
+                if spec["now"]:
+                    reply += f"\nIts spec: /build {ref} v{spec['now']['number']}"
+            elif spec and spec["now"]:
                 reply = spec_text(idea, spec)
             elif is_edit(update) and not (len(words) == 3 and re.fullmatch(r"[vV]\d+", words[2])):
                 reply = NOT_ADDED_AGAIN
@@ -2711,10 +3036,11 @@ async def ask_hermes(update: Update, text: str):
 
 @owner_only
 async def chat_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """A message that is not a command: a plain-language request (src/telegram_bot/plain.py), the
-    owner's yes or no to one, or a message for Hermes."""
+    """A message that is not a command: an answer to a question about an idea (a reply to it), a
+    plain-language request (src/telegram_bot/plain.py), the owner's yes or no to one, or a message
+    for Hermes."""
     _, text = split_invisible_prefix(update.effective_message.text or "")
-    if not text:
+    if not text or await intake_reply(update.effective_message, text):
         return
     async with hermes_turn:  # in the order they came in
         handled, command = await answer_pending(update, text)
@@ -2963,7 +3289,12 @@ async def handle_plain(update: Update, text: str) -> str | None:
         if (found is None and settings.plain_language_model
                 and plain.looks_like_request(text, keys, aliases)):
             found = await ask_model(plain.with_keys(text, aliases), keys)
+            if found is not None and found.command.startswith("/idea "):
+                # The idea in the owner's words, never in the model's
+                command = plain.idea_command(text.strip())
+                found = command and plain.Understood(plain.ASK, command)
     if found is None:
+        await intake_hint(message, text)
         await ask_hermes(update, text)
     elif found.kind == plain.RUN:
         await message.reply_text(f"→ {found.command}")
@@ -3005,6 +3336,10 @@ async def voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not text:
         await message.reply_text("I couldn't make out any words in that memo.")
+        return
+    if intake.question_replied_to(message):
+        await message.reply_text(f"Heard: {one_line(text, HEARD_CHARS)}")
+        await intake_reply(message, text)
         return
     async with hermes_turn:
         await message.reply_text(f"Heard: {one_line(text, HEARD_CHARS)}")

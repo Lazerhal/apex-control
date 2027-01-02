@@ -5,6 +5,7 @@ from datetime import date, datetime
 from src.db.models import ProjectStage, ProjectType
 from src.approval_rules import (LEVELS as APPROVAL_LEVELS, OUTCOMES as APPROVAL_OUTCOMES,
                                 STATUSES as APPROVAL_STATUSES, TYPE_PATTERN as APPROVAL_TYPE_PATTERN)
+from src import idea_intake
 from src.forge_rules import CR_MODELS, CR_STATUSES, MODULES, PROJECT_KEY_PATTERN
 from src.machine.sensors import (MAX_SENSOR_CHARS as MACHINE_MAX_SENSOR_CHARS,
                                  SENSOR_PATTERN as MACHINE_SENSOR_PATTERN)
@@ -531,6 +532,50 @@ class IdeaCreate(RequestModel):
     title: str = Field(max_length=120)
     raw_description: str
     source: str = Field(default="dashboard", max_length=50)
+    # Have Austin ask about what the idea leaves out (src/idea_intake.py)
+    ask: bool = False
+
+class IntakeField(BaseModel):
+    name: str
+    word: str  # what /idea <ref> calls it
+    label: str
+    value: Optional[str]
+    # said: Hunter's own words. guess: the local model's. null: nothing yet
+    source: Optional[Literal["said", "guess"]]
+
+class IntakeQuestion(BaseModel):
+    number: int
+    total: int
+    text: str
+
+class IdeaIntake(BaseModel):
+    """What is known of an idea, field by field (src/idea_intake.py)."""
+    status: Literal["to_read", "asking", "to_finish", "done"]
+    stopped: bool
+    asked: bool  # whether there were questions at all: not when fields were only set by hand
+    fields: list[IntakeField]
+    question: Optional[IntakeQuestion]
+
+class IntakeDue(BaseModel):
+    what: Literal["read", "question", "summary"]
+    idea_id: uuid.UUID
+    ref: str
+    title: str
+    intake: IdeaIntake
+    round: Optional[int]  # of a summary
+    has_spec: bool  # the build spec was drafted already, so it knows nothing of what he says now
+
+class IntakeReplied(BaseModel):
+    ref: str
+    title: str
+    what: Literal["answered", "changed", "skipped", "stopped", "unchanged", "older"]
+    label: str
+    was: Optional[str]
+    last: bool
+
+class IntakeSet(BaseModel):
+    intake: IdeaIntake
+    was: Optional[str]
 
 class IdeaResponse(BaseModel):
     id: uuid.UUID
@@ -541,6 +586,9 @@ class IdeaResponse(BaseModel):
     status: str
     source: str
     created_at: datetime
+    # null for an idea that was never read or asked about
+    intake: Annotated[Optional[IdeaIntake], BeforeValidator(idea_intake.view)] = Field(
+        default=None, validation_alias="clarification_state")
     class Config:
         from_attributes = True
 

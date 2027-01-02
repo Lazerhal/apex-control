@@ -12,8 +12,8 @@ for another draft, with a comment on what should change. That is a new idea.to_s
 type's level (L2), and the version it starts from stays among the earlier ones. It ends when he changes
 or approves the spec himself meanwhile: his own word wins.
 
-The steps after it (spec -> scaffolded repo, idea.scaffold, L3) come with the idea pipeline in
-Stage 6 of the master plan and start from idea_spec.approved(); /build says so for an approved spec.
+The step after it (spec -> scaffolded repo, idea.scaffold, L3) is in src/scaffold.py and starts from
+idea_spec.approved().
 
 While APEX is paused (/pause) no spec is drafted: the approved requests wait for /resume. While
 the GPU is held (/gpu gaming or using) they wait too, and that round stops. A request the model
@@ -319,6 +319,7 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
         title, comment = idea.title, action.get("comment")
         system, user = idea_spec.prompt(idea, comment)
         before = idea.structured_description if comment else None
+        answers = idea_spec.answers(idea)
         await db.commit()  # no lock held while the model works
     try:
         answer = await model.complete(system, user, task_type="idea.spec", sensitive=True, whole=True)
@@ -368,11 +369,14 @@ async def draft_one(request_id: uuid.UUID, session_factory, model) -> str:
             await _end(db, req, "failed", f"{name}: no spec kept, {why}.", counts=False)
             return why
         number = idea_spec.keep(idea, spec[:MAX_SPEC_CHARS], idea_spec.MODEL, comment).number
+        missed = idea_spec.answers(idea) != answers
         await approvals.record_outcome(db, req, "ok", "idea-specs")
     await _tell(f"Spec ready for the idea {ref(idea_id)}{f', version {number}' if number > 1 else ''}: "
                 f"{title[:100]}\n"
                 + (f"Nothing under {idea_spec.listed(absent)}: the local model left that out.\n"
                    if absent else "")
+                + (f"What you said about the idea while it was drafted is not in it: /build {ref(idea_id)} "
+                   "redo drafts it again with that.\n" if missed else "")
                 + f"/build {ref(idea_id)} shows it, to approve or change.")
     try:
         await emit("idea.spec_ready", "api", module="core",

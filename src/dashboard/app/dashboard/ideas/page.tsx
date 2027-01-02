@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, apiFetch } from '@/lib/api';
 import {
   type Idea,
+  type IdeaIntake,
   type SortMode,
   TITLE_MAX,
   ago,
@@ -12,11 +13,13 @@ import {
   filterIdeas,
   ideaFormError,
   ideaPayload,
+  intakeState,
   saveError,
   sortIdeas,
   statusOptions,
 } from '@/lib/ideas';
 import { type IdeaScore, scoreOrder } from '@/lib/idea-score';
+import RepoSection from './repo-section';
 import ScoreSection from './score-section';
 import SpecSection from './spec-section';
 
@@ -60,6 +63,23 @@ const smallButton = {
   background: 'transparent', color: 'var(--text-secondary)', fontSize: '12px', cursor: 'pointer',
   flexShrink: 0,
 } as const;
+
+function Intake({ id, status, intake }: { id: string; status: string; intake: IdeaIntake }) {
+  return (
+    <div style={{ borderTop: '1px solid var(--border)', paddingTop: '10px', marginBottom: '10px' }}>
+      {intake.fields.filter(f => f.value).map(f => (
+        <div key={f.name} style={{ fontSize: '12px', marginBottom: '8px' }}>
+          <div style={{ color: 'var(--text-muted)', marginBottom: '2px' }}>
+            {f.label}
+            {f.source === 'guess' && <span style={{ color: '#F59E0B', fontFamily: 'var(--mono)' }}> · the model’s guess</span>}
+          </div>
+          <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: f.source === 'guess' ? 'var(--text-secondary)' : 'var(--text-primary)', fontStyle: f.source === 'guess' ? 'italic' : 'normal' }}>{f.value}</div>
+        </div>
+      ))}
+      <div style={{ fontSize: '11px', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>{intakeState({ id, status, intake })}</div>
+    </div>
+  );
+}
 
 export default function IdeasPage() {
   const [ideas, setIdeas] = useState<Idea[]>([]);
@@ -272,8 +292,10 @@ export default function IdeasPage() {
                 {isOpen && (
                   <div style={{ marginTop: '10px' }}>
                     <div style={{ fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: '10px' }}>{idea.raw_description}</div>
+                    {idea.intake && <Intake id={idea.id} status={idea.status} intake={idea.intake} />}
                     <ScoreSection ideaId={idea.id} refresh={refreshes} order={order} onScore={showScore} />
                     <SpecSection ideaId={idea.id} refresh={refreshes} onStatus={showStatus} />
+                    <RepoSection ideaId={idea.id} status={idea.status} refresh={refreshes} onStatus={showStatus} />
                   </div>
                 )}
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)', marginTop: '8px' }}>

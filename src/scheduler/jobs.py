@@ -164,6 +164,11 @@ async def idea_scores() -> None:
     await score_ideas()
 
 
+async def idea_scaffolds() -> None:
+    from src.scaffold import run_job
+    await run_job()
+
+
 async def ledger_income() -> None:
     # Every account is read and saved first; then a failed read makes the job fail, so the
     # supervisor says so
@@ -463,4 +468,11 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
         # Three ideas a round, each as long as a spec at most (idea-specs, above)
         run=idea_scores, timeout_seconds=900, grace_seconds=10 * 60, module="oracle", quiet=True),
+    JobSpec(
+        id="idea-scaffolds", name="Idea scaffolds",
+        description="Makes the repo and project of each approved spec Hunter confirmed with /build "
+                    "(idea.scaffold), or puts it on GitHub, private, when he confirmed that. Waits "
+                    "while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        run=idea_scaffolds, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
 )

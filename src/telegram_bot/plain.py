@@ -19,6 +19,8 @@ Nothing here calls anything: the bot does the rest.
 import re
 from dataclasses import dataclass
 
+from src.telegram_bot import intake
+
 RUN, ASK, REFUSE, UNCLEAR = "run", "ask", "refuse", "unclear"
 
 # Commands a plain-language request may map to, and whether they only read
@@ -73,8 +75,9 @@ class Understood:
 
 _FILLER = re.compile(
     r"^(?:(?:hey|hi|ok(?:ay)?|so|um+|uh+|yo)\b[\s,.!]*)*(?:austin\b[\s,.:!]*)?"
-    r"(?:(?:please|pls|can you|could you|would you|will you|i want you to|i need you to|"
-    r"i'd like you to|go ahead and|let's|lets|i want to|i'd like to|i need to)\b[\s,]*)*",
+    r"(?:(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|i\s+want\s+you\s+to|"
+    r"i\s+need\s+you\s+to|i'd\s+like\s+you\s+to|go\s+ahead\s+and|let's|lets|i\s+want\s+to|"
+    r"i'd\s+like\s+to|i\s+need\s+to)\b[\s,]*)*",
     re.IGNORECASE)
 _END = re.compile(r"[\s.!?,;:]+$")
 
@@ -191,9 +194,9 @@ _KEYED_CHANGES = [
     (r"forge\s+(?:in\s+|on\s+|for\s+)?" + _KEY + _SEP + r"(?P<rest>.+)", "forge"),
 ]
 _IDEA = re.compile(
-    r"(?:(?:" + _ADD + r"|i\s+have|here(?:'s| is)|got)\s+(?:a\s+|an\s+)?(?:new\s+)?idea|new\s+idea|idea)"
+    r"(?:(?:" + _ADD + r"|i\s+have|here(?:'s|\s+is)|got)\s+(?:a\s+|an\s+)?(?:new\s+)?idea|new\s+idea|idea)"
     + r"(?:\s*(?:[:,\-–—]\s*|\s+for\s+|\s+about\s+|\s+that\s+|\s+called\s+|\s+))(?P<rest>.+)",
-    re.IGNORECASE)
+    re.IGNORECASE | re.DOTALL)
 _SCOUT = re.compile(
     r"(?:(?P<private>privately\s+|offline\s+)?(?:research|look\s+up|search\s+(?:the\s+web\s+)?for|"
     r"find\s+out|scout)(?P<private2>\s+privately|\s+offline)?)\s+(?:about\s+)?(?P<rest>.+)",
@@ -318,6 +321,8 @@ def understand(text: str, keys: frozenset[str], commands: frozenset[str],
     found = _changes(said, keys) or _reads(said, keys)
     if found is None:
         return None
+    if found.command.startswith("/idea "):
+        found = _in_own_words(text) or found
     if found.kind in (RUN, ASK):
         name = found.command[1:].split(maxsplit=1)[0]
         if name not in commands:
@@ -446,6 +451,55 @@ def _idea_text(rest: str) -> str:
     title = rest if len(rest) <= IDEA_TITLE_CHARS else (
         rest[:IDEA_TITLE_CHARS].rsplit(" ", 1)[0] or rest[:IDEA_TITLE_CHARS])
     return f"{title.rstrip('.')} | {rest}"
+
+
+# What the full stop after it doesn't end a sentence for: e.g., i.e., U.S., etc., Mr.
+_ABBREVIATION = re.compile(r"(?:[a-z]\.)+[a-z]|etc|vs|approx|incl|mrs?|ms|dr|inc|ltd", re.IGNORECASE)
+
+
+def idea_title(text: str) -> str:
+    """A title for an idea told in one go: its first sentence, cut to what a title takes."""
+    line = _one_line(text)
+    end = next((m.start() for m in re.finditer(r"[.!?]\s", line + " ") if m.start() >= 8
+                and not _ABBREVIATION.fullmatch(line[:m.start()].split()[-1].lstrip("(\"'“‘"))), None)
+    title = line[:end].replace("|", "/")
+    if len(title) > IDEA_TITLE_CHARS:
+        title = title[:IDEA_TITLE_CHARS].rsplit(" ", 1)[0] or title[:IDEA_TITLE_CHARS]
+    return title.strip(" ,.:;-–—")
+
+
+def idea_parts(text: str) -> tuple[str, str] | None:
+    """(title, description) of an idea: "title | description", or one told in one go, which then is
+    all of the description. None when it says too little to be one."""
+    text = text.strip("| \t\r\n")
+    title, bar, description = (part.strip() for part in text.partition("|"))
+    if not (bar and title and description and len(title) <= IDEA_TITLE_CHARS):
+        title, description = idea_title(text), text
+    return (title, description) if title and len(text.replace("|", " ").split()) > 1 else None
+
+
+def idea_command(words: str) -> str | None:
+    """/idea with these words as they are, or None when they say too little. A bar goes first when
+    the idea begins with what could be another one's ref ("2027 reach goals"): then it is a new one."""
+    parts = idea_parts(words)
+    if parts is None:
+        return None
+    bar = "| " if intake.REF.fullmatch(parts[0].split()[0].lower()) else ""
+    return f"/idea {bar}{parts[0]} | {parts[1]}"
+
+
+def _in_own_words(text: str) -> Understood | None:
+    """The /idea for a message that tells an idea. What follows "I have an idea for" is kept word
+    for word: line breaks, project names and the full stops too, which the rules take out."""
+    text = _FILLER.sub("", text.strip(), count=1)
+    # "idea 3fa2c1 money ...": about one that is there. known_idea in bot.py looks whether it is. Said
+    # any other way ("an idea for 2027 reach goals") it is a new one
+    about = re.fullmatch(r"idea\s+(.+)", text, re.IGNORECASE | re.DOTALL)
+    if about and intake.names_an_idea(about.group(1), intake.REF_NO_WORD):
+        return Understood(ASK, f"/idea {about.group(1)}")
+    m = _IDEA.fullmatch(text)
+    command = idea_command(m.group("rest").strip(" \t\r\n,:;")) if m else None
+    return Understood(ASK, command) if command else None
 
 
 def looks_like_request(text: str, keys: frozenset[str], aliases: dict[str, str] | None = None) -> bool:
