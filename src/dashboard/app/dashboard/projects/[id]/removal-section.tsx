@@ -94,6 +94,12 @@ export default function RemovalSection({ projectId, stage }: { projectId: string
             {stage !== 'parked' && ' To only set it aside, pick the stage parked at the top instead: it stays on the Projects page, and its costs in the totals.'}
           </p>
           {!open && <button onClick={show} style={{ ...button, marginTop: '12px' }}>Remove this project…</button>}
+          {open && !removal && (
+            <div style={{ display: 'flex', gap: '10px', alignItems: 'center', marginTop: '12px' }}>
+              {!failed && <span role="status" style={text}>Loading what it would do…</span>}
+              <button onClick={() => setOpen(false)} style={{ ...button, border: 'none', color: 'var(--text-muted)' }}>Close</button>
+            </div>
+          )}
           {open && removal && (
             <div style={{ marginTop: '12px', padding: '16px', borderRadius: '10px', background: 'var(--bg-surface)', border: '1px solid var(--border)' }}>
               <p style={{ ...text, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{removal.description}</p>

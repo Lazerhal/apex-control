@@ -101,7 +101,10 @@ async def _main(argv=None) -> None:
     if not is_set_up(settings):
         return
     if args.dry_run:
-        drafts, read, errors, _, _ = await read_all(settings)
+        from src.db.session import AsyncSessionLocal
+        async with AsyncSessionLocal() as db:
+            removed = await removed_keys(db)
+        drafts, read, errors, _, _ = await read_all(settings, skip=removed)
         print(f"Read {read['sentry']} Sentry project(s), {read['plausible']} Plausible site(s) "
               f"and {read['posthog']} PostHog project(s).")
         for d in drafts:

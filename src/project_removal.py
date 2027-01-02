@@ -320,9 +320,11 @@ async def restore(db: AsyncSession, project_id: uuid.UUID, actor: str) -> tuple[
 
 
 async def removed_with_key(db: AsyncSession, key: str) -> Project | None:
-    """The project out of APEX that has this key, if no project in APEX has it. Of several, the last one removed."""
+    """The project out of APEX that has this key, if no project in APEX has it. Of several, the last one removed.
+    Its row is held until the transaction ends, so a removal at the same moment is over by now, or waits until
+    the key is written somewhere else or not."""
     found = list(await db.scalars(select(Project).where(Project.key == key)
-                                  .order_by(Project.deleted_at.desc().nulls_first()).limit(1)))
+                                  .order_by(Project.deleted_at.desc().nulls_first()).limit(1).with_for_update(read=True)))
     return found[0] if found and found[0].deleted_at is not None else None
 
 

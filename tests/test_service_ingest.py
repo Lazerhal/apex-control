@@ -938,6 +938,22 @@ async def test_a_removed_project_keeps_what_was_read_and_is_no_mistake(client, c
     assert {f["source"] for p in page["projects"] for f in p["feeds"]} == {"railway", "render", "supabase"}
 
 
+async def test_one_that_comes_back_during_a_read_keeps_what_was_read(client, configure, monkeypatch):
+    await new_project(client, "GearGame Daily", "GGD")
+    dcl = await new_project(client, "DIY Cut List", "DCL")
+    configure(**ALL)
+    await ingest(fake_services())
+    await client.delete(f"/api/projects/{dcl['id']}")
+    forget = run._forget_unlisted
+
+    async def meanwhile(*args):
+        assert (await client.post(f"/api/projects/{dcl['id']}/restore")).status_code == 200
+        await forget(*args)
+    monkeypatch.setattr(run, "_forget_unlisted", meanwhile)
+    await ingest(fake_services())
+    assert len(await rows()) == 3
+
+
 async def test_a_long_search_console_site_is_stored_cut_to_its_columns(client, configure,
                                                                         monkeypatch):
     await new_project(client, "GearGame Daily", "GGD")

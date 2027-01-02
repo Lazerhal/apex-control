@@ -454,6 +454,14 @@ async def test_a_removed_projects_key_in_the_settings_is_no_mistake(client, sess
     assert len(world.calls) == 1  # nothing is asked about it
 
 
+async def test_a_dry_run_asks_nothing_about_a_removed_project(client, db, monkeypatch, capsys):
+    await new_project(client, "GearGame Daily", "GGD")
+    await db.execute("update projects set deleted_at = now()")
+    monkeypatch.setattr(run, "get_settings", lambda: settings(**SENTRY))
+    await run._main(["--dry-run"])  # a read would fail: there is no Sentry here
+    assert "Read 0 Sentry project(s)" in capsys.readouterr().out
+
+
 async def test_save_with_nothing_to_save(session):
     assert (await save(session, []))["made"] == 0
 

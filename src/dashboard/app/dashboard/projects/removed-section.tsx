@@ -4,7 +4,7 @@ import { ApiError, apiFetch } from '@/lib/api';
 import { type RemovedProject, type Restored, removalError, removedLine, restoredNote } from '@/lib/removals';
 
 // The projects that are out of APEX, each with the way back. Nothing is shown while there is none.
-// onRestored: the list above is out of date
+// onRestored: the list above may be out of date
 export default function RemovedSection({ onRestored }: { onRestored: () => void }) {
   const [removed, setRemoved] = useState<RemovedProject[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -36,17 +36,17 @@ export default function RemovedSection({ onRestored }: { onRestored: () => void 
     try {
       const back: Restored = await apiFetch(`/api/projects/${project.id}/restore`, { method: 'POST' });
       setNotice(restoredNote(back));
-      onRestored();
     } catch (e) {
       console.error(e);
       setProblem(removalError(e instanceof ApiError ? e.status : null, e instanceof ApiError ? e.detail : null));
     } finally {
       setBusy(false);
       setLooks(n => n + 1);
+      onRestored(); // when it was refused too: it may be back already
     }
   };
 
-  if (!removed?.length && !notice && !failed) return null;
+  if (!removed?.length && !notice && !failed && !problem) return null;
   return (
     <section aria-labelledby="removed" style={{ marginTop: '36px' }}>
       <h2 id="removed" style={{ fontSize: '15px', fontWeight: '600', margin: '0 0 4px' }}>Removed projects</h2>

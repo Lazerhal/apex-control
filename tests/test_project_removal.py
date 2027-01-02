@@ -128,6 +128,7 @@ async def test_it_is_on_no_page_and_comes_back_as_it_was(client, app, db):
     assert len(named) > 15, named  # the made-up project is all over the place
     await remove(client, shop)
     out = await everything(client, app)
+    assert out.keys() == before.keys()  # a page that fails hides nothing
     still = {path for path, said in out.items() if "EXS" in said or "Example Shop" in said or shop["id"] in said}
     # What happened stays what happened, with what it cost; and here it can be brought back
     assert still == {"/api/events", "/api/approvals", "/api/projects/removed", "/api/ledger/purchases"}
@@ -135,6 +136,7 @@ async def test_it_is_on_no_page_and_comes_back_as_it_was(client, app, db):
 
     await restore(client, shop)
     again = await everything(client, app)
+    assert again.keys() == before.keys()
     for path in named - still:
         assert "EXS" in again[path] or shop["id"] in again[path], path
     for path in ("/api/projects", "/api/tasks", "/api/findings", "/api/ideas", "/api/decisions", "/api/prompts",
@@ -321,6 +323,15 @@ async def test_not_over_another_projects_key_or_folder(client, shop, db):
     assert "is New one's folder in APEX now" in await restore(client, shop, 409)
     await db.execute("update projects set local_path = '~/repos/new' where key = 'NEW'")
     assert (await restore(client, shop))["key"] == "QTR"
+
+
+async def test_its_key_is_not_given_away_while_it_leaves(client, shop, db):
+    async with db.transaction():
+        await db.execute("update projects set deleted_at = now()")
+        other = asyncio.create_task(client.post("/api/projects", json={"name": "New one", "type": "saas", "key": "QTR"}))
+        await waits(db)
+    res = await other
+    assert res.status_code == 409 and "QTR belongs to Quote tracker" in res.json()["detail"]
 
 
 async def test_two_with_one_folder_do_not_both_come_back(client, shop, db):

@@ -17,7 +17,7 @@ const lib = compiled.exports;
 
 const project = {
   id: '1', apex_id: 'APEX-SAAS-202701-AAAA', key: 'QTR', name: 'Quote tracker', type: 'saas', stage: 'planning',
-  local_path: '~/repos/quote-tracker', github_repo: 'https://github.com/x/quotes', removed_at: '2027-01-02T18:00:00Z', in_the_way: null,
+  local_path: '~/repos/quote-tracker', github_repo: 'https://github.com/x/quotes', removed_at: new Date(2027, 0, 2, 12).toISOString(), in_the_way: null,
 };
 
 test('a request says what it waits for', () => {
