@@ -103,6 +103,24 @@ describe('the words', () => {
     assert.equal(nexus.headline(map), 'No module needs a look. 1 request waits for your OK. 1 event passed between modules in the last 24 hours.');
     assert.match(nexus.headline(mapOf({ numbers: { waiting: 2 } })), /2 requests wait for your OK/);
   });
+  test('what covers the page leaves the keyboard nothing else, and gives it back', () => {
+    const ownerDocument = {};
+    const box = (...children) => {
+      const made = { ownerDocument, children, inert: false };
+      for (const child of children) child.parentElement = made;
+      return made;
+    };
+    const [map, title, sidebar, closed, script] = [box(), box(), box(), box(), box()];
+    closed.inert = true;
+    const page = box(title, map);
+    const main = box(page);
+    ownerDocument.body = box(box(sidebar, main, closed), script);
+    const all = () => [map, page, main, title, sidebar, closed, script].map(part => part.inert);
+    const giveBack = nexus.onlyThis(map);
+    assert.deepEqual(all(), [false, false, false, true, true, true, false]);
+    giveBack();
+    assert.deepEqual(all(), [false, false, false, false, false, true, false]);
+  });
   test('a reading says what there is', () => {
     assert.equal(nexus.reading(41.6, 52), '42%, 52 °C');
     assert.equal(nexus.reading(0), '0%');

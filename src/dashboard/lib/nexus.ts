@@ -151,6 +151,21 @@ export function drawing(
   return { show: true, moving: true, note: '', offer: null };
 }
 
+// Leaves only this part of the page to the keyboard and to screen readers, for while it covers the rest.
+// Returns what gives the rest back
+export function onlyThis(part: HTMLElement): () => void {
+  const off: HTMLElement[] = [];
+  // Not what stands in the body itself: Next.js keeps its own things there
+  for (let at = part; at.parentElement && at.parentElement !== part.ownerDocument.body; at = at.parentElement) {
+    for (const other of at.parentElement.children as HTMLCollectionOf<HTMLElement>) {
+      if (other === at || other.inert) continue;
+      other.inert = true;
+      off.push(other);
+    }
+  }
+  return () => off.forEach(other => { other.inert = false; });
+}
+
 // ── The list ──────────────────────────────────────────────────────
 
 export const isProject = (id: string): boolean => id.startsWith('project:');

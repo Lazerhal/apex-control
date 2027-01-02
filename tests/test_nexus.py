@@ -344,6 +344,11 @@ async def test_what_waits_for_an_ok_stands_at_its_project_or_who_asked(client, d
         res = await client.post("/api/approvals", json={
             "type": "newsletter.send", "title": "Private title", "description": "x", **body})
         assert res.status_code == 201, res.text
+    # A suggestion waits to be read, not for an OK
+    res = await client.post("/api/approvals", json={
+        "type": "oracle.finding", "title": "Private title", "description": "x", "project": "EXS",
+        "requested_by": "oracle"})
+    assert (res.status_code, res.json()["level"]) == (201, "L1"), res.text
     await db.execute("update approval_requests set expires_at = now() - interval '1 minute' where requested_by = 'someone'")
     res = await client.get("/api/nexus")
     found = res.json()

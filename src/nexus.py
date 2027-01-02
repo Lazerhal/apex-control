@@ -430,8 +430,9 @@ class OnMap:
 
 
 def _waits(now: datetime) -> tuple:
-    """An approval request that still waits for an answer."""
-    return (ApprovalRequest.status.in_(approval_rules.OPEN),
+    """An approval request that APEX needs an answer to before it goes on. Not an L1: that is a suggestion,
+    and approving one only says that Hunter has seen it."""
+    return (ApprovalRequest.status.in_(approval_rules.OPEN), ApprovalRequest.level != "L1",
             ApprovalRequest.expires_at.is_(None) | (ApprovalRequest.expires_at > now))
 
 

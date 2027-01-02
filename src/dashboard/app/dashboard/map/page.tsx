@@ -5,7 +5,7 @@ import NexusView from '@/components/nexus-view';
 import NexusWall, { WALL_EDGE } from '@/components/nexus-wall';
 import { apiFetch } from '@/lib/api';
 import {
-  drawing, headline, linkWords, LOAD_MS, projectColor, STATES, startLive, WAITING_COLOR, type NexusMap, type NexusTrip,
+  drawing, headline, linkWords, LOAD_MS, onlyThis, projectColor, STATES, startLive, WAITING_COLOR, type NexusMap, type NexusTrip,
 } from '@/lib/nexus';
 import { ago } from '@/lib/reports';
 
@@ -111,6 +111,7 @@ export default function MapPage() {
   const [stopNow, setStopNow] = useState<boolean | null>(null);
   const [fullNow, setFullNow] = useState<boolean | null>(null);
   const leave = useRef<HTMLButtonElement>(null);
+  const cover = useRef<HTMLElement>(null);
   const lessMotion = useSyncExternalStore(watchMotion, () => window.matchMedia(LESS_MOTION).matches, () => true);
   const wide = useSyncExternalStore(watchWide, () => window.matchMedia(WIDE).matches, () => false);
   const screen = useSyncExternalStore(watchSize, () => window.innerWidth, () => 0);
@@ -119,6 +120,7 @@ export default function MapPage() {
   const asked = useSyncExternalStore(never, () => new URLSearchParams(window.location.search).get('full') === '1', () => false);
   const still = stopNow ?? stopped;
   const full = fullNow ?? asked;
+  const covers = full && map !== null; // before that there is nothing to cover the page with
 
   useEffect(() => startLive({
     load: () => apiFetch('/api/nexus', { signal: AbortSignal.timeout(LOAD_MS) }),
@@ -150,7 +152,7 @@ export default function MapPage() {
     document.documentElement.requestFullscreen?.().catch(() => {});
   };
   useEffect(() => {
-    if (!full) return;
+    if (!covers || !cover.current) return;
     const changed = () => { if (!document.fullscreenElement) setFullNow(false); };
     // In the Go to list, Escape closes the list
     const pressed = (e: KeyboardEvent) => { if (e.key === 'Escape' && !(e.target instanceof HTMLSelectElement)) setFullNow(false); };
@@ -158,15 +160,17 @@ export default function MapPage() {
     document.addEventListener('keydown', pressed);
     const before = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
+    const giveBack = onlyThis(cover.current);
     leave.current?.focus({ preventScroll: true });
     return () => {
       document.removeEventListener('fullscreenchange', changed);
       document.removeEventListener('keydown', pressed);
       document.body.style.overflow = before;
+      giveBack();
       // Also where the browser's Back leads to another page
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     };
-  }, [full]);
+  }, [covers]);
 
   const pick = useCallback((id: string | null) => setSelected(was => (was === id ? null : id)), []);
   const stop = (next: boolean) => {
@@ -224,7 +228,7 @@ export default function MapPage() {
           </p>
 
           {/* The same box in both sizes, so that the map goes on where it was */}
-          <section aria-label="3D map" style={full
+          <section ref={cover} aria-label="3D map" style={full
             ? { position: 'fixed', inset: 0, zIndex: 1000, background: '#05080F', overflow: 'hidden', fontSize: 'clamp(12px, 1.45vh, 24px)', lineHeight: 1.45 }
             : card}>
             {view}
