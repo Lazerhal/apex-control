@@ -15,7 +15,7 @@ from tests.test_austin_build_weekly import idea  # noqa: F401 (fixture)
 from tests.test_austin_projects import bot, send  # noqa: F401 (fixture)
 from tests.test_page_answers import NoModel, made_up
 from tests.test_projects import NOWHERE
-from tests.test_scaffold import confirm
+from tests.test_scaffold import confirm, set_spec
 
 CRS = "/api/change-requests"
 
@@ -141,16 +141,18 @@ async def test_it_is_on_no_page_and_comes_back_as_it_was(client, app, db):
         assert again[path] == before[path], path
 
 
-async def test_what_waited_for_his_ok_ends_with_it(client, shop):
+async def test_what_waited_for_his_ok_ends_with_it(client, shop, told):  # noqa: F811
     other = await new(client, "GGD", "Gear")
     for key in ("QTR", "GGD"):
         await client.post("/api/approvals", json={"type": "newsletter.send", "title": "Send it", "description": "x",
                                                   "requested_by": "test", "project": key})
     filed = await ask(client, shop)
-    assert "Cancelled for good: A-1, which still waits for your OK" in filed["description"].replace(
-        (await client.get("/api/approvals", params={"status": "open"})).json()[0]["key"], "A-1")
+    first = (await client.get("/api/approvals", params={"status": "open"})).json()[0]["key"]
+    assert f"Cancelled for good: what still waits for your OK about it by then. Now that is {first}." in \
+        filed["description"]
     await confirm(client, filed["key"])
     await run()
+    assert f"Cancelled with it: {first}." in told[-1]
     open_ = (await client.get("/api/approvals", params={"status": "open"})).json()
     assert [req["project_key"] for req in open_] == ["GGD"]
     (gone,) = (await client.get("/api/approvals", params={"status": "cancelled"})).json()
@@ -292,7 +294,20 @@ async def test_its_idea_goes_back_and_comes_along(client, shop, idea, db):  # no
     await restore(client, shop)
     row = await db.fetchrow("select status, promoted_to_project_id p from ideas")
     assert (row["status"], row["p"]) == ("promoted", project)
-    # It was dropped meanwhile: that stands
+    # He went on with it meanwhile: another spec, a repo asked for, or it was dropped. That stands
+    for number in (1, 2):
+        await remove(client, shop)
+        await set_spec(db, client, idea)
+        if number == 2:
+            await db.execute("insert into approval_requests (id, type, level, title, description, requested_by, status, "
+                             "proposed_action) values (gen_random_uuid(), 'idea.scaffold', 'L3', 'x', 'x', 'x', "
+                             "'pending', $1)", json.dumps({"idea_id": idea["id"]}))
+            await db.execute("""update projects set metadata = jsonb_set(metadata, '{removed,ideas}', $1)""",
+                             json.dumps({idea["id"]: number}))  # as if this spec was there then
+        assert (await restore(client, shop))["ideas_left"] == [idea["id"][:6]], number
+        assert await db.fetchval("select status from ideas") == "spec_approved"
+        await db.execute("update ideas set status = 'promoted', promoted_to_project_id = $1", project)
+    await db.execute("delete from approval_requests where type = 'idea.scaffold'")
     await remove(client, shop)
     await db.execute("update ideas set status = 'rejected'")
     assert (await restore(client, shop))["ideas_left"] == [idea["id"][:6]]

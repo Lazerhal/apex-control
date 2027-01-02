@@ -5,6 +5,13 @@ import pytest
 NOWHERE = "00000000-0000-0000-0000-000000000000"
 
 
+async def with_a_removed_projects_key(client, db, key, **fields):
+    """A new project with the key of a removed one, as a repo from a spec can get it. The API itself refuses."""
+    made = (await client.post("/api/projects", json={"type": "saas", **fields})).json()
+    await db.execute("update projects set key = $1 where id = $2", key, uuid.UUID(made["id"]))
+    return {**made, "key": key}
+
+
 async def test_create(client, db):
     res = await client.post("/api/projects", json={
         "name": "alpha", "type": "saas", "goal": "ship", "monthly_cost_usd": 12.5})

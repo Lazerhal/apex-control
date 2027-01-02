@@ -665,14 +665,14 @@ def _rows(db: AsyncSession, plan: Plan, apex_id: str, day: date) -> Project:
     return project
 
 
-async def release_idea(db: AsyncSession, project_id: uuid.UUID) -> list[uuid.UUID]:
+async def release_idea(db: AsyncSession, project_id: uuid.UUID) -> list[Idea]:
     """The project is being removed: the idea it came from can become one again. Its folder and its repo on
-    GitHub stay. Returns which idea it was. The caller commits."""
+    GitHub stay. Returns the idea. The caller commits."""
     released = []
     for idea in await db.scalars(select(Idea).where(Idea.promoted_to_project_id == project_id,
                                                     Idea.status == "promoted").with_for_update()):
         idea.status, idea.promoted_to_project_id = idea_spec.SPEC_APPROVED, None
-        released.append(idea.id)
+        released.append(idea)
     return released
 
 

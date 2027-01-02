@@ -138,9 +138,8 @@ async def describe(db: AsyncSession, project: Project) -> str:
         lines.append(f"Grok: it goes on reviewing {grok}. /grok remove {grok} stops that.")
     for idea in await _ideas(db, project.id):
         lines.append(f"Its idea: {idea.title} ({ref(idea.id)}) goes back to its approved spec.")
-    if waiting:
-        lines.append(f"Cancelled for good: {_keys(waiting)}, which still "
-                     f"{'waits' if len(waiting) == 1 else 'wait'} for your OK.")
+    lines.append("Cancelled for good: what still waits for your OK about it by then. Now that is "
+                 f"{_keys(waiting) or 'nothing'}.")
     return "\n".join([*lines, "", f"To bring it back: {how_back(project)}."])
 
 
@@ -204,19 +203,27 @@ async def take_out(db: AsyncSession, project: Project, by: str) -> Removed:
     """Takes a project out of APEX. project must be locked. The caller commits, then calls told()."""
     if why := await in_the_way(db, project):
         raise RemovalRefused(409, f"{name_of(project)} can't be removed now. {why}")
+    # The idea before the requests, as its own steps take them
+    ideas = await scaffold.release_idea(db, project.id)
     cancelled = list(await db.scalars(_waiting(project.id).with_for_update()))
     for req in cancelled:
         req.status, req.decided_by, req.responded_at = "cancelled", by[:100], approvals.now()
         req.response_note = req.response_note or "Its project was removed from APEX"
         req.confirm_code_hash = req.confirm_channel = req.confirm_expires_at = None
-    ideas = await scaffold.release_idea(db, project.id)
     project.deleted_at = datetime.now(timezone.utc)
-    _keep(project, {"by": by, "ideas": [str(idea) for idea in ideas]})
+    _keep(project, {"by": by, "ideas": {str(idea.id): _spec(idea) for idea in ideas}})
     return Removed(project.id, project.apex_id, name_of(project), project.name, how_back(project), cancelled)
 
 
+def _spec(idea: Idea) -> int | None:
+    """The number of the idea's approved spec."""
+    now = idea_spec.approved(idea)
+    return now.number if now else None
+
+
 def _keep(project: Project, what: dict | None) -> None:
-    kept = {name: value for name, value in (project.metadata_ or {}).items() if name != KEY}
+    now = project.metadata_ if isinstance(project.metadata_, dict) else {}
+    kept = {name: value for name, value in now.items() if name != KEY}
     project.metadata_ = {**kept, KEY: what} if what is not None else kept
     flag_modified(project, "updated_at")  # written as it is: this is no change to the project itself
 
@@ -266,13 +273,15 @@ async def restore(db: AsyncSession, project_id: uuid.UUID, actor: str) -> tuple[
         raise RemovalRefused(409 if there else 404, "It is in APEX already" if there else "Project not found")
     if why := (await taken_by(db, [project])).get(project.id):
         raise RemovalRefused(409, f"{name_of(project)} can't come back: {why}")
-    kept = (project.metadata_ or {}).get(KEY)
-    wanted = kept.get("ideas") if isinstance(kept, dict) else None
+    kept = project.metadata_.get(KEY) if isinstance(project.metadata_, dict) else None
+    specs = (kept.get("ideas") if isinstance(kept, dict) else None) or {}
     elsewhere = []
-    for idea in await db.scalars(select(Idea).where(
-            Idea.id.in_([uuid.UUID(one) for one in wanted or []]), Idea.deleted_at.is_(None))
-            .order_by(Idea.id).with_for_update()):
-        if idea.status == idea_spec.SPEC_APPROVED and idea.promoted_to_project_id is None:
+    for idea in list(await db.scalars(select(Idea).where(
+            Idea.id.in_([uuid.UUID(one) for one in specs]), Idea.deleted_at.is_(None))
+            .order_by(Idea.id).with_for_update())):
+        # As the removal left it, and nobody has asked for another repo from it
+        if (idea.status == idea_spec.SPEC_APPROVED and idea.promoted_to_project_id is None
+                and _spec(idea) == specs[str(idea.id)] and await scaffold.open_request(db, idea.id) is None):
             idea.status, idea.promoted_to_project_id = "promoted", project.id
         else:
             elsewhere.append(idea)
@@ -320,6 +329,7 @@ async def carry_out(request_id: uuid.UUID, session_factory) -> str:
         # Held until this transaction ends, so a /pause at the same moment waits for it
         if (await approvals.control_state(db, share=True)).paused:
             return "paused"
+        await approvals.type_level(db, KIND, lock=True)  # before the project, as request() takes them
         name = rules.key(req.number)
         try:
             if req.level != LEVEL:
@@ -339,8 +349,9 @@ async def carry_out(request_id: uuid.UUID, session_factory) -> str:
         # APEX would choose the ones to park
         await approvals.record_outcome(db, req, "ok", ACTOR, counts=False)
         await told(removed, name)
+    ended = f"\nCancelled with it: {_keys(removed.cancelled)}." if removed.cancelled else ""
     await _tell(f"{name}: {removed.label} is out of APEX. Its data is kept, and its folder and its repo stay as "
-                f"they are.\nTo bring it back: {removed.back}.")
+                f"they are.{ended}\nTo bring it back: {removed.back}.")
     return "removed"
 
 

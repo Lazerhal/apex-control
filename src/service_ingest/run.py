@@ -204,13 +204,15 @@ async def _advance(db: AsyncSession, project_id, target: Target, now: datetime,
 
 
 async def _forget_unlisted(db: AsyncSession, listed: set[tuple], spend_kept: set[tuple]) -> None:
-    """Drops the rows of targets no longer in the settings (or of deleted projects), and the
-    spend days of targets no longer named, so a key ID taken out (or moved to another project)
-    stops counting. spend_kept: the targets still named, read or not: an admin key taken out
-    or being changed stops the reads, but never loses the history older than one read holds."""
+    """Drops the rows of targets no longer in the settings, and the spend days of targets no
+    longer named, so a key ID taken out (or moved to another project) stops counting. spend_kept:
+    the targets still named, read or not: an admin key taken out or being changed stops the
+    reads, but never loses the history older than one read holds. Nor does a project that was
+    removed from APEX: it may come back, and until then its rows show nowhere."""
+    in_apex = select(Project.id).where(Project.deleted_at.is_(None))
     for model, kept in ((ServiceReadRow, listed), (ApiSpendDay, spend_kept),
                         (ApiSpendRead, spend_kept)):
-        gone = delete(model)
+        gone = delete(model).where(model.project_id.in_(in_apex))
         if kept:
             gone = gone.where(not_(or_(*(and_(model.project_id == pid, model.source == source,
                                               model.target == target)
@@ -229,7 +231,10 @@ async def ingest(db: AsyncSession, now: datetime | None = None, settings=None,
     rows = await db.execute(select(Project.key, Project.id)
                             .where(Project.deleted_at.is_(None), Project.key.is_not(None)))
     projects = {key: pid for key, pid in rows}
-    unknown = sorted({t.project_key for t in found if t.project_key not in projects})
+    # The settings may go on naming a project that was removed from APEX: no mistake in them
+    removed = set(await db.scalars(select(Project.key).where(
+        Project.deleted_at.is_not(None), Project.key.is_not(None))))
+    unknown = sorted({t.project_key for t in found} - set(projects) - removed)
     found = [t for t in found if t.project_key in projects]
     listed = {(projects[t.project_key], t.source, t.target) for t in found}
     named = {(projects[key], "anthropic", target)

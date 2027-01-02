@@ -397,7 +397,8 @@ APEX is paused) the `project-removals` job does it, and Austin tells you (`src/p
 - **Bringing it back** needs no code, since it only undoes: Bring back on the Projects page, or `/project KEY
   restore`. `/project removed` lists what is out. An idea that became the project goes back to its approved spec when
   it is removed and comes along again, unless you went on with the idea meanwhile.
-- **What doesn't come back:** requests that were still waiting for your OK are cancelled, and stay so.
+- **What doesn't come back:** requests about it that still wait for your OK when it leaves are cancelled, and stay
+  so. Austin names them.
 - **Forge first:** while it has a request of the project in hand, or the project is being put on GitHub, APEX
   refuses, and says what to wait for or cancel. An open pull request stays open. APEX's own project (`APX`) can't be
   removed.
@@ -408,7 +409,8 @@ APEX is paused) the `project-removals` job does it, and Austin tells you (`src/p
 
 `GET /api/projects/{id}/removal` says what it would do or what is waiting, `POST` files the request,
 `POST /api/projects/{id}/restore` brings it back and `GET /api/projects/removed` lists them. `DELETE
-/api/projects/{id}` does it at once, without a request: nothing in APEX uses it, and only your own login may.
+/api/projects/{id}` does it at once, also to `APX`, without a request: nothing in APEX uses it, and only your own
+login may.
 
 ## Prototype scorecard
 
