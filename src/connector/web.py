@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import ipaddress
 import logging
+import re
 import socket
 import sys
 import time
@@ -360,7 +361,8 @@ def _outside(answer: httpx.Response, host: str) -> tuple[bool, str]:
     if answer.status_code == 401 and asks.lower().startswith("bearer ") \
             and f'resource_metadata="https://{host}/' in asks:
         return True, "from the internet, Cloudflare asks for a sign-in that Claude can do"
-    if answer.status_code in (301, 302, 303, 307) and ".cloudflareaccess.com/" in answer.headers.get("location", ""):
+    if answer.status_code in (301, 302, 303, 307) and re.match(
+            r"https://[\w-]+\.cloudflareaccess\.com/", answer.headers.get("location", ""), re.ASCII):
         return False, "Cloudflare Access is there, but Managed OAuth is off, so Claude can't sign in"
     if answer.status_code in (403, 404) and answer.text in ('{"detail":"Forbidden"}', '{"detail":"Not Found"}'):
         return False, "the request reached APEX, which refused it: Cloudflare Access is missing in front. Take " \

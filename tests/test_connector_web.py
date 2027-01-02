@@ -460,6 +460,7 @@ ASKS = (f'Bearer realm="OAuth", error="invalid_token", '
     (401, {"www-authenticate": 'Basic realm="router"'}, False, "not Cloudflare's 401"),
     (401, {"www-authenticate": ASKS.replace(WEB, "other.example.com")}, False, "not Cloudflare's 401"),
     (302, {"location": f"https://{TEAM}/cdn-cgi/access/login/x"}, False, "Managed OAuth is off"),
+    (302, {"location": f"https://example.com/?to={TEAM}/"}, False, "answered 302, not Cloudflare's 401"),
     (403, {"content-type": "application/json"}, False, "not Cloudflare's 401"),
     (530, {}, False, "530")])
 def test_what_the_check_makes_of_the_public_address(status, headers, good, says):
