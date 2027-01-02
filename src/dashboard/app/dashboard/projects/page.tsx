@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, type Project } from '@/lib/api';
+import PrototypeSection from './prototype-section';
 
 const STAGE_COLORS: Record<string, string> = {
   live: '#10B981',
@@ -87,6 +88,8 @@ export default function ProjectsPage() {
           );
         })}
       </div>
+
+      <PrototypeSection />
     </div>
   );
 }
