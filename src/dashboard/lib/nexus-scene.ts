@@ -371,7 +371,8 @@ export class NexusScene {
     this.listen(canvas, 'pointercancel', end);
   }
 
-  // The module at this place on the screen: the one under it, else the nearest within a fingertip
+  // The module at this place on the screen: the one under it, else the one whose name is, else the nearest
+  // within a fingertip
   private at(x: number, y: number): string | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
     const place = new Vector2(((x - rect.left) / rect.width) * 2 - 1, 1 - ((y - rect.top) / rect.height) * 2);
@@ -379,6 +380,12 @@ export class NexusScene {
     ray.setFromCamera(place, this.camera);
     const hit = ray.intersectObjects([...this.nodes.values()].map(n => n.mesh))[0];
     if (hit) return hit.object.userData.id as string;
+    // A hidden name has no size. Where two names cross, the one on top counts
+    const [named] = [...this.nodes].filter(([, { label }]) => {
+      const name = label.getBoundingClientRect();
+      return name.width > 0 && x >= name.left && x <= name.left + name.width && y >= name.top && y <= name.top + name.height;
+    }).sort(([, a], [, b]) => Number(b.label.style.zIndex) - Number(a.label.style.zIndex));
+    if (named) return named[0];
     let best: { id: string; far: number } | null = null;
     for (const [id, node] of this.nodes) {
       const spot = node.at.clone().project(this.camera);

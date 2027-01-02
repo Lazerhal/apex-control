@@ -342,10 +342,10 @@ function drawn() {
     style: {}, children: [], append(...c) { this.children.push(...c); }, remove() {},
     addEventListener(name, fn) { (h.listeners[name] ??= []).push(fn); },
     removeEventListener(name, fn) { h.listeners[name] = h.listeners[name].filter(f => f !== fn); },
-    setPointerCapture() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 560 }),
+    setPointerCapture() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
   });
   class Renderer {
-    domElement = element();
+    domElement = { ...element(), getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 560 }) };
     setPixelRatio() {}
     setSize() {}
     render() { h.renders++; }
@@ -492,6 +492,24 @@ describe('the scene', () => {
     send('pointerdown', 5, 5);
     send('pointerup', 5, 5);
     assert.deepEqual(h.picked, ['core', null]);
+  });
+  test('a tap on a name picks its module, and the one on top where two names cross', () => {
+    const h = drawn();
+    h.scene.setMap(map);
+    h.run();
+    const tap = (x, y) => ['pointerdown', 'pointerup'].forEach(name =>
+      h.listeners[name].forEach(fn => fn({ type: name, pointerId: 1, button: 0, clientX: x, clientY: y })));
+    const name = (id, left, zIndex) => {
+      const { label } = h.scene.nodes.get(id);
+      label.getBoundingClientRect = () => ({ left, top: 530, width: 60, height: 28 });
+      label.style.zIndex = zIndex;
+    };
+    name('oracle', 10, '50');
+    name('hermes', 50, '900');
+    tap(20, 540);
+    tap(60, 540);
+    tap(200, 540);
+    assert.deepEqual(h.picked, ['oracle', 'hermes', null]);
   });
   test('an arrow stays outside a module that grows', () => {
     const h = drawn();

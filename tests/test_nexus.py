@@ -18,6 +18,11 @@ NOW = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
 BOT = {"X-Bot-Auth": INTERNAL_KEY}
 
 
+@pytest.fixture(autouse=True)
+def nothing_kept(monkeypatch):
+    monkeypatch.setattr(nexus, "_sent_before", None)
+
+
 # ── From an event to a trip ───────────────────────────────────────
 
 @pytest.mark.parametrize("event, trip", [
@@ -153,6 +158,9 @@ def test_a_failure_stands_until_the_next_run_has_ended():
     found = states(facts(jobs=again, windows_at=NOW), {})
     assert found["morpheus"] == ("trouble", "The job “UPS watch” failed, and runs again now")
     assert found["oracle"][0] == "working"
+    for kind, said in (("missed", "missed its last run"), ("interrupted", "was cut off")):
+        found = states(facts(jobs={HEARTBEAT: ran(), "scribe-sync": ran("running", error=kind)}), {})
+        assert found["scribe"] == ("trouble", f"The job “Project documents” {said}, and runs again now")
 
 
 def test_two_kinds_of_trouble_are_both_said():
@@ -322,6 +330,24 @@ async def test_a_game_seen_by_the_windows_side_is_a_trip_from_morpheus(client):
     assert (await client.delete("/api/gpu/holds")).status_code == 200
     found = (await client.get("/api/nexus")).json()
     assert [(t["sender"], t["receiver"]) for t in found["recent"]][0] == ("nexus", "core")
+
+
+async def test_a_week_of_readings_is_searched_once_in_a_while(client, db, monkeypatch):
+    async def words():
+        found = (await client.get("/api/nexus")).json()
+        return next(m["words"] for m in found["modules"] if m["id"] == "morpheus")
+
+    async def reading(age):
+        await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
+                         "(now() - $1::interval, 'windows', 'fan.cpu.rpm', 900)", age)
+    assert await words() == "No readings from Windows in the last 7 days"
+    await reading(timedelta(days=3))
+    assert await words() == "No readings from Windows in the last 7 days"  # the answer kept
+    monkeypatch.setattr(nexus, "_sent_before", (None, datetime.now(timezone.utc)))  # its time is up
+    assert await words() == "Its readings from Windows have stopped"
+    await reading(timedelta(minutes=1))
+    assert await words() == "Sending its readings from Windows"  # a fresh one shows at once
+    assert nexus._sent_before is None
 
 
 async def test_windows_readings_that_stopped_days_ago_still_need_a_look(client, db):

@@ -35,6 +35,7 @@ from src.supervisor import BUILDING_MAX_MINUTES, HEARTBEAT_MAX_MINUTES, QUEUED_M
 HOURS = 24          # how far back the map counts
 RECENT = 30         # the newest events sent along: what the page lets travel when they are new
 FRESH = timedelta(minutes=5)         # a machine reading this recent: its source is sending
+LOOK_BACK_EVERY = timedelta(minutes=10)  # how often a week of them is searched when it isn't
 GPU_BUSY_PCT = 70   # of the card in use by anything, by its newest reading
 
 
@@ -301,7 +302,7 @@ def _wrong(row) -> str | None:
     """What went wrong with a job's last run, or None. A run under way doesn't make the failure before it
     good again: last_error keeps that one until this run has ended."""
     if row.last_result == "running" and row.last_error:
-        return "failed, and runs again now"
+        return f"{_BAD.get(row.last_error, 'failed')}, and runs again now"
     return _BAD.get(row.last_result)
 
 
@@ -363,6 +364,26 @@ def pace(hold: gpu_broker.Hold | None, gpu_jobs: int, mode: str | None, gpu_pct:
     return Pace("full")
 
 
+# When the Windows side last sent, where that is a while ago, and until when that answer is good
+_sent_before: tuple[datetime | None, datetime] | None = None
+
+
+async def _windows_at(db: AsyncSession, now: datetime) -> datetime | None:
+    """The newest reading from the Windows side. No index finds one that is days old or not there: that
+    reads every reading of the week, so its answer is kept for LOOK_BACK_EVERY."""
+    global _sent_before
+    newest = (select(MachineReading.taken_at).where(MachineReading.source == "windows")
+              .order_by(MachineReading.taken_at.desc()).limit(1))
+    at = await db.scalar(newest.where(MachineReading.taken_at >= now - FRESH))
+    if at is not None:
+        _sent_before = None
+        return at
+    if _sent_before is None or now >= _sent_before[1]:
+        at = await db.scalar(newest.where(MachineReading.taken_at >= now - timedelta(days=RAW_DAYS)))
+        _sent_before = at, now + LOOK_BACK_EVERY
+    return _sent_before[0]
+
+
 async def build(db: AsyncSession) -> dict:
     """Everything the page shows, for GET /api/nexus."""
     now = datetime.now(timezone.utc)
@@ -381,10 +402,7 @@ async def build(db: AsyncSession) -> dict:
         else:
             facts.queued.append(since)
     facts.queued.sort()
-    facts.windows_at = await db.scalar(
-        select(MachineReading.taken_at)
-        .where(MachineReading.source == "windows", MachineReading.taken_at >= now - timedelta(days=RAW_DAYS))
-        .order_by(MachineReading.taken_at.desc()).limit(1))
+    facts.windows_at = await _windows_at(db, now)
     facts.alerts = await db.scalar(
         select(func.count()).select_from(MachineAlert).where(MachineAlert.ended_at.is_(None)))
     gpu_pct = await db.scalar(
