@@ -92,7 +92,7 @@ function ScanCard({ scan }: { scan: Scan }) {
           )}
           {scan.notes.length > 0 && (
             <ul style={{ margin: '10px 0', paddingLeft: '18px', fontSize: '12px', color: scan.result === 'good' ? 'var(--text-muted)' : '#F59E0B' }}>
-              {scan.notes.map(note => <li key={note}>{note}</li>)}
+              {scan.notes.map(note => <li key={note} style={{ overflowWrap: 'anywhere' }}>{note}</li>)}
             </ul>
           )}
           <ul style={{ listStyle: 'none', margin: '10px 0 0', padding: 0 }}>
@@ -176,7 +176,7 @@ export function ScansSection({ project }: { project: string }) {
       </p>
       {ready.length > 0 && (
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '12px' }}>
-          <select value={key} onChange={e => setChosen(e.target.value)} aria-label="Project to scan" style={field}>
+          <select value={key} onChange={e => setChosen(e.target.value)} aria-label="Project to scan" style={{ ...field, maxWidth: '100%' }}>
             {ready.map(p => <option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}
           </select>
           <button style={button} disabled={starting || !!going} onClick={() => start('growth')}>Look for places</button>
