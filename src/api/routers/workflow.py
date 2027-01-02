@@ -38,6 +38,7 @@ class WorkflowJob(BaseModel):
 
 class Workflow(BaseModel):
     days: int  # how long merged and failed jobs stay
+    cut: bool  # there were too many change requests: the oldest of those that are over are left out
     paused: bool
     rest: Optional[str]  # why the page should do as little as it can, or null
     backlog: int  # ideas kept for later, which are in no stage

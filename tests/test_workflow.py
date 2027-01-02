@@ -81,7 +81,9 @@ def hours_ago(hours):
 def git(folder, *args, at=None):
     return subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@example.com", "-C", str(folder), *args],
                           check=True, capture_output=True, text=True,
-                          env={**os.environ, **({"GIT_COMMITTER_DATE": at} if at else {})}).stdout.strip()
+                          # Without GIT_DIR and the like, which a git hook that runs these tests would pass on
+                          env={**{name: value for name, value in os.environ.items() if not name.startswith("GIT_")},
+                               **({"GIT_COMMITTER_DATE": at} if at else {})}).stdout.strip()
 
 
 def commits(folder, *subjects):
@@ -278,7 +280,11 @@ async def test_the_limit_never_hides_one_under_way(client, db, shop, monkeypatch
     for text in ("Newer", "Newest"):
         assert [job["title"] for job in (await board(client))["jobs"]][0] == "Mine"
         await ask(client, db, text=text, status="merged")
-    assert [job["title"] for job in (await board(client))["jobs"]] == ["Mine", "Newest"]
+    now = await board(client)
+    assert ([job["title"] for job in now["jobs"]], now["cut"]) == (["Mine", "Newest"], True)
+    monkeypatch.setattr(workflow, "MAX_REQUESTS", 4)
+    now = await board(client)
+    assert ([job["title"] for job in now["jobs"]], now["cut"]) == (["Mine", "Newest", "Newer", "Older"], False)
 
 
 async def test_his_turn_comes_first_then_what_went_wrong(client, db, shop):
@@ -317,10 +323,8 @@ async def test_apex_itself_is_live_once_its_folder_has_the_change(client, db, sh
     await ask(client, db, project="APX", status="merged", **pr(12))
     assert await only(client, "state", "now") == ("merged", "Merged. APEX can’t tell whether it is deployed.")
     commits(tmp_path / "live", "Merge pull request #11 from x/y")
-    workflow._kept.clear()
     assert await only(client, "state", "now") == ("yours", "Merged, not deployed yet. “deploy APX” puts it live.")
     commits(tmp_path / "live", "Merge pull request #12 from x/y")
-    workflow._kept.clear()
     assert await only(client, "state", "now") == ("live", "Live: it is in the version that runs on this PC.")
     # A deploy under way: what it brings isn't live yet, what was there before still is
     note, live = tmp_path / "live" / ".git" / "apex-deploy-unfinished", tmp_path / "live"
@@ -416,8 +420,8 @@ async def test_a_service_read_long_ago_is_not_called_live(client, db, shop):
 
 async def looked_up(folder, number, commit="HEAD", asked=None):
     workflow._kept.clear()
-    return await workflow._look_up(folder, commit, ChangeRequest(pr_number=number, created_at=asked or hours_ago(1)),
-                                   Project(primary_branch="main"))
+    cr = ChangeRequest(pr_number=number, created_at=asked or hours_ago(1))
+    return await workflow._look_up(workflow.Repos(), folder, commit, cr, Project(primary_branch="main"))
 
 
 async def test_one_that_is_missing_may_be_there_where_not_every_merge_has_its_number(tmp_path):
@@ -467,17 +471,63 @@ async def test_a_change_that_was_taken_back_is_not_live(client, db, shop, tmp_pa
     assert await only(client, "state", "now") == ("merged", "Merged, and reverted since.")
     commits(folder, again)
     assert (await looked_up(folder, 12), await looked_up(folder, 14)) == ("in", "reverted")
+    commits(folder, "Merge pull request #16 from x/revert-15-again")  # and taken back once more
+    assert (await looked_up(folder, 12), await looked_up(folder, 14)) == ("reverted", "in")
 
 
-async def test_the_history_is_read_once_a_minute(tmp_path, monkeypatch):
-    commits(tmp_path / "shop", "Widen (#12)")
-    first = await workflow.pulls_in(tmp_path / "shop", "HEAD")
+async def test_a_revert_inside_a_pull_request_goes_by_that_one(tmp_path):
+    folder = tmp_path / "shop"
+    commits(folder, "Widen (#12)")
+    git(folder, "checkout", "-q", "-b", "back")
+    commits(folder, 'Revert "Widen (#12)"')
+    git(folder, "checkout", "-q", "-")
+    git(folder, "merge", "-q", "--no-ff", "-m", "Merge pull request #14 from x/revert-12-widen", "back")
+    assert await looked_up(folder, 12) == "reverted"
+    commits(folder, "Merge pull request #15 from x/revert-14-back")
+    assert await looked_up(folder, 12) == "in"
+    commits(folder, 'Revert "Widen (#12)"')  # straight on main
+    assert await looked_up(folder, 12) == "reverted"
+
+
+async def test_a_version_is_read_once_and_a_new_one_at_once(tmp_path, monkeypatch):
+    folder = tmp_path / "shop"
+    commits(folder, "Widen (#12)")
+    asked = []
+
+    async def watched(folder, *arguments, **options):
+        asked.append(arguments[0])
+        return await real(folder, *arguments, **options)
+    real = workflow.git
+    monkeypatch.setattr(workflow, "git", watched)
+    repos = workflow.Repos()
+    first = await repos.pulls_in(folder, "HEAD")
     assert (first.numbers, len(first.main)) == ({12}, 2)
+    assert await repos.pulls_in(folder, "HEAD") is first
+    assert asked == ["rev-parse", "log"]
+    assert await workflow.Repos().pulls_in(folder, "HEAD") is first
+    assert asked == ["rev-parse", "log", "rev-parse"]  # the next look reads only where it is now
+    commits(folder, "Later (#13)")
+    assert (await workflow.Repos().pulls_in(folder, "HEAD")).numbers == {12, 13}
 
-    async def never(*args, **kwargs):
-        raise AssertionError("read again")
-    monkeypatch.setattr(workflow, "git", never)
-    assert await workflow.pulls_in(tmp_path / "shop", "HEAD") == first
+
+async def test_a_slow_disk_never_makes_the_page_late(client, db, shop, tmp_path, monkeypatch):
+    commits(tmp_path / "live", "Widen (#12)")
+    monkeypatch.setattr(workflow, "ROOT", tmp_path / "live")
+    await db.execute("update projects set key = 'APX', github_repo = $1", APEX)
+    for number in (12, 13, 14):
+        await ask(client, db, project="APX", status="merged", **pr(number))
+    given = []
+
+    async def slow(folder, *arguments, timeout):
+        given.append(timeout)
+        raise workflow.GitFailed("no answer in time")
+    monkeypatch.setattr(workflow, "git", slow)
+    unsure = "Merged. APEX can’t tell whether it is deployed."
+    assert [job["now"] for job in (await board(client))["jobs"]] == [unsure] * 3
+    assert len(given) == 1 and given[0] <= workflow.GIT_SECONDS  # asked once for all three
+    monkeypatch.setattr(workflow, "LOOK_SECONDS", 0)  # the time is up
+    assert [job["now"] for job in (await board(client))["jobs"]] == [unsure] * 3
+    assert len(given) == 1
 
 
 # ── The page as a whole ───────────────────────────────────────────

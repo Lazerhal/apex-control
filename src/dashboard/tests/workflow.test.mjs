@@ -24,7 +24,7 @@ const job = (id, extra = {}) => ({
 });
 const stages = [['idea', 'Idea'], ['spec', 'Spec'], ['approval', 'Your OK'], ['build', 'Build'], ['review', 'Review'], ['live', 'Live']]
   .map(([id, name]) => ({ id, name, about: '' }));
-const board = (jobs = [], extra = {}) => ({ days: 14, paused: false, rest: null, backlog: 0, other_approvals: 0, stages, jobs, ...extra });
+const board = (jobs = [], extra = {}) => ({ days: 14, cut: false, paused: false, rest: null, backlog: 0, other_approvals: 0, stages, jobs, ...extra });
 
 describe('the headline', () => {
   const say = (...states) => lib.headline(board(states.map((state, i) => job(i, { state }))));

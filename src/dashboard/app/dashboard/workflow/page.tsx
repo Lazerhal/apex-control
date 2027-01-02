@@ -171,6 +171,7 @@ export default function WorkflowPage() {
 
           <p style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.6, maxWidth: '85ch', margin: '24px 0 0' }}>
             {`Merged and failed jobs stay here for ${board.days} days. `}
+            {board.cut && 'There are too many to show now: the oldest are left out. '}
             {board.backlog > 0 && `${board.backlog === 1 ? '1 idea is' : `${board.backlog} ideas are`} in the backlog, on the Ideas page. `}
             APEX knows whether GitHub’s checks passed, but not what Grok, CodeRabbit or Greptile said: that is on the pull request.
           </p>

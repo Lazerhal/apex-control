@@ -23,6 +23,7 @@ export type Job = {
 
 export type Board = {
   days: number;
+  cut: boolean; // too many change requests: some are left out
   paused: boolean;
   rest: string | null; // why the page should do as little as it can
   backlog: number;
