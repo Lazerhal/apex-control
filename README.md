@@ -917,7 +917,7 @@ opens the other half or anything else in APEX, and no other key or sign-in opens
        for half in read:READ propose:PROPOSE; do
          claude mcp add --transport http --scope user "apex-${half%%:*}" \
            http://127.0.0.1:8001/api/connector/mcp \
-           --header "Authorization: Bearer $(sed -n "s/^APEX_CONNECTOR_${half##*:}_KEY=//p" .env | tail -1)"
+           --header "Authorization: Bearer $(sed -n "s/^APEX_CONNECTOR_${half##*:}_KEY=//p" .env | tail -1 | tr -d "\"' \r")"
        done
        claude mcp list        # apex-read and apex-propose: Connected
 
@@ -963,9 +963,9 @@ until someone adds it there.
   where the nightly handoff quotes one. What you say in a voice memo comes along only once it is an idea
   or a task.
 - **This PC:** machine readings, modes, power and a project's internal address. In any text, a full path
-  such as `/home/...` or `C:\...` shows as `[a path on this PC]`, and an address like `192.168.1.20` as
-  `[an address at home]`. Where a folder's name has spaces in it, where it ends is a guess that rather
-  takes a few words too many. How to run a project does come along, with the `~/repos`
+  such as `/home/...` or `C:\...` shows as `[a path on this PC]`, and an address like `192.168.1.20`
+  or `fd7a:...` as `[an address at home]`. Where a folder's name has spaces in it, where it ends is a
+  guess that rather takes a few words too many. How to run a project does come along, with the `~/repos`
   folder and ports its document names: a session needs those to work on it.
 - The approval requests themselves (only how many wait), events and error texts of jobs.
 

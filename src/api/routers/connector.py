@@ -164,12 +164,13 @@ def _listed(tool: Tool, access: str) -> dict:
 
 
 async def _project_id(ref) -> uuid.UUID | None:
-    """For the log: which project a call was about."""
+    """For the log: which project a call was about, by its key or APEX ID as in find_project."""
     if not isinstance(ref, str) or not ref.strip():
         return None
+    ref = ref.strip().upper()[:30]
     async with AsyncSessionLocal() as db:
         return await db.scalar(select(Project.id).where(
-            Project.key == ref.strip().upper()[:30], Project.deleted_at.is_(None)).limit(1))
+            (Project.key == ref) | (Project.apex_id == ref), Project.deleted_at.is_(None)).limit(1))
 
 
 def _wrong_arguments(e: ValidationError) -> str:

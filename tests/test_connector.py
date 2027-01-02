@@ -305,6 +305,11 @@ async def test_every_call_is_logged_without_its_contents(pc, apx, db):
     assert "zebra" not in str(everything)
 
 
+async def test_a_call_about_a_project_without_a_key_is_logged_as_its_own(pc, project, db):
+    await read(pc, "get_project", project=project["apex_id"])
+    assert str(await db.fetchval("select project_id from events where kind = 'connector.call'")) == project["id"]
+
+
 async def test_a_call_answers_while_events_cannot_be_written(pc, apx, events_unavailable):
     async with events_unavailable():
         assert (await read(pc, "list_projects"))["projects"]
@@ -487,10 +492,19 @@ def test_paths_on_this_pc_are_hidden(path, left):
 @pytest.mark.parametrize("address, hidden", [
     ("192.168.1.20", True), ("10.0.0.7", True), ("172.20.1.1", True), ("100.101.2.3", True),
     ("127.0.0.1", False), ("8.8.8.8", False), ("172.32.1.1", False), ("100.20.1.1", False), ("110.0.0.1", False),
-    ("1.10.0.0.1", False), ("10.0.1", False), ("192.168", False)])
+    ("1.10.0.0.1", False), ("10.0.1", False), ("192.168", False),
+    ("[fd7a:115c:a1e0::12]", True), ("[FE80::abcd%eth0]", True), ("[fc00:1:2:3:4:5:6:7]", True),
+    ("[fe80::192.168.1.20]", True), ("[::ffff:192.168.1.20]", True), ("[::1]", False), ("[2606:4700::1111]", False)])
 def test_addresses_at_home_are_hidden(address, hidden):
     said = reading.shown(f"See http://{address}:8123/x.")
-    assert said == f"See http://{reading.ADDRESS_SHOWN if hidden else address}:8123/x."
+    home = reading.ADDRESS_SHOWN if "[" not in address else address.startswith("[::ffff:") and (
+        f"[::ffff:{reading.ADDRESS_SHOWN}]") or f"[{reading.ADDRESS_SHOWN}]"
+    assert said == f"See http://{home if hidden else address}:8123/x."
+
+
+@pytest.mark.parametrize("text", ["at 12:30:45", "std::face::cd", "a1b2c3:feed::", "fe:80:00:11:22:33", "fdab:12 of them"])
+def test_what_only_looks_like_an_address_stays(text):
+    assert reading.shown(text) == text
 
 
 async def test_a_findings_step_shows_no_path(pc, apx, db):
@@ -576,6 +590,21 @@ async def test_a_long_list_stops_early_and_says_where(pc, client, apx):
         seen += [t["title"] for t in answer["tasks"]]
         offset = answer["next_offset"]
     assert sorted(seen, key=int) == [str(n) for n in range(30)]
+
+
+async def test_a_long_list_within_one_task_is_cut_and_says_so(pc, client, apx):
+    """A row can't be asked for in parts, so what it holds has to fit."""
+    task = (await client.post(f"/api/projects/{apx}/tasks", json={"title": "Waits"})).json()
+    waits = [f"{n} " + "é" * 1_900 for n in range(40)]
+    assert (await client.patch(f"/api/projects/{apx}/tasks/{task['id']}", json={"blocked_by": waits})).status_code == 200
+    for whole, most in ((False, 10_000), (True, 30_000)):
+        text, _ = await call(pc, "list_tasks", limit=1, whole_texts=whole)
+        assert len(text) < most
+        given = json.loads(text)["tasks"][0]["blocked_by"]
+        assert 1 < len(given) < 40 and given[:-1] == waits[:len(given) - 1]
+        assert given[-1] == f"({41 - len(given)} more left out)"
+    await client.patch(f"/api/projects/{apx}/tasks/{task['id']}", json={"blocked_by": ["T-1", "T-2"]})
+    assert (await read(pc, "list_tasks"))["tasks"][0]["blocked_by"] == ["T-1", "T-2"]
 
 
 async def test_decisions_can_be_searched(pc, client, apx):
@@ -825,6 +854,13 @@ async def test_the_same_again_is_one_request(pc, client, apx, db):
     assert await propose(pc, "propose_task", **TASK) == first
     assert (await propose(pc, "propose_task", **{**TASK, "priority": "low"}))["proposal"] != first["proposal"]
     assert await db.fetchval("select count(*) from approval_requests") == 2
+
+
+async def test_the_same_again_after_the_project_got_its_key_is_one_request(pc, client, project, db):
+    first = await propose(pc, "propose_note", project=project["apex_id"], text="x")
+    assert (await client.patch(f"/api/projects/{project['id']}", json={"key": "DEM"})).status_code == 200
+    assert (await propose(pc, "propose_note", project="DEM", text="x"))["proposal"] == first["proposal"]
+    assert await db.fetchval("select count(*) from approval_requests") == 1
 
 
 async def test_the_same_again_while_it_is_being_done(pc, client, apx, db):
