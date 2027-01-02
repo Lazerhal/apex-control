@@ -127,7 +127,10 @@ async def fans(db):
             "profiles": {
                 "normal": kept | {"verdict": "good", "figures": {"cpu": figures, "gpu": figures}},
                 "high_performance": kept | {"verdict": "change", "figures": {
-                    "cpu": figures | {"load_c": 84.0, "hot_minutes": 40}, "gpu": figures}}},
+                    "cpu": figures | {"load_c": 84.0, "hot_minutes": 40}, "gpu": figures}},
+                "quiet_build": kept | {"verdict": "watching", "missing": ["gpu"], "figures": {
+                    "cpu": figures, "gpu": figures | {"load_c": None, "load_minutes": 0}}},
+                "covert_sleep": kept | {"verdict": "watching", "minutes": 0, "figures": {}}},
             "advice": [
                 advice | {"id": str(uuid.uuid4()), "profile": "normal", "state": "made", "closed_at": now.isoformat(),
                           "after": "The CPU is at 74°C under load now, 84°C before"},

@@ -556,6 +556,14 @@ def test_a_pump_is_no_fan():
     assert [c["curve"] for c in judge(heat(cpu={"hot": 84}), full, HIGH).changes] == ["CPU"]
 
 
+async def test_a_minute_with_no_reading_ends_no_hot_spell(session, db, agent):
+    await switched(db, "normal", 100)
+    await ran(db, 90, 88, cpu=(84, 90, 97))
+    await db.execute("delete from machine_readings where sensor = $1 and extract(minute from taken_at)::int % 4 = 0", CPU)
+    state = await fan_check.look(session, NOW)
+    assert state["profiles"]["normal"]["figures"]["cpu"]["hot_minutes"] > 50
+
+
 async def test_heat_from_before_the_switch_doesn_t_count(session, db, agent):
     """Quiet Build may run at 82°C, and the water takes some minutes to cool down after it."""
     await ran(db, 300, 300, cpu=(70, 40, 40))
@@ -748,6 +756,11 @@ async def test_done_by_hand_starts_a_new_look(client, session, db, agent, sent):
     assert got["advice"][0]["state"] == "made" and got["advice"][0]["checking"]
     state = await fan_check.look(session, NOW + timedelta(seconds=30))
     assert state["profiles"]["quiet_build"]["verdict"] == "watching" and len(state["advice"]) == 1
+
+
+async def test_nobody_reads_it_without_signing_in(anon):
+    assert (await anon.get("/api/machine/fans")).status_code == 401
+    assert (await anon.post("/api/machine/fans/look")).status_code == 401
 
 
 async def test_only_hunter_answers(anon, client, session, db, agent, sent):

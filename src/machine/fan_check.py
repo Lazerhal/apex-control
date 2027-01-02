@@ -214,8 +214,11 @@ def measure(minutes: list[Minute], target: Target) -> dict[str, Heat]:
                     close()
                     same, kind = [], now
                 same.append(m)
-                # The first minutes of a run are still the heat of what was on before it
-                if i >= SETTLE and m.temps.get(sensor, 0) > target.hot[name]:
+                # The first minutes of a run are still the heat of what was on before it, and one
+                # with no reading says neither hot nor cool
+                if i < SETTLE or sensor not in m.temps:
+                    continue
+                if m.temps[sensor] > target.hot[name]:
                     streak.append(m.temps)
                     if len(streak) == HOT_STREAK:
                         heat[name].hot.extend(streak)
