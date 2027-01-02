@@ -169,6 +169,18 @@ async def test_a_paused_project_keeps_its_first_build_as_one_job(client, db, on_
     assert await only(client, "ref", "title", "stage") == ("QUT-2", "Quote tracker", "review")
 
 
+async def test_another_request_that_is_merged_first_is_not_the_ideas(client, db, on_github, told):
+    await approve(client, await start(client, on_github))
+    await first_build.run_job(sessions())
+    await db.execute("update change_requests set status = 'review'")
+    await ask(client, db, project="QUT", text="Fix a typo", status="merged")
+    assert sorted((job["ref"], job["title"], job["stage"]) for job in (await board(client))["jobs"]) == [
+        ("QUT-1", "Quote tracker", "review"), ("QUT-2", "Fix a typo", "live")]
+    # Where no approval says which one it was, it goes by what the Ideas page says
+    await db.execute("update approval_requests set proposed_action = proposed_action - 'change_request'")
+    assert ("QUT-2", "Quote tracker") in [(job["ref"], job["title"]) for job in (await board(client))["jobs"]]
+
+
 async def test_a_first_build_that_failed_is_gone_with_its_project(client, db, on_github, told):
     await approve(client, await start(client, on_github))
     await first_build.run_job(sessions())
@@ -245,6 +257,19 @@ async def test_where_a_change_request_is(client, db, shop, values, stage, state,
 async def test_what_githubs_checks_say(client, db, shop, checks, state, said):
     await ask(client, db, status="review", **pr(3))
     await pulls(db, shop, (2, "failure"), (3, checks))
+    assert await only(client, "state", "now") == (state, said)
+
+
+@pytest.mark.parametrize("checks, state, said", [
+    ("failure", "trouble", "GitHub’s checks failed on its pull request. APEX has that from an earlier look."),
+    ("success", "approval",
+     "Its pull request passed GitHub’s checks and waits for you. APEX has that from an earlier look."),
+    ("unknown", "approval", "Its pull request waits for you."),
+])
+async def test_checks_kept_from_an_earlier_look_say_so(client, db, shop, checks, state, said):
+    await ask(client, db, status="review", **pr(3))
+    await pulls(db, shop, (3, checks))
+    await db.execute("""update repo_activity set open_prs = jsonb_set(open_prs, '{0,ci_carried}', 'true')""")
     assert await only(client, "state", "now") == (state, said)
 
 
@@ -454,6 +479,26 @@ async def test_a_service_read_long_ago_is_not_called_live(client, db, shop):
     assert await only(client, "state", "now") == once
 
 
+async def test_a_service_read_long_ago_is_not_called_reverted(client, db, shop, tmp_path):
+    _, gone = commits(tmp_path / "shop", "Widen (#12)", 'Revert "Widen (#12)" (#13)')
+    await db.execute("update projects set local_path = $1", str(tmp_path / "shop"))
+    await ask(client, db, status="merged", **pr(12))
+    await host(db, shop, f"SUCCESS {gone} x")
+    assert await only(client, "now") == ("Merged, and reverted since.",)
+    await db.execute("update service_reads set error = 'HTTP 500'")
+    assert await only(client, "state", "now") == (
+        "merged", "Merged. Railway ran a version it was taken out of, but APEX couldn’t look again lately.")
+
+
+@pytest.mark.parametrize("path", [".", "~nobody-by-this-name/shop", "/" + "x" * 400, "/nowhere/shop"])
+async def test_a_folder_that_is_none_spoils_nothing(client, db, shop, path):
+    await db.execute("update projects set local_path = $1", path)
+    await ask(client, db, status="merged", **pr(12))
+    await host(db, shop, "SUCCESS 0123456 Later (#13)")
+    assert await only(client, "state", "now") == (
+        "merged", "Merged. APEX can’t tell whether the version that runs has it.")
+
+
 async def looked_up(folder, number, commit="HEAD", asked=None):
     workflow._kept.clear()
     cr = ChangeRequest(pr_number=number, created_at=asked or hours_ago(1))
@@ -479,6 +524,10 @@ async def test_one_from_before_what_was_read_may_be_there(tmp_path, monkeypatch)
     assert await looked_up(folder, 12) is None  # it is there, but further back
     monkeypatch.setattr(workflow, "MAX_LOG", 4)
     assert (await looked_up(folder, 12), await looked_up(folder, 11)) == ("in", "out")
+    # Nor does an old origin/main that has it say that this version hasn't
+    git(folder, "update-ref", "refs/remotes/origin/main", "HEAD~2")
+    monkeypatch.setattr(workflow, "MAX_LOG", 2)
+    assert await looked_up(folder, 12) is None
 
 
 async def test_a_change_that_came_in_through_another_branch_is_there(tmp_path):

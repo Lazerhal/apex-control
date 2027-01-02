@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import Link from 'next/link';
 import { apiFetch } from '@/lib/api';
 import { ago } from '@/lib/reports';
-import { action, headline, LOAD_MS, moves, moveWords, others, startWatch, type Board, type Job, type Move, type WatchStatus } from '@/lib/workflow';
+import { action, headline, LOAD_MS, moves, moveWords, others, startWatch, visible, type Board, type Job, type Move, type WatchStatus } from '@/lib/workflow';
 import styles from './workflow.module.css';
 
 const LESS_MOTION = '(prefers-reduced-motion: reduce)';
@@ -21,7 +21,6 @@ const STATUS: Record<WatchStatus, { text: string; color: string }> = {
   hidden: { text: 'Paused', color: '#9CA3AF' },
 };
 
-const SHOWN = 6; // of a stage's jobs, and each one that needs a look, until he asks for all
 const GLIDE_MS = 700;
 
 const cards = (route: HTMLElement | null) => Array.from(route?.querySelectorAll<HTMLElement>('[data-job]') ?? []);
@@ -57,12 +56,14 @@ export default function WorkflowPage() {
   const [status, setStatus] = useState<WatchStatus>('connecting');
   const [failed, setFailed] = useState(false);
   const [all, setAll] = useState<ReadonlySet<string>>(() => new Set());
+  const [focused, setFocused] = useState<string>(); // the card the keyboard was on when this board came
   const lessMotion = useSyncExternalStore(watchMotion, () => window.matchMedia(LESS_MOTION).matches, () => true);
 
   const route = useRef<HTMLDivElement>(null);
   const shown = useRef<Board | null>(null);
   // Where the cards were just before a board in which something moved, and the card the keyboard was on
   const before = useRef<{ places: Map<string, DOMRect>; focus: string | undefined } | null>(null);
+  const glides = useRef<Animation[]>([]);
 
   useEffect(() => startWatch({
     load: () => apiFetch('/api/workflow', { signal: AbortSignal.timeout(LOAD_MS) }),
@@ -70,10 +71,12 @@ export default function WorkflowPage() {
     onBoard: next => {
       const fresh = moves(shown.current, next);
       shown.current = next;
+      const focus = document.activeElement?.closest<HTMLElement>('[data-job]')?.dataset.job;
+      setFocused(focus);
       if (fresh.length) {
         before.current = {
           places: new Map(cards(route.current).map(card => [card.dataset.job!, card.getBoundingClientRect()])),
-          focus: document.activeElement?.closest<HTMLElement>('[data-job]')?.dataset.job,
+          focus,
         };
         setMoved(fresh);
         setMovedAt(new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
@@ -98,6 +101,8 @@ export default function WorkflowPage() {
 
   // A job that reached another stage glides there from where it was
   useLayoutEffect(() => {
+    if (still) glides.current.forEach(glide => glide.cancel());
+    glides.current = glides.current.filter(glide => glide.playState === 'running');
     const was = before.current;
     before.current = null;
     if (!was) return;
@@ -109,10 +114,10 @@ export default function WorkflowPage() {
       const to = card.getBoundingClientRect();
       if (from.left === to.left && from.top === to.top) continue;
       const travels = moved.some(move => move.id === id);
-      card.animate(
+      glides.current.push(card.animate(
         [{ transform: `translate(${from.left - to.left}px, ${from.top - to.top}px)`, zIndex: travels ? 1 : 0 }, { transform: 'none', zIndex: travels ? 1 : 0 }],
         { duration: travels ? GLIDE_MS : GLIDE_MS / 2, easing: 'cubic-bezier(.2, .7, .2, 1)' },
-      );
+      ));
     }
   }, [board, moved, still]);
 
@@ -147,7 +152,7 @@ export default function WorkflowPage() {
             <ol className={styles.stages}>
               {board.stages.map((stage, i) => {
                 const jobs = board.jobs.filter(job => job.stage === stage.id);
-                const list = all.has(stage.id) ? jobs : jobs.filter((job, n) => n < SHOWN || job.state === 'trouble');
+                const list = all.has(stage.id) ? jobs : visible(jobs, focused);
                 return (
                   <li key={stage.id} className={styles.stage} data-gate={stage.id === 'approval'}
                     data-moving={jobs.some(job => job.state === 'moving')} data-waits={jobs.some(job => job.state === 'approval')}>

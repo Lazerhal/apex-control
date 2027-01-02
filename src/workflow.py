@@ -105,9 +105,12 @@ class History:
 
     def named_since(self, at: datetime) -> bool:
         """Whether every commit on main since then is here and names its pull request, so one not found isn't
-        in it. Only what was read can say so: it has to reach back past that time."""
-        return self.main[-1][0] < at and all(
-            number is not None for when, number in self.main if when >= at)
+        in it."""
+        return self.reaches(at) and all(number is not None for when, number in self.main if when >= at)
+
+    def reaches(self, at: datetime) -> bool:
+        """Whether what was read goes back past that time. If not, what is missing may be further back."""
+        return self.main[-1][0] < at
 
 
 def pull_number(subject: str) -> int | None:
@@ -208,8 +211,19 @@ async def _look_up(repos: Repos, folder: Path, commit: str, cr: ChangeRequest, p
         return REVERTED if cr.pr_number in there.reverted else IN
     if there.named_since(cr.created_at):  # it was merged after that
         return OUT
+    if not there.reaches(cr.created_at):
+        return None
     newest = await repos.pulls_in(folder, f"refs/remotes/origin/{project.primary_branch or 'main'}")
     return OUT if newest and cr.pr_number in newest.numbers else None
+
+
+def _checkout(project: Project) -> Path | None:
+    """The project's folder on this PC, if that is what its record names."""
+    try:
+        folder = Path(project.local_path or "").expanduser()
+        return folder if folder.is_absolute() and folder.is_dir() else None
+    except (OSError, RuntimeError, ValueError):  # no such user, a name that is too long, a folder that is shut
+        return None
 
 
 async def _left_from(repos: Repos, folder: Path) -> str | None:
@@ -253,7 +267,7 @@ async def _merged(cr: ChangeRequest, project: Project, known: "Known") -> tuple[
         return LIVE, "Live: it is in the version that runs on this PC."
     if not hosts:
         return MERGED, "Merged. APEX has no record of this project’s deploys."
-    folder = Path(project.local_path).expanduser() if project.local_path else None
+    folder = _checkout(project)
 
     async def has(feed, label: str) -> str | None:
         """What is known of one of the service's deploys."""
@@ -263,17 +277,18 @@ async def _merged(cr: ChangeRequest, project: Project, known: "Known") -> tuple[
             return None
         if pull_number(found[2] or "") == cr.pr_number:
             return IN
-        return await _look_up(repos, folder, found[1], cr, project) if folder and folder.is_absolute() and folder.is_dir() else None
+        return await _look_up(repos, folder, found[1], cr, project) if folder else None
 
-    runs, ran, older, failed, rid = [], [], [], [], []
+    runs, ran, older, failed, rid, was_rid = [], [], [], [], [], []
     for row in hosts:
         feed = feed_from_row(row, known.now)
         name = f"{feed.name} on {feed.source_name}" if len(hosts) > 1 and feed.name else feed.source_name
         there = await has(feed, "Live")
+        # A read that failed keeps what the last good one said
         if there == REVERTED:
-            rid.append(name)
+            (rid if feed.state == "ok" else was_rid).append(name)
         elif there == IN:
-            (runs if feed.state == "ok" else ran).append(name)  # a read that failed keeps the last good one
+            (runs if feed.state == "ok" else ran).append(name)
         elif feed.state == "ok":
             # Only a deploy that had it: one that failed before the merge, or after, says nothing about it
             if feed.status in railway.FAILED | render.FAILED and await has(feed, "Latest") == IN:
@@ -292,6 +307,9 @@ async def _merged(cr: ChangeRequest, project: Project, known: "Known") -> tuple[
         return MERGED, f"Merged. {' and '.join(ran)} ran it, but APEX couldn’t look again lately."
     if older:
         return WAITING, f"Merged. {' and '.join(older)} ran an older version when APEX last looked."
+    if was_rid:
+        return MERGED, (f"Merged. {' and '.join(was_rid)} ran a version it was taken out of, but APEX couldn’t look "
+                        "again lately.")
     return MERGED, "Merged. APEX can’t tell whether the version that runs has it."
 
 
@@ -318,15 +336,19 @@ def _review(cr: ChangeRequest, project: Project, known: Known) -> tuple[str, str
             and github.open_pr_count == len(github.open_prs) and not github.open_pr_count_capped):
         return WAITING, "Its pull request isn’t open any more. Forge hasn’t taken note of that yet."
     checks = pull.ci if pull else None
+    # The ingestor ran out of time for this one and kept what it knew of the same commit
+    earlier = " APEX has that from an earlier look." if pull and pull.ci_carried else ""
     if checks == "failure":
-        return TROUBLE, "GitHub’s checks failed on its pull request."
+        return TROUBLE, f"GitHub’s checks failed on its pull request.{earlier}"
     if checks == "pending":
-        return WAITING, "GitHub’s checks still ran on its pull request when APEX last looked."
+        return WAITING, f"GitHub’s checks still ran on its pull request when APEX last looked.{earlier}"
     passed = " passed GitHub’s checks and" if checks == "success" else ""
-    if cr.status == "approved":
-        return APPROVAL, f"You approved it. Its pull request{passed} waits for your merge."
     some = " Only some of GitHub’s checks were read." if checks == "partial" else ""
-    return APPROVAL, f"Its pull request{passed} waits for you.{some}"
+    if not passed and not some:  # nothing is said of them
+        earlier = ""
+    if cr.status == "approved":
+        return APPROVAL, f"You approved it. Its pull request{passed} waits for your merge.{some}{earlier}"
+    return APPROVAL, f"Its pull request{passed} waits for you.{some}{earlier}"
 
 
 async def _place(cr: ChangeRequest, project: Project, known: Known) -> tuple[str, str, str]:

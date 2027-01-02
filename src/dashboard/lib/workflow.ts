@@ -73,6 +73,14 @@ export function action(job: Job): Action {
   return { label: 'Open Forge', href: '/dashboard/forge', outside: false };
 }
 
+const SHOWN = 6;
+
+// The cards of a stage until he asks for all: the first few, each one that waits for his OK or needs a look, and
+// the one the keyboard is on
+export function visible(jobs: Job[], focused: string | undefined): Job[] {
+  return jobs.filter((job, n) => n < SHOWN || job.state === 'approval' || job.state === 'trouble' || job.id === focused);
+}
+
 // ── What moved ────────────────────────────────────────────────────
 
 export type Move = { id: string; ref: string; from: string | null; to: string }; // from: null for a new job

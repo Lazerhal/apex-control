@@ -88,6 +88,7 @@ class Known:
     requests: dict[str, ApprovalRequest]  # by type: it waits for Hunter, or is approved and not done
     project: Project | None = None
     builds: tuple[ChangeRequest, ...] = ()  # of the project, oldest first
+    started: frozenset[str] = frozenset()   # the keys of those that a first-build approval queued
     tasks: dict[str, Task] = field(default_factory=dict)  # of the project, if a first build is asked for
 
 
@@ -162,8 +163,12 @@ def _as_project(known: Known, build: str) -> Standing:
     alive = [cr for cr in known.builds if cr.status not in first_build.GAVE_UP]
     merged = next((cr for cr in alive if cr.status == "merged"), None)
     cr = merged or next((cr for cr in alive if cr.status in ("review", "approved")), None) or next(iter(alive), None)
-    builds = {"build": cr and cr.key, "lost": tuple(
-        one.key for one in known.builds if one.status in first_build.GAVE_UP and (not cr or one.number < cr.number))}
+    # Which ones are the idea's own, for the Workflow page: another request of the project may be merged first
+    own = [one for one in known.builds if one.key in known.started]
+    its = next((one for one in reversed(own) if one.status not in first_build.GAVE_UP), cr)
+    builds = {"build": its and its.key, "lost": tuple(
+        one.key for one in own or known.builds
+        if one.status in first_build.GAVE_UP and (not its or one.number < its.number))}
     if project.stage in first_build.OVER:
         return Standing("closed", None, f"Its project {key} is {project.stage}.", **builds)
     if merged:
@@ -195,7 +200,7 @@ def _as_project(known: Known, build: str) -> Standing:
 
 
 async def all_known(db: AsyncSession, ideas: list[Idea]) -> dict[uuid.UUID, Known]:
-    """What the other steps keep about these ideas, in four queries however many there are."""
+    """What the other steps keep about these ideas, in a handful of queries however many there are."""
     requests: dict[str, dict[str, ApprovalRequest]] = defaultdict(dict)
     for req in await db.scalars(
             select(ApprovalRequest)
@@ -206,8 +211,14 @@ async def all_known(db: AsyncSession, ideas: list[Idea]) -> dict[uuid.UUID, Know
         # The newest of a type, as each step's own open_request() has it
         requests[str((req.proposed_action or {}).get("idea_id"))][req.type] = req
     ids = [idea.promoted_to_project_id for idea in ideas if idea.promoted_to_project_id]
-    projects, builds, tasks = {}, defaultdict(list), defaultdict(dict)
+    projects, builds, started, tasks = {}, defaultdict(list), defaultdict(set), defaultdict(dict)
     if ids:
+        for idea_id, key in await db.execute(
+                select(ApprovalRequest.proposed_action["idea_id"].astext,
+                       ApprovalRequest.proposed_action["change_request"].astext)
+                .where(ApprovalRequest.type == first_build.KIND,
+                       ApprovalRequest.proposed_action["change_request"].astext.is_not(None))):
+            started[idea_id].add(key)
         projects = {project.id: project for project in await db.scalars(
             select(Project).where(Project.id.in_(ids), Project.deleted_at.is_(None)))}
         for cr in await db.scalars(select(ChangeRequest).where(ChangeRequest.project_id.in_(ids))
@@ -219,6 +230,7 @@ async def all_known(db: AsyncSession, ideas: list[Idea]) -> dict[uuid.UUID, Know
             tasks[task.project_id][task.apex_task_id] = task
     return {idea.id: Known(requests.get(str(idea.id), {}), projects.get(idea.promoted_to_project_id),
                            tuple(builds.get(idea.promoted_to_project_id, ())),
+                           frozenset(started.get(str(idea.id), ())),
                            tasks.get(idea.promoted_to_project_id, {})) for idea in ideas}
 
 

@@ -46,6 +46,18 @@ describe('the headline', () => {
   });
 });
 
+describe('the cards of a stage', () => {
+  const seen = (states, focused) => lib.visible(states.map((state, i) => job(i, { state })), focused).map(j => j.id);
+  test('are the first six, and each one that wants something from him', () => {
+    assert.deepEqual(seen(Array(8).fill('waiting')), [0, 1, 2, 3, 4, 5]);
+    assert.equal(seen(Array(8).fill('approval')).length, 8);
+    assert.deepEqual(seen([...Array(7).fill('approval'), 'trouble', 'waiting']), [0, 1, 2, 3, 4, 5, 6, 7]);
+  });
+  test('keep the one the keyboard is on', () => {
+    assert.deepEqual(seen(Array(8).fill('waiting'), 7), [0, 1, 2, 3, 4, 5, 7]);
+  });
+});
+
 describe('where a card leads', () => {
   const pr = 'https://github.com/Lazerhal/apex-control/pull/3';
   const to = extra => { const { label, href, outside } = lib.action(job(1, extra)); return [label, href, outside]; };
