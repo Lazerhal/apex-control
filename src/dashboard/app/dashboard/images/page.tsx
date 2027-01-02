@@ -317,7 +317,7 @@ export default function ImagesPage() {
         </p>
       </fieldset>
 
-      {queue && <Notice tone="info">{queue}</Notice>}
+      {queue && loaded?.filter === project && <Notice tone="info">{queue}</Notice>}
       {[error, loadError].filter(Boolean).map(message => <Notice key={message} tone="error">{message}</Notice>)}
 
       {list && (
