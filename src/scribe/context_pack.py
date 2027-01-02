@@ -137,6 +137,7 @@ class Blob:
     sha: str
     size: int
     regular: bool  # a file: not a symlink
+    executable: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,7 +209,7 @@ async def tree(folder: Path, commit: str) -> list[Blob]:
         if len(parts) != 4 or parts[1] != "blob" or not _safe(path):
             continue  # the end, a submodule, or a name no one should have to read
         mode, _, sha, size = parts
-        blobs.append(Blob(path, sha, int(size), mode.startswith("100")))
+        blobs.append(Blob(path, sha, int(size), mode.startswith("100"), mode == "100755"))
     return blobs
 
 

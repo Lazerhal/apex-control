@@ -64,9 +64,11 @@ def test_requests_that_only_read_run_at_once(text, command):
     ("Add a note to GGD that the sitemap is broken", "/note GGD the sitemap is broken"),
     ("note for DCL: the cutlist export is slow", "/note DCL the cutlist export is slow"),
     ("new idea: a quote tracker for the shop. It reads emails and drafts quotes.",
-     "/idea a quote tracker for the shop | It reads emails and drafts quotes"),
+     "/idea a quote tracker for the shop | a quote tracker for the shop. It reads emails and "
+     "drafts quotes."),
     ("I have an idea for a coolant calculator",
      "/idea a coolant calculator | a coolant calculator"),
+    ("new idea: Coolant calc | works out mixes", "/idea Coolant calc | works out mixes"),
     ("have Forge add dark mode on APX", "/forge APX add dark mode"),
     ("forge APX: add a footer", "/forge APX add a footer"),
     ("research the best CNC coolant", "/scout the best CNC coolant"),

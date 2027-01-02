@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from src import approval_rules, approvals, idea_build
+from src import approval_rules, approvals, idea_build, idea_intake
 from src.api.routers.approvals import owner
 from src.auth import get_current_user_or_bot
 from src.db.session import get_db
@@ -22,7 +22,8 @@ async def list_ideas(status: SafeText | None = None, db: AsyncSession = Depends(
 
 @router.post("", response_model=IdeaResponse, status_code=status.HTTP_201_CREATED)
 async def create_idea(data: IdeaCreate, db: AsyncSession = Depends(get_db)):
-    idea = Idea(**data.model_dump())
+    idea = Idea(**data.model_dump(exclude={"ask"}),
+                clarification_state=idea_intake.begin() if data.ask else {})
     db.add(idea)
     await db.commit()
     await db.refresh(idea)

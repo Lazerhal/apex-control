@@ -523,10 +523,11 @@ Send Austin a voice memo (up to 5 minutes; an audio file or a forwarded track is
 ignored; a memo whose length can't be read is refused before it is opened) and it replies with
 what it heard ("Heard: ..."), then
 handles the words like a typed message: a request as above, anything else to Hermes. A spoken
-"yes" never confirms anything: only a typed one does. The words are worked out on this PC by
+"yes" never confirms anything: only a typed one does. A memo sent as a reply to a question about an
+idea is the answer to it ("/idea" below). The words are worked out on this PC by
 faster-whisper (`POST /api/austin/transcribe`, `src/voice.py`); nothing is sent to an outside
 service, the audio goes to the worker through a pipe and is never written to disk, and the words
-are not stored (a `hermes.transcribe` row in `model_runs`, without them).
+are not stored by it (a `hermes.transcribe` row in `model_runs`, without them).
 
 faster-whisper runs in a process of its own (`src/voice_worker.py`), one per step, so a step that
 hangs is killed (fetching the model: 30 minutes; a memo: 10) and its card memory goes with it.
@@ -707,8 +708,8 @@ note - Add a note: /note KEY text, or /note KEY for the last ones
 decide - Log a decision: /decide KEY what because why, or /decide KEY for the ones that stand
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
-idea - Log an idea: /idea title | description
-build - Ideas, or a build spec for one: /build, or /build ref
+idea - Log an idea: /idea your idea; /idea ref for what is known of one
+build - Ideas, a build spec for one, or its repo: /build, /build ref, or /build ref repo
 recommend - Open findings: /recommend or /recommend KEY; /recommend ref status marks one
 weekly - What happened in the last 7 days: /weekly, or /weekly days
 friction - What keeps getting in the way: /friction, or /friction KEY text to log something
@@ -766,8 +767,106 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   `/build ref` then shows the spec. While the GPU is held (`/gpu`) it waits. A spec the model
   gives none for (an error, a timeout, an empty answer) is tried again in the next rounds, 12 tries
   at most, then the request ends as failed without counting against `idea.to_spec`; so does one
-  whose idea was deleted or moved on meanwhile. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
-  pipeline in Stage 6.
+  whose idea was deleted or moved on meanwhile. What you do with the spec then is under "An idea's
+  build spec", below, and the repo after that under "A repo from an approved spec".
+
+### /idea: idea intake
+
+Tell Austin an idea in your own words: `/idea ...`, "I have an idea for ..." (typed or as a voice
+memo, then `yes`), or New idea on the Ideas page. It is kept word for word, and Austin then asks
+about what it leaves out, one short question at a time (`src/idea_intake.py`).
+
+- **The fields** are the problem, who it's for, the first version, how it could earn, its limits, how
+  people find it, and why you. The local model on this PC (`local` in LiteLLM, logged as
+  `idea.intake` in `model_runs`) reads the idea and gives, for each, either your exact words or a
+  guess and a question. The code checks that such words really are in your text; anything else is
+  marked as a guess, in Telegram and on the Ideas page. Ideas never go to an outside model.
+- **Answering:** reply to the question's message in Telegram (swipe it, or right-click and Reply),
+  typed or as a voice memo. Reply `skip` or `stop` for that. Only a reply counts: any other message
+  or command goes where it always goes, also while a question is open. A second reply to the same
+  question changes your answer, and Austin says what it was.
+- At most five questions come in one go. `/idea ref` shows what is known, `/idea ref ask` goes on
+  with what is still open (also for an idea from before intake), `/idea ref stop` ends the
+  questions, and `/idea ref money <text>` sets a part yourself (`problem`, `audience`, `version`,
+  `money`, `limits`, `reach` or `fit`).
+- **Without the local model** (it is down, or the GPU is held or busy for a minute), the questions
+  are fixed ones and nothing is guessed.
+- Everything is on the idea (`ideas.clarification_state`), and a question's last line says which one
+  it is, so the questions go on after a restart and an answer works days later. Only what you send in
+  the seconds the bot itself restarts is dropped, like any message then: reply again. The bot asks
+  `GET /api/ideas/intake/due` every 15 seconds what to send next.
+- `/build ref` gives the local model your answers along with the idea. Answers you send after the spec
+  is drafted are kept but aren't in it: Austin says so, and `/build ref redo` drafts it again with them.
+  Ideas from before intake are left alone until you ask.
+
+### An idea's build spec
+
+Once `/build ref` has drafted a spec, it waits for you, in Telegram and on the Ideas page (open the
+idea, then Read the spec):
+
+- **Approve it:** `/build ref approve 2`, with the version you read, or Approve this version. The
+  idea is then `spec_approved`, and that is what its repo starts from (below). Nothing else happens.
+- **Have it changed:** `/build ref redo <what to change>`, or Ask for another draft. That files an
+  `idea.to_spec` request like the first one (L2, so `/approve` it); the local model then writes the
+  spec again with that change and leaves the rest. Without a change it starts over from the idea as it
+  is now, for when you have told Austin more about it. Asking again replaces a request that still
+  waits for your OK.
+- **Change it yourself:** Edit, on the Ideas page.
+
+Every draft and every edit is a new version, and it always takes your approval back. The ten before
+it are kept: `/build ref v1` shows one, and the Ideas page can bring it back. When you edit or approve
+the spec while another draft is asked for, that request ends, so a draft never replaces your own word.
+
+A spec has seven sections (`SECTIONS` in `src/idea_spec.py`). A draft that leaves one empty is tried
+again, three times in all; then it is kept, and the empty ones are named. It can't be approved until
+something stands there ("None" will do).
+
+The local model works from the idea and, where they are there, from what you answered when Austin asked
+about it and from its score's explanation; never from another model's guesses. Everything is on the
+idea: the newest text in `structured_description`, the rest in `clarification_state` under `spec`. The
+page uses `/api/ideas/{id}/spec` (`src/api/routers/idea_specs.py`); only you can change or approve.
+
+### A repo from an approved spec
+
+Once you have approved a spec, `/build ref repo` works out the project it would become and files an
+`idea.scaffold` request that says exactly what will be made: the name, the project key, the type, the
+folder and every file (`src/scaffold.py`). The Ideas page does the same under Repo and project, and
+shows what is in each file. Nothing is made until you `/approve` it and `/confirm` the code (L3, and
+the type never moves up). About a minute later the `idea-scaffolds` job:
+
+- makes the folder in `~/repos` (`SCAFFOLD_DIR`), a git repo with the starter files in one commit;
+- registers the project in APEX, in planning, with the spec's first steps as its tasks;
+- links the idea to it (`promoted`), and Austin tells you.
+
+To choose something yourself, ask again with it; the new request replaces the one that waits:
+
+    /build 3fa2c1 repo key=QTR name=Quote tracker type=saas folder=quote-tracker
+
+What you read is what is made: the job works it out again and compares it with the text you approved.
+When the spec, the templates or anything else changed since, it makes nothing and says so, in Telegram and
+on the Ideas page. It never
+writes over a folder, a repo or a project key that is there. A try that fails takes away what it made and
+drops `idea.scaffold` to L1 like any failure (`/promote idea.scaffold` brings it back to L3); one that APEX
+was stopped in is cleared up and done again. While APEX is paused it waits. When you delete the project, the
+idea goes back to its approved spec and can become one again; the folder stays, and the next one
+is called `quote-tracker-2`.
+
+**GitHub** is a step of its own, for when you want it: `/build ref repo github` (or Put it on GitHub on the
+Ideas page) files a request (`idea.scaffold.github`, L3 too) for a new repo of the same name under
+`GITHUB_USERNAME`, always private, with the main branch as it is at that moment. It uses the `gh` login of
+the user the API runs as, which has to be allowed to make repos. If a repo of that name is there, or the
+folder has a remote already, APEX leaves it alone. Every version of every file that would go up is looked
+through for keys and passwords first. It deletes nothing on GitHub: when a push fails, Austin says what to
+look for. The repo's address goes into APEX, not into the files of the repo.
+
+**The files** (`src/scaffold_files.py`): `docs/` and `APEX.md` as Scribe writes them, filled in from the
+spec, with *Missing* where it says nothing; the spec itself in `docs/spec.md`; a `README.md`, `CLAUDE.md` and
+`.gitignore`; and whatever else the type's folder in apex-project-templates has, from the checkout in
+`~/repos/apex-project-templates` (`SCAFFOLD_TEMPLATES_DIR`) as it last got it from GitHub. In a template's
+Markdown, `[Project Name]`, `[repo]`, `[stage]` and the made-up APEX ID are filled in. The templates' own
+`APEX.md` and `docs/project-overview.md` are not used: they are in an older form that APEX can't read back,
+and the SaaS one states DIY Cutlist's facts. A file that looks like it holds a key or a password stops it.
+There is no code to start from yet: a template that gets some passes it on as it is.
 
 ### /friction: Oracle's friction log
 
@@ -829,10 +928,10 @@ type back one level at once (L4 to L3, L2 to L1, and L3 to L1, never to L2, whic
 the confirm code) and Austin says so. A sub-type (`sentinel.restart.retry`) shares its parent's
 level and record. Only runs filed at the type's current level, since its last change, count: after
 20 clean ones in a row Austin offers to move it up one level, which only you can do:
-`/promote <type>`. Money, secrets, deploys, outreach, shutdown and reboot never move up, nor do
-types outside the master plan's table. The one exception: after a failure drops shutdown or
-reboot to L1, `/promote machine.shutdown` (or `machine.reboot`) brings it back to L3, with its
-confirm code, and never higher. The dashboard lists every type's level and clean runs
+`/promote <type>`. Money, secrets, deploys, outreach, shutdown, reboot and new repos never move up,
+nor do types outside the master plan's table. The one exception: after a failure drops shutdown,
+reboot or new repos to L1, `/promote machine.shutdown` (or `machine.reboot`, `idea.scaffold`) brings
+it back to L3, with its confirm code, and never higher. The dashboard lists every type's level and clean runs
 (`GET /api/approvals/levels`).
 
 A late or wrong code, or one sent from the other place (a Telegram code on the dashboard), ends

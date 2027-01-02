@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, apiFetch } from '@/lib/api';
 import {
   type Idea,
+  type IdeaIntake,
   type SortMode,
   TITLE_MAX,
   ago,
@@ -12,15 +13,20 @@ import {
   filterIdeas,
   ideaFormError,
   ideaPayload,
+  intakeState,
   saveError,
   sortIdeas,
   statusOptions,
 } from '@/lib/ideas';
+import RepoSection from './repo-section';
+import SpecSection from './spec-section';
 
 const STATUS_COLORS: Record<string, string> = {
   new: '#8B5CF6',
   promoted: '#10B981',
   rejected: '#6B7280',
+  spec_ready: '#F59E0B',
+  spec_approved: '#10B981',
 };
 
 function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
@@ -56,6 +62,23 @@ const smallButton = {
   flexShrink: 0,
 } as const;
 
+function Intake({ id, status, intake }: { id: string; status: string; intake: IdeaIntake }) {
+  return (
+    <div style={{ borderTop: '1px solid var(--border)', paddingTop: '10px', marginBottom: '10px' }}>
+      {intake.fields.filter(f => f.value).map(f => (
+        <div key={f.name} style={{ fontSize: '12px', marginBottom: '8px' }}>
+          <div style={{ color: 'var(--text-muted)', marginBottom: '2px' }}>
+            {f.label}
+            {f.source === 'guess' && <span style={{ color: '#F59E0B', fontFamily: 'var(--mono)' }}> · the model’s guess</span>}
+          </div>
+          <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: f.source === 'guess' ? 'var(--text-secondary)' : 'var(--text-primary)', fontStyle: f.source === 'guess' ? 'italic' : 'normal' }}>{f.value}</div>
+        </div>
+      ))}
+      <div style={{ fontSize: '11px', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>{intakeState({ id, status, intake })}</div>
+    </div>
+  );
+}
+
 export default function IdeasPage() {
   const [ideas, setIdeas] = useState<Idea[]>([]);
   const [loading, setLoading] = useState(true);
@@ -69,6 +92,8 @@ export default function IdeasPage() {
   const [description, setDescription] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // An open idea's spec loads by itself; this tells it that Refresh was pressed
+  const [refreshes, setRefreshes] = useState(0);
 
   // Counts loads, so only the newest one's answer reaches the page when two overlap
   const latestLoad = useRef(0);
@@ -94,6 +119,11 @@ export default function IdeasPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // An open idea loads its spec, which changes its status: the list then shows the same
+  const showStatus = useCallback((id: string, status: string) => {
+    setIdeas(prev => prev.map(i => i.id === id && i.status !== status ? { ...i, status } : i));
+  }, []);
 
   const save = async () => {
     const form = { title, description };
@@ -123,7 +153,9 @@ export default function IdeasPage() {
     }
   };
 
-  const shown = sortIdeas(filterIdeas(ideas, { status, search }), sort);
+  // The open idea stays, also when a step in it gives it another status than the one picked below
+  const matching = filterIdeas(ideas, { status, search });
+  const shown = sortIdeas(ideas.filter(i => i.id === open || matching.includes(i)), sort);
   const counts = countIdeas(ideas);
   const titleLength = charCount(title.trim());
 
@@ -138,7 +170,7 @@ export default function IdeasPage() {
             Every idea logged from Telegram or here, newest first or by score
           </p>
         </div>
-        <button onClick={() => load()} style={smallButton}>Refresh</button>
+        <button onClick={() => { setRefreshes(n => n + 1); load(); }} style={smallButton}>Refresh</button>
         <button
           onClick={() => { setAdding(a => !a); setFormError(null); }}
           // The form stays open while a save runs, so its result (or error) is never lost
@@ -197,15 +229,15 @@ export default function IdeasPage() {
       )}
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <Chip label="all" active={status === 'all'} onClick={() => setStatus('all')} />
-        {statusOptions(ideas).map(s => <Chip key={s} label={s} active={status === s} onClick={() => setStatus(s)} />)}
+        <Chip label="all" active={status === 'all'} onClick={() => { setStatus('all'); setOpen(null); }} />
+        {statusOptions(ideas).map(s => <Chip key={s} label={s} active={status === s} onClick={() => { setStatus(s); setOpen(null); }} />)}
       </div>
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="newest" active={sort === 'newest'} onClick={() => setSort('newest')} />
         <Chip label="highest score" active={sort === 'score'} onClick={() => setSort('score')} />
         <input
           value={search}
-          onChange={e => setSearch(e.target.value)}
+          onChange={e => { setSearch(e.target.value); setOpen(null); }}
           placeholder="Search ideas"
           aria-label="Search ideas"
           style={{ ...inputStyle, width: '220px', padding: '6px 12px', fontSize: '12px', borderRadius: '20px' }}
@@ -245,11 +277,14 @@ export default function IdeasPage() {
                 {isOpen && (
                   <div style={{ marginTop: '10px' }}>
                     <div style={{ fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: '10px' }}>{idea.raw_description}</div>
+                    {idea.intake && <Intake id={idea.id} status={idea.status} intake={idea.intake} />}
                     {idea.recommendation && (
                       <div style={{ fontSize: '12px', marginBottom: '6px' }}>
                         <span style={{ color: 'var(--text-muted)' }}>Recommendation: </span>{idea.recommendation}
                       </div>
                     )}
+                    <SpecSection ideaId={idea.id} refresh={refreshes} onStatus={showStatus} />
+                    <RepoSection ideaId={idea.id} status={idea.status} refresh={refreshes} onStatus={showStatus} />
                   </div>
                 )}
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)', marginTop: '8px' }}>
