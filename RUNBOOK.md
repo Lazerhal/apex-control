@@ -111,10 +111,13 @@ sudo systemctl restart apex-api apex-dashboard
 ```
 
 If the log (`journalctl -u apex-dashboard -n 40 --no-pager`) says that it can't find a production
-build, a build was cut off. Build it again:
+build, a build was cut off. Build it again. The supervisor is off meanwhile, or Sentinel restarts the
+dashboard halfway through:
 
 ```sh
-cd ~/repos/apex-control/src/dashboard && npm ci && npm run build && sudo systemctl restart apex-dashboard
+sudo systemctl stop apex-supervisor.timer apex-supervisor.service
+cd ~/repos/apex-control/src/dashboard && npm ci && npm run build && sudo systemctl restart apex-dashboard && echo BUILT
+sudo systemctl start apex-supervisor.timer
 ```
 
 **It worked** when the login page opens on your phone.
@@ -213,7 +216,7 @@ Put it in place of `put-it-here`, and do this again in every new window:
 
 ```sh
 export OLD=put-it-here
-git log -1 --format='%h %cd %s' ${OLD:?} && git diff --name-only --diff-filter=A ${OLD:?} HEAD -- src/db/migrations/versions
+git log -1 --format='%h %cd %s' ${OLD:?} && git diff --name-only --diff-filter=A ${OLD:?} main -- src/db/migrations/versions
 ```
 
 It names the older version. If nothing follows, there was **no migration**. Each file that follows is
@@ -229,10 +232,17 @@ export GOOD=/mnt/f/APEX-backups/apex-put-the-day-here.dump
 mkdir -p /mnt/f/APEX-backups/keep && cp -n "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M).dump; ls -lh /mnt/f/APEX-backups/keep
 ```
 
-If it is the deploy itself that stopped with an error, and APEX still works: leave it, don't restart
-anything, and give Claude the last lines. The old version is still running, and a migration that
-stopped halfway has undone itself. Running the deploy again isn't enough: the new code is already in the
-folder, so it says "Already up to date" and restarts nothing.
+**The deploy itself stopped with an error?** Leave it, don't restart anything, and give Claude the last
+lines. The last one that starts with `==` says what runs now:
+
+- **Up to `== Migrate`:** the old version, everywhere. A migration that stopped halfway has undone itself.
+- **`== Restart` or `== Build dashboard`:** the new version, in the API and Austin. The dashboard is still
+  the old one, or doesn't open.
+- **`== Status`:** the new version, everywhere, but something didn't start: run the
+  [check of everything](#one-command-that-checks-everything).
+
+Running the deploy again isn't enough: the new code is already in the folder, so it says "Already up to
+date" and restarts nothing.
 
 ### Back to the version before, without a migration
 
@@ -242,13 +252,16 @@ folder, so it says "Already up to date" and restarts nothing.
 **On the PC, now:**
 
 ```sh
+sudo systemctl stop apex-supervisor.timer apex-supervisor.service
 cd ~/repos/apex-control && git switch --detach ${OLD:?} && .venv/bin/python -m pip install -q -r requirements.txt \
   && cd src/dashboard && npm ci && npm run build \
   && sudo systemctl restart apex-api apex-bot apex-dashboard apex-forge-worker && echo WENT BACK
+sudo systemctl start apex-supervisor.timer
 ```
 
-Without `WENT BACK` at the end, a step failed and nothing was restarted: stop and ask Claude. That is
-also so when it says that local changes would be overwritten.
+The supervisor is off during the build, or Sentinel restarts the dashboard halfway through. Without
+`WENT BACK`, a step failed and nothing was restarted: stop and ask Claude. That is also so when it says
+that local changes would be overwritten.
 
 **It worked** when the [check of everything](#one-command-that-checks-everything) says all is well.
 
@@ -262,7 +275,9 @@ cd ~/repos/apex-control && git switch main && .venv/bin/python -m pip install -q
 touches, and the rest would stay on the older version:
 
 ```sh
+sudo systemctl stop apex-supervisor.timer apex-supervisor.service
 cd ~/repos/apex-control/src/dashboard && npm ci && npm run build && sudo systemctl restart apex-api apex-bot apex-dashboard apex-forge-worker && echo ALL NEW
+sudo systemctl start apex-supervisor.timer
 ```
 
 ### Back to the version before, when a migration already ran
@@ -298,7 +313,7 @@ Take these in order, and stop at the first that works:
 
    It ends with the same code and `UNDONE`.
 
-   Then go back with the steps for the PC above, and `sudo systemctl start apex-supervisor.timer`.
+   Then go back with the steps for the PC above. They also start the supervisor again.
 
 3. **The migration damaged what was there.** Restore the kept backup
    ([the database](#the-database)), with the older version in place. Everything since the deploy is
@@ -550,7 +565,8 @@ sudo systemctl start apex-backup && sudo systemctl start apex-backup-offsite && 
 
 **It worked** when it says `BOTH RAN` and the check above shows two things: a newest dump with the time of
 just now, and `"result": "ok"`. Look at both, because the off-site copy also takes yesterday's dump, and
-then says `ok` while the new backup failed. A dump much smaller than the one before is a failed one. What the off-site messages mean is in
+then says `ok` while the new backup failed. A dump much smaller than the one before is a
+failed one. What the off-site messages mean is in
 [its README](infra/backup/README.md).
 
 ## Restores
@@ -628,7 +644,7 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 
    ```sh
    sudo systemctl stop apex-supervisor.timer apex-supervisor.service && sudo systemctl stop apex-bot apex-forge-worker apex-api
-   docker exec "$DB" sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > /mnt/f/APEX-backups/keep/before-restore-$(date +%F-%H%M).dump && echo SAVED; ls -lh /mnt/f/APEX-backups/keep
+   mkdir -p /mnt/f/APEX-backups/keep && docker exec "$DB" sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > /mnt/f/APEX-backups/keep/before-restore-$(date +%F-%H%M).dump && echo SAVED; ls -lh /mnt/f/APEX-backups/keep
    ```
 
    Without `SAVED`, that new file is empty or cut off, and **no backup**. Is the database itself broken?
@@ -637,7 +653,17 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 3. Put the backup in a new database. It has to end with `RESTORED`:
 
    ```sh
-   docker exec "$DB" sh -c 'createdb -U "$POSTGRES_USER" -T template0 apex_restored' && docker exec -i "$DB" sh -c 'pg_restore --exit-on-error -U "$POSTGRES_USER" -d apex_restored' < "$DUMP" && echo RESTORED
+   test -s "${DUMP:?}" && docker exec "$DB" sh -c 'createdb -U "$POSTGRES_USER" -T template0 apex_restored' && docker exec -i "$DB" sh -c 'pg_restore --exit-on-error -U "$POSTGRES_USER" -d apex_restored' < "$DUMP" && echo RESTORED
+   ```
+
+   Nothing at all: `$DUMP` names no file, so go back to step 1.
+
+   `database "apex_restored" already exists`: an earlier try left it. **Warning: this deletes it.** If you
+   once took a restore back, it holds everything from while that restore was in use: then delete it only
+   when its `since-restore-` file is in `keep`. Run step 3 again afterwards.
+
+   ```sh
+   docker exec "$DB" sh -c 'dropdb -U "$POSTGRES_USER" apex_restored' && echo GONE
    ```
 
    `extension "vector" is not available`: the database runs on the wrong image. See step 3 of
@@ -661,7 +687,8 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
    ```
 
    "Is being accessed by other users": nothing changed. Run it again after a few seconds. If it stays,
-   something of APEX still runs: step 2 again.
+   something of APEX still runs: step 2 again. "apex_before_restore already exists": that is from an
+   earlier restore. Look at "After a good week" below.
 
 6. Bring it up to the version of the code, then start:
 
@@ -670,8 +697,8 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
      && sudo systemctl start apex-api apex-bot apex-supervisor.timer && echo STARTED
    ```
 
-   It ends with `(head)` and `STARTED`. `Can't locate revision` means that the backup is newer than the code: ask
-   Claude.
+   It ends with `(head)` and `STARTED`. `Can't locate revision` means that the backup is
+   newer than the code: ask Claude.
 
 7. Before you start the worker, send `/forge status` and `/approvals`. What was finished after the
    backup can look open again: cancel it, or it is built a second time. Then:
@@ -680,7 +707,15 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
    sudo systemctl start apex-forge-worker && .venv/bin/python -m src.supervisor --dry-run
    ```
 
-**To take it back,** do step 2's first line, then this, then steps 6 and 7. Without step 7 no build runs:
+**To take it back,** do step 2's first line, then the two blocks here, then steps 6 and 7. Without step 7
+no build runs.
+
+**Warning: APEX then no longer has what happened since the restore.** That stays only in `apex_restored`,
+which the next restore has to delete. The first block saves it in a file. Go on once it says `SAVED`:
+
+```sh
+mkdir -p /mnt/f/APEX-backups/keep && docker exec "$DB" sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > /mnt/f/APEX-backups/keep/since-restore-$(date +%F-%H%M).dump && echo SAVED
+```
 
 ```sh
 docker exec "$DB" sh -c 'psql -X -1 -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d template1 -c "ALTER DATABASE \"$POSTGRES_DB\" RENAME TO apex_restored" -c "ALTER DATABASE apex_before_restore RENAME TO \"$POSTGRES_DB\""' && echo BACK
@@ -715,18 +750,20 @@ Each goes into an **empty** stack.
    mkdir -p ~/restore/${STACK:?} && tar -xzf ~/restore/${STACK:?}-put-the-day-here.tar.gz -C ~/restore/${STACK:?} && ls -A ~/restore/${STACK:?}
    ```
 
-2. Is the old data still there, even damaged? Ask Claude before this step.
+2. Put its settings back first: without an `.env`, `docker compose` does nothing at all. **Warning:** this
+   replaces the `.env` there. One that is there now is kept beside it, as `.env.broken-` and the time.
+
+   ```sh
+   cd ~/repos/apex-control/infra/${STACK:?} && { test ! -e .env || cp -p .env .env.broken-$(date +%H%M%S); } \
+     && cp ~/restore/${STACK:?}/.env .env && echo PUT BACK
+   ```
+
+3. On a new PC, skip this step. Is the old data still there, even damaged? Ask Claude before you run it.
    **Warning: this deletes every list and subscriber (or every visit) that is in it now.** Only after
    step 1 showed `db.dump`:
 
    ```sh
-   cd ~/repos/apex-control/infra/${STACK:?} && docker compose down -v
-   ```
-
-3. Put its settings back. **Warning:** this replaces the `.env` there:
-
-   ```sh
-   cp ~/restore/${STACK:?}/.env ~/repos/apex-control/infra/${STACK:?}/.env
+   cd ~/repos/apex-control/infra/${STACK:?} && docker compose down -v && echo EMPTY
    ```
 
 4. Run the block for that stack from

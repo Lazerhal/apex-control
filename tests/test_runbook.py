@@ -23,8 +23,8 @@ NOT_A_SCRIPT = {"apex-control", "apex-local", "apex-offsite"}
 NOT_MERGED_YET = {"apex-images", "apex-comfyui"}
 
 # Deletes or replaces data, or stops everything at once
-DANGEROUS = re.compile(r"dropdb|down -v|rm -rf|alembic downgrade|wsl --shutdown|> \.env"
-                       r"|RENAME TO apex_before_restore")
+DANGEROUS = re.compile(r"dropdb|down -v|rm -rf|alembic downgrade|wsl --shutdown|> \.env|start apex-backup &&"
+                       r"|RENAME TO apex_(?:before_restore|restored)|\bcp \S*\.env \S*\.env\b")
 
 
 def anchors(markdown: str) -> set[str]:
@@ -84,8 +84,9 @@ def test_a_warning_stands_above_what_deletes_or_overwrites():
     lines = TEXT.splitlines()
     found = [number for number, line in enumerate(lines) if DANGEROUS.search(line)]
     assert found
-    for number in found:
-        above = "\n".join(lines[max(0, number - 12):number + 1]).lower()
+    for before, number in zip([-1, *found], found):
+        # A warning counts once: the one above an earlier command says nothing of this one
+        above = "\n".join(lines[max(before + 1, number - 12):number + 1]).lower()
         assert "warning" in above, lines[number]
 
 
