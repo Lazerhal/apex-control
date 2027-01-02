@@ -618,8 +618,9 @@ class StoredScan(Scan):
 
 async def history(db: AsyncSession, project_id: uuid.UUID | None = None, kind: Kind | None = None,
                   limit: int = 20) -> list[StoredScan]:
-    """The scans there are, the newest first."""
-    query = select(Event).where(Event.kind == KIND, Event.source == EVENT_SOURCE)
+    """The scans there are, the newest first. None of a project that was removed from APEX."""
+    query = (select(Event).outerjoin(Project, Project.id == Event.project_id)
+             .where(Event.kind == KIND, Event.source == EVENT_SOURCE, Project.deleted_at.is_(None)))
     if project_id is not None:
         query = query.where(Event.project_id == project_id)
     if kind is not None:

@@ -421,13 +421,18 @@ async def test_which_pages(client):
     await project(client, "OLD", "https://old.example.com", stage="retired")
     await project(client, "BAT", "https://parked.example.com", stage="parked")
     await project(client, "PRX", "praxis.example.com")
-    settings = SimpleNamespace(site_look_pages=f"dcl={TWO}, GGD={ONE}, GGD=http://10.0.0.1,{ONE}, BAT={TWO}, NOPE={TWO}")
+    await project(client, "OUT", "https://out.example.com")
+    out = next(p for p in (await client.get("/api/projects")).json() if p["key"] == "OUT")
+    await client.delete(f"/api/projects/{out['id']}")
+    settings = SimpleNamespace(site_look_pages=f"dcl={TWO}, GGD={ONE}, GGD=http://10.0.0.1,{ONE}, BAT={TWO}, NOPE={TWO},"
+                                               f"OUT={TWO}")
     from src.db.session import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
         found, wrong, left_out = await site_look.pages(db, settings)
     assert found == [Page("GGD", ONE), Page("PRX", "https://praxis.example.com"), Page("DCL", TWO)]
     assert left_out == ["DCL: its Live URL is not the address of a page on the internet",
-                        "BAT: parked or retired, so its SITE_LOOK_PAGES are not opened"]
+                        "BAT: parked or retired, so its SITE_LOOK_PAGES are not opened",
+                        "OUT: removed from APEX, so its SITE_LOOK_PAGES are not opened"]
     assert len(wrong) == 3 and all("KEY=https://example.com/page" in w for w in wrong[:2])
     assert wrong[2].endswith("no live project with the key NOPE")
 

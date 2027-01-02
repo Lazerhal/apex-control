@@ -7,7 +7,7 @@ import math
 from src import log_safety
 from src.config import get_settings
 from src.api.routers import projects, tasks, notes, handoffs, changes, ideas, dashboard, events
-from src.api.routers import idea_gates, idea_repos, idea_specs
+from src.api.routers import idea_gates, idea_repos, idea_specs, project_removals
 from src.api.routers import (approvals, change_requests, costs, docs, findings, gpu, hermes,
                              integrations, machine, scout, task_board)
 from src.api.routers import (decisions, kill_score, prompt_archive, prototype_scores, reports,
@@ -89,6 +89,8 @@ app.include_router(claude_tokens.otel_router)
 connector.add_to(app)
 
 # Protected routes — require valid session token
+# Before projects: /api/projects/removed is not a project's id
+app.include_router(project_removals.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(projects.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(tasks.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(task_board.router, dependencies=[Depends(get_current_user_or_bot)])

@@ -104,6 +104,8 @@ async def pages(db, settings) -> tuple[list[Page], list[str], list[str]]:
             found.append(Page(key, url))
         elif live:
             left_out.append(f"{key}: its Live URL is not the address of a page on the internet")
+    gone = {key.upper() for key in await db.scalars(select(Project.key).where(
+        Project.deleted_at.is_not(None), Project.key.is_not(None)))}
     for key, item in pairs(settings.site_look_pages):
         url = browser.public_page(item)
         if url and key.upper() in active:
@@ -111,6 +113,8 @@ async def pages(db, settings) -> tuple[list[Page], list[str], list[str]]:
                 found.append(Page(key.upper(), url))
             else:
                 left_out.append(f"{key.upper()}: parked or retired, so its SITE_LOOK_PAGES are not opened")
+        elif url and key.upper() in gone:
+            left_out.append(f"{key.upper()}: removed from APEX, so its SITE_LOOK_PAGES are not opened")
         elif url and key:
             wrong.append(f"SITE_LOOK_PAGES: no live project with the key {clean(key.upper(), 10)}")
         else:

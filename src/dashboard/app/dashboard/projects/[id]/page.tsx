@@ -1,9 +1,10 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { api, apiFetch, type Project } from '@/lib/api';
+import { api, ApiError, apiFetch, type Project } from '@/lib/api';
 import { isFinished } from '@/lib/tasks';
 import { ProjectChanges } from '@/components/project-changes';
+import RemovalSection from './removal-section';
 
 type Task = { id: string; apex_task_id: string; title: string; priority: string; type: string; status: string; description?: string; estimated_effort?: string; assigned_to?: string; created_at: string; };
 type Note = { id: string; content: string; source: string; created_at: string; };
@@ -29,6 +30,7 @@ export default function ProjectDetailPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [notes, setNotes] = useState<Note[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false); // not that it isn't there
   const [activeTab, setActiveTab] = useState<'overview'|'tasks'|'notes'>('overview');
   const [newNote, setNewNote] = useState('');
   const [newTask, setNewTask] = useState('');
@@ -45,7 +47,10 @@ export default function ProjectDetailPage() {
       setProject(p);
       setTasks(t);
       setNotes(n);
-    }).catch(console.error).finally(() => setLoading(false));
+    }).catch((e: unknown) => {
+      console.error(e);
+      setFailed(!(e instanceof ApiError && e.status === 404));
+    }).finally(() => setLoading(false));
   }, [id]);
 
   const addNote = async () => {
@@ -81,7 +86,7 @@ export default function ProjectDetailPage() {
   };
 
   if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
-  if (!project) return <div style={{ color: 'var(--text-muted)' }}>Project not found</div>;
+  if (!project) return <div style={{ color: 'var(--text-muted)' }}>{failed ? 'Could not load the project. Refresh the page.' : 'Project not found. If you removed it, the Projects page brings it back.'}</div>;
 
   const stageColor = STAGE_COLORS[project.stage] || '#6B7280';
   const openTasks = tasks.filter(t => !isFinished(t));
@@ -191,6 +196,7 @@ export default function ProjectDetailPage() {
               ))}
             </div>
           </Section>
+          <RemovalSection key={`removal-${project.id}`} projectId={project.id} stage={project.stage} />
         </div>
       )}
 

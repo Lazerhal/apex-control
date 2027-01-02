@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, type Project } from '@/lib/api';
 import PrototypeSection from './prototype-section';
+import RemovedSection from './removed-section';
 
 const STAGE_COLORS: Record<string, string> = {
   live: '#10B981',
@@ -29,9 +30,14 @@ export default function ProjectsPage() {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<string>('all');
 
-  useEffect(() => {
-    api.getProjects().then(setProjects).catch(console.error).finally(() => setLoading(false));
-  }, []);
+  const [failed, setFailed] = useState(false);
+  const [returned, setReturned] = useState(0); // one that came back may have a score too: they load again
+
+  const load = () => api.getProjects().then(
+    loaded => { setProjects(loaded); setFailed(false); },
+    e => { console.error(e); setFailed(true); },
+  ).finally(() => setLoading(false));
+  useEffect(() => { load(); }, []);
 
   const filtered = filter === 'all' ? projects : projects.filter(p => p.stage === filter);
   const stages = ['all', ...Array.from(new Set(projects.map(p => p.stage)))];
@@ -42,7 +48,8 @@ export default function ProjectsPage() {
     <div>
       <div style={{ marginBottom: '24px' }}>
         <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Projects</h1>
-        <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>{projects.length} total</p>
+        {(!failed || projects.length > 0) && <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>{projects.length} total</p>}
+        {failed && <p role="alert" style={{ fontSize: '13px', color: '#EF4444', margin: '8px 0 0' }}>Could not load the projects. Refresh the page.</p>}
       </div>
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '20px', flexWrap: 'wrap' }}>
@@ -89,7 +96,8 @@ export default function ProjectsPage() {
         })}
       </div>
 
-      <PrototypeSection />
+      <PrototypeSection key={returned} />
+      <RemovedSection onRestored={() => { load(); setReturned(n => n + 1); }} />
     </div>
   );
 }

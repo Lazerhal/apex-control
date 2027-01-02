@@ -692,6 +692,22 @@ async def test_what_changed_while_the_model_read(left, db, change):
         assert "at fffffff" in left.posts[0][2] and not newer.exists()
 
 
+async def test_a_removed_projects_pictures_wait_for_it(left, db):
+    folder = await left(SHOP)
+    model = reader(FINE, FINE)
+    problems = model.problems
+
+    async def meanwhile(picture):
+        await db.execute("update projects set deleted_at = now()")
+        return await problems(picture)
+    model.problems = meanwhile
+    assert await forge_look.run(reader=model) == 0  # removed while the model read
+    assert await forge_look.run(reader=reader()) == 0  # and before a run
+    assert left.posts == [] and folder.exists()
+    await db.execute("update projects set deleted_at = null")
+    assert await forge_look.run(reader=reader()) == 1 and len(left.posts) == 1 and not folder.exists()
+
+
 async def test_what_changed_while_github_answered(left, db):
     folder = await left(SHOP)
     left.meanwhile = lambda: db.execute("update change_requests set status = 'queued', pr_url = null")

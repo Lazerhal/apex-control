@@ -413,6 +413,10 @@ async def test_a_failed_read_keeps_the_days_stored(client, db, anthropic_setting
     await ingest(report([cost_row((now - timedelta(days=1)).date(), "m", "100.0")]), now)
     await ingest(lambda request: httpx.Response(500), now + timedelta(hours=7))
     assert await db.fetchval("select count(*) from api_spend_days") == 1
+    # Nor are they lost while the project is out of APEX: it may come back
+    await db.execute("update projects set deleted_at = now()")
+    await ingest(lambda request: httpx.Response(500), now + timedelta(hours=14))
+    assert await db.fetchval("select count(*) from api_spend_days") == 1
 
 
 # ── Ledger's figures into the docs ────────────────────────────────

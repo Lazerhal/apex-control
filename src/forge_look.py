@@ -30,7 +30,7 @@ from sqlalchemy import select
 
 from src import vision
 from src.config import get_settings
-from src.db.models import ChangeRequest
+from src.db.models import ChangeRequest, Project
 from src.events import emit
 from src.forge_worker.pages import LOOK_FILE
 from src.grok_review import CREDENTIALS, SAFE_AT, ReviewError, gh
@@ -246,6 +246,13 @@ async def still_open(one: Waiting, repo: str, number: str) -> bool:
         and (await the_request(one))[1] is not None
 
 
+async def left_apex(request: ChangeRequest) -> bool:
+    """Whether its project was removed from APEX. Its pictures wait for it to come back, as long as any wait."""
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        return await db.scalar(select(Project.deleted_at).where(Project.id == request.project_id)) is not None
+
+
 async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int) -> int:
     done, tried, errors, held = 0, 0, [], False
     for one in waiting(top, dry_run):
@@ -259,6 +266,8 @@ async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int
                 logger.info("Pictures of %s are deleted: its PR is not open, or they are old", one.key)
                 shutil.rmtree(one.folder, ignore_errors=True)
             continue
+        if await left_apex(request):
+            continue
         tried += 1
         try:
             again = one.said.is_file()
@@ -270,6 +279,8 @@ async def _run(top: Path, dry_run: bool, reader: vision.Reader | None, most: int
                 there = again and await is_there(pr[1], pr[2], text, one.taken_at)
                 if not there and not await still_open(one, pr[1], pr[2]):  # asked last
                     shutil.rmtree(one.folder, ignore_errors=True)
+                    continue
+                if not there and await left_apex(request):  # while the model took its time
                     continue
                 if not there:
                     await post(pr[1], pr[2], text)
