@@ -148,6 +148,26 @@ def test_the_connectors_keys_are_their_own(name):
             Settings(**{name: key, taken: key})
 
 
+def test_what_the_connector_needs_for_the_web():
+    """A wrong setting keeps the web out. It never keeps APEX from starting."""
+    from src.config import Settings
+    assert len(Settings().connector_web_problems) == 4
+    good = {"apex_connector_web_host": " https://Claude.Example.com/ ",
+            "apex_connector_web_team": "https://my-team.cloudflareaccess.com", "apex_connector_web_aud": "A1" * 32,
+            "apex_connector_web_email": "Me@Example.com"}
+    settings = Settings(**good)
+    assert settings.connector_web_problems == []
+    assert [getattr(settings, name) for name in good] == [
+        "claude.example.com", "my-team.cloudflareaccess.com", "A1" * 32, "me@example.com"]
+    for name, wrong in (("host", "localhost"), ("host", "claude.example.com/mcp"), ("host", "claude.example.com:8160"),
+                        ("host", "*.example.com"), ("team", "my-team"), ("team", "evil.com"),
+                        ("team", "evil.com/x.cloudflareaccess.com"), ("team", "a.b.cloudflareaccess.com"),
+                        ("team", "http://my-team.cloudflareaccess.com"), ("aud", "a1"), ("aud", "g1" * 32),
+                        ("email", "me"), ("email", "me@example.com,you@example.com"), ("email", "*@example.com")):
+        (problem,) = Settings(**{**good, f"apex_connector_web_{name}": wrong}).connector_web_problems
+        assert problem.startswith(f"APEX_CONNECTOR_WEB_{name.upper()} must look like") and wrong not in problem
+
+
 def test_projects_the_connector_leaves_out():
     from src.config import Settings
     assert Settings().connector_left_out == ["VLF", "BAT"]

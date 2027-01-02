@@ -16,6 +16,7 @@ from src.api.routers import auth as auth_router
 from src.api.routers import claude_tokens, credit_watchdog, gpu_backlog, ledger
 from src.api.routers import (austin, connector, friction, grok, idea_intake, idea_scores,
                              nexus, ventures, weekly)
+from src.connector import web as connector_web
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
 
@@ -30,7 +31,7 @@ async def lifespan(app: FastAPI):
         print("APEX_INTERNAL_KEY is not set: bot authentication is disabled")
     if not settings.apex_owner_bot_key:
         print("APEX_OWNER_BOT_KEY is not set: owner decisions come only from the dashboard")
-    async with scheduler_running():
+    async with scheduler_running(), connector_web.listening():
         yield
     print("APEX Control shutting down")
 
