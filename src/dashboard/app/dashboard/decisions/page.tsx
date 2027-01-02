@@ -296,7 +296,7 @@ export default function DecisionsPage() {
                     {d.options_considered.length > 0 && <Line label="Also considered">{d.options_considered.join('; ')}</Line>}
                     {d.context && <Line label="What it was about">{d.context}</Line>}
                     {d.replaces.length > 0 && <Line label="Took the place of">{d.replaces.join(', ')}</Line>}
-                    <div style={{ display: 'flex', gap: '6px', marginTop: '12px' }}>
+                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '12px' }}>
                       {!d.replaced_by && d.ref && (
                         <button style={smallButton} disabled={editing !== null} onClick={() => start({ kind: 'replace', decision: d, base: emptyForm(d.project.id) })}>Decide otherwise</button>
                       )}

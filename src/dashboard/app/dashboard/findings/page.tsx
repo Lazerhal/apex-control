@@ -299,8 +299,8 @@ export default function FindingsPage() {
                 background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px',
                 padding: '12px 16px', opacity: closed ? 0.6 : 1, borderLeft: `3px solid ${color}`,
               }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-                  <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
+                  <div style={{ flex: '1 1 240px', minWidth: 0 }}>
                     <button
                       onClick={() => setOpen(expanded ? null : f.id)}
                       aria-expanded={expanded}
@@ -318,7 +318,7 @@ export default function FindingsPage() {
                       <span>{ago(f.generated_at ?? f.created_at)}</span>
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: '6px', flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                     {markActions(f).map(a => (
                       <button
                         key={a.status}

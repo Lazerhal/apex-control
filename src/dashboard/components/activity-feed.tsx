@@ -48,9 +48,9 @@ export default function ActivityFeed({ projectNames }: { projectNames: Record<st
           events.map((e, i) => (
             <div
               key={e.id}
+              className="feed-row"
               style={{
                 display: 'grid',
-                gridTemplateColumns: '84px minmax(120px, 1.2fr) minmax(80px, 1fr) minmax(100px, 1fr)',
                 gap: '12px',
                 padding: '10px 20px',
                 fontSize: '12px',
