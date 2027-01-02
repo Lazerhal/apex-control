@@ -11,6 +11,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -527,6 +529,56 @@ def test_a_test_message_that_never_comes_stops_the_setup(workshop, pc, check, mo
     assert outside_check.main(["setup"]) == 1
     assert "refuses the key" in capsys.readouterr().out
     assert not outside_check.CONFIG.exists() and not workshop.sudo_log.exists()
+
+
+def test_a_new_address_that_fails_for_a_moment_is_tried_again(workshop, pc, check, monkeypatch, capsys):
+    real, failures = outside_check.post, {"/test": 2, "/signal": 3}
+
+    def post(config, path, *args):
+        if failures[path]:
+            failures[path] -= 1
+            raise CheckFailed("unreachable", "gaierror")
+        return real(config, path, *args)
+    monkeypatch.setattr(outside_check, "post", post)
+    assert outside_check.main(["setup"]) == 0
+    assert [path for path, _, _ in check.got] == ["/test", "/signal"]
+    assert "Done." in capsys.readouterr().out
+
+
+def test_the_setup_shows_what_the_check_says_of_itself(workshop, pc, check, monkeypatch, caplog):
+    real = outside_check.post
+    monkeypatch.setattr(outside_check, "post", lambda config, path, *args: (
+        {"trouble": ["schedule"]} if path == "/signal" else real(config, path, *args)))
+    assert outside_check.main(["setup"]) == 0
+    assert "has stopped looking" in caplog.text
+
+
+def test_a_first_signal_that_never_comes_leaves_the_rest_to_the_timer(workshop, pc, check, monkeypatch, capsys):
+    real = outside_check.post
+
+    def post(config, path, *args):
+        if path == "/signal":
+            raise CheckFailed("unreachable", "gaierror")
+        return real(config, path, *args)
+    monkeypatch.setattr(outside_check, "post", post)
+    monkeypatch.setattr(outside_check, "NEW_ADDRESS_WAIT", 0)
+    assert outside_check.main(["setup"]) == 1
+    shown = capsys.readouterr().out
+    assert "Everything is set up" in shown and "(gaierror)" in shown and "don't run the setup again" in shown
+    assert "Stopped" not in shown and "Done." not in shown
+    assert workshop.sudo_log.read_text().splitlines()[-1] == "systemctl enable --now apex-signal.timer"
+
+
+@pytest.mark.parametrize("error, kind", [
+    (urllib.error.URLError(socket.gaierror(-2, "x.example not known")), "gaierror"),
+    (urllib.error.URLError("no host given: x.example"), "URLError"), (TimeoutError("x.example"), "TimeoutError")])
+def test_an_error_says_what_kind_it_was_and_not_where(pc, monkeypatch, error, kind):
+    def fail(*args, **kw):
+        raise error
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=fail))
+    with pytest.raises(CheckFailed) as e:
+        outside_check.post({"url": "https://x.example", "key": "k"}, "/signal", {})
+    assert (e.value.code, str(e.value)) == ("unreachable", kind)
 
 
 def test_the_address_must_be_the_checks_own(tmp_path):

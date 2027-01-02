@@ -121,6 +121,28 @@ describe('the words', () => {
     giveBack();
     assert.deepEqual(all(), [false, false, false, false, false, true, false]);
   });
+  test('a full screen that was left before the browser answered ends at once', async () => {
+    let calls;
+    // The map covers the page when it asks, and `covers` says whether it still does when the answer comes
+    const ask = async (covers, answer = async () => { calls.push('enter'); }) => {
+      calls = [];
+      let now = true, reply;
+      const asked = nexus.wholeScreen({
+        documentElement: { requestFullscreen: () => new Promise(done => { reply = done; }).then(answer) },
+        exitFullscreen: async () => { calls.push('leave'); },
+      }, () => now);
+      now = covers;
+      reply();
+      await asked;
+      return calls;
+    };
+    assert.deepEqual(await ask(true), ['enter']);
+    assert.deepEqual(await ask(false), ['enter', 'leave']);
+    // Refused: nothing to leave, and no error
+    assert.deepEqual(await ask(false, async () => { throw new TypeError('not allowed'); }), []);
+    // An iPhone has no full screen to ask for
+    await nexus.wholeScreen({ documentElement: {} }, () => true);
+  });
   test('a reading says what there is', () => {
     assert.equal(nexus.reading(41.6, 52), '42%, 52 °C');
     assert.equal(nexus.reading(0), '0%');
