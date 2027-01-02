@@ -3,11 +3,11 @@ from datetime import datetime, timezone
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import grok_trial
+from src import forge_requests, grok_trial
 from src.api.schemas import (ChangeRequestCreate, ChangeRequestResponse, ChangeRequestUpdate,
                              CRStatus, ProjectKeyRef, SafeText)
 from src.auth import get_current_user_or_bot
@@ -98,30 +98,16 @@ async def create_change_request(data: ChangeRequestCreate, db: AsyncSession = De
         raise HTTPException(status_code=404, detail=f"No project with key {data.project}")
     if refusal := model_refusal(data.model, project.key):
         raise HTTPException(status_code=422, detail=refusal)
-    # Counting this key's earlier requests too keeps numbers unique if a key moves to a project
-    prefix = f"{project.key}-"
-    last = (await db.execute(
-        select(func.max(ChangeRequest.number))
-        .where(or_(ChangeRequest.project_id == project.id,
-                   func.left(ChangeRequest.key, len(prefix)) == prefix))
-    )).scalar_one()
-    number = (last or 0) + 1
-    cr = ChangeRequest(key=f"{prefix}{number}", number=number, project_id=project.id,
-                       requested_by=_requester(user), text=data.text, model=data.model)
-    db.add(cr)
+    cr = await forge_requests.add(db, project, data.text, data.model, _requester(user))
     try:
         await db.commit()
     except IntegrityError as e:
         await db.rollback()
-        if not any(name in str(e.orig) for name in ("uq_change_requests_project_number",
-                                                    "change_requests_key_key")):
+        if not forge_requests.number_taken(e):
             raise
         raise HTTPException(status_code=409, detail="Change request number already taken; try again")
     await db.refresh(cr)
-    await emit("change_request.created", "api", module="forge", project_id=project.id,
-               actor=cr.requested_by[:50],
-               payload={"change_request_id": str(cr.id), "key": cr.key, "model": cr.model,
-                        "to": cr.status})
+    await forge_requests.created(cr)
     return _response(cr, project.key)
 
 

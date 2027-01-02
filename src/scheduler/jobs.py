@@ -165,8 +165,11 @@ async def idea_scores() -> None:
 
 
 async def idea_scaffolds() -> None:
-    from src.scaffold import run_job
-    await run_job()
+    from src import first_build, scaffold
+    try:
+        await scaffold.run_job()
+    finally:  # one that keeps failing doesn't keep the other from running
+        await first_build.run_job()
 
 
 async def ledger_income() -> None:
@@ -486,8 +489,8 @@ JOBS = (
     JobSpec(
         id="idea-scaffolds", name="Idea scaffolds",
         description="Makes the repo and project of each approved spec Hunter confirmed with /build "
-                    "(idea.scaffold), or puts it on GitHub, private, when he confirmed that. Waits "
-                    "while APEX is paused.",
+                    "(idea.scaffold), or puts it on GitHub, private, when he confirmed that. Gives "
+                    "Forge a project's first build once he approved it. Waits while APEX is paused.",
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
         run=idea_scaffolds, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
 )

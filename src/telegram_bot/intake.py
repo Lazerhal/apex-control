@@ -24,7 +24,7 @@ USAGE = (
     "out coolant mixes for small shops\n"
     "/idea <title> | <description> — the same, with a title of its own\n"
     "I then ask about what it leaves out. Reply to a question to answer it, or reply skip or stop.\n"
-    "/idea <ref> — what is known of an idea (/build lists the refs)\n"
+    "/idea <ref> — what is known of an idea (/build lists the refs, and where each stands)\n"
     "/idea <ref> ask — ask me about what is still open\n"
     "/idea <ref> stop — no more questions\n"
     "/idea <ref> <word> <text> — set one part yourself. The words: " + ", ".join(WORDS))
@@ -96,8 +96,12 @@ def summary_text(item: dict) -> str:
     spec = ("The build spec was drafted before the questions were over, so it may miss your later "
             f"answers: /build {item['ref']} redo drafts it again with them.\n\n"
             if item["has_spec"] else "")
-    return (f"{start} about {_line(item['title'])} ({item['ref']}). It is saved.\n\n"
-            + spec + fields_text(item["intake"], item["ref"]))
+    ref = item["ref"]
+    decide = "" if item["has_spec"] else (
+        f"\n\nNext, yours to decide: /build {ref} asks for a build spec, /build {ref} backlog keeps it for "
+        f"later, /build {ref} drop lets it go.")
+    return (f"{start} about {_line(item['title'])} ({ref}). It is saved.\n\n"
+            + spec + fields_text(item["intake"], ref) + decide)
 
 
 def idea_text(idea: dict, ref: str) -> str:
