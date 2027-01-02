@@ -77,6 +77,10 @@ POWER_WITHIN = timedelta(minutes=5)
 # up to 5 seconds for another action to end). A call that still times out waits for the next
 # round: every action sets a state, so doing it twice does no harm
 TIMEOUT = httpx.Timeout(60, connect=5)
+# A shutdown's answer that never comes is given up sooner: the check outside the PC must still hear
+# of it within the agent's shortest notice, 60 seconds. The agent needs 25 at most (5 for another
+# action to end, 20 for shutdown.exe)
+SHUTDOWN_TIMEOUT = httpx.Timeout(40, connect=5)
 # /health answers at once: a status check never ties up the API waiting on a stalled host
 HEALTH_TIMEOUT = httpx.Timeout(5, connect=3)
 # No connection to the agent, so the call never reached it
@@ -528,7 +532,8 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                     "log says.) File it again if you still want it."))
             answer = await call("POST", "/actions", {"action": step["action"],
                                                      "value": step["value"], "request": name},
-                                transport=transport)
+                                transport=transport,
+                                timeout=SHUTDOWN_TIMEOUT if step["action"] == "shutdown" else TIMEOUT)
             if answer.get("done") is not True:
                 # A 2xx that doesn't say done isn't the agent's answer: nobody knows what happened
                 raise AgentUnsure(f"the answer at {get_settings().morpheus_url} didn't say it "

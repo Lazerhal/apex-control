@@ -7,14 +7,14 @@ a bot of its own.
 
 | What happens | What you get |
 | --- | --- |
-| The PC is off, frozen or waiting for the Windows sign-in, WSL stopped, or the internet at home is down | One message, 15 to 20 minutes later. It can't tell which of these it is |
+| The PC is off, frozen or waiting for the Windows sign-in, WSL stopped, or the internet at home is down | One message, 10 to 20 minutes later. It can't tell which of these it is |
 | The supervisor has stopped while the PC is on | One message, about an hour and a half after its last round |
 | The Cloudflare tunnel is down while the PC is on | One message after three failed looks, 10 to 15 minutes later |
 | It is over | One message, with how long it lasted |
 | It lasts | The same again once a day |
-| A deploy, a restart or an internet drop of less than 15 minutes | Nothing |
+| A deploy, or a restart or an internet drop of less than 10 minutes | Nothing |
 | `/shutdown`, or Shut down on the Machine page | Nothing for a day, then one message without a sound: a shutdown that was called off, and a PC that failed right after, look the same from outside. Windows' own Shut down isn't announced, so that gets a message |
-| `/reboot` | Nothing if APEX is back within 15 minutes. It starts after you sign in to Windows |
+| `/reboot` | Nothing if APEX is back within 10 minutes. It starts after you sign in to Windows |
 | The safe shutdown by the UPS | A message: Austin's own may not have made it out of the house |
 
 From 10 PM to 7 AM the messages come without a sound. One stuck service isn't its job: the supervisor

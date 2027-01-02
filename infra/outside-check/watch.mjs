@@ -3,7 +3,9 @@
 
 export const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
-export const SILENT_AFTER = 15 * MINUTE; // a deploy, a restart or a short internet drop is over by then
+// Counted from the last signal. Two missed ones, all that 10 minutes offline can cost, leave 15
+// minutes and some seconds: signals are 5 minutes and up to 10 seconds apart
+export const SILENT_AFTER = 16 * MINUTE;
 const FRESH = 11 * MINUTE; // two signals' time: the PC can be heard now
 const SUPERVISOR_LATE_FOR = 30 * MINUTE; // on top of what the PC itself calls late
 const TUNNEL_TRIES = 3; // rounds in a row, 5 minutes apart
@@ -117,14 +119,17 @@ export function round(signal, watch, page, now, zone) {
   const quietFor = now - signal.at;
   const problems = {}; // name: since when
   if (!signal.planned && quietFor >= SILENT_AFTER) problems.silent = signal.at;
-  if (signal.planned && !open.silent && quietFor >= OFF_TOLD_AFTER) problems.off = signal.at;
+  // A silence is over once a signal came after it, also if the PC is going down again by now
+  const ended = (name) => (name === "silent" || name === "off") && open[name] && signal.back > open[name].since;
+  if (signal.planned && (!open.silent || ended("silent")) && quietFor >= OFF_TOLD_AFTER) problems.off = signal.at;
   const hears = quietFor < FRESH && !signal.planned;
-  // Failed looks from before a silence don't count towards three in a row
-  const downBefore = hears || open.tunnel ? (watch?.pageDown ?? 0) : 0;
+  // Looks from before a silence don't count, also when no round ran during it
+  const sameStretch = hears && signal.back <= (watch?.ran ?? 0);
+  const downBefore = sameStretch || open.tunnel ? (watch?.pageDown ?? 0) : 0;
   base.pageDown = page === "down" ? downBefore + 1 : page === "up" ? 0 : downBefore;
-  base.pageSince = base.pageDown ? (watch?.pageSince ?? now) : null;
+  base.pageSince = base.pageDown ? ((downBefore && watch?.pageSince) || now) : null;
   if (!hears || page === "up" || page === "down") base.pageUnread = null;
-  else if (page === null) base.pageUnread = watch?.pageUnread ?? now;
+  else if (page === null) base.pageUnread = (sameStretch && watch?.pageUnread) || now;
   if (hears) {
     if (signal.lateSince && (open.supervisor || signal.lateNow && now - signal.lateSince >= SUPERVISOR_LATE_FOR)) {
       problems.supervisor = signal.lateSince;
@@ -136,9 +141,13 @@ export function round(signal, watch, page, now, zone) {
   const next = {};
   let soft = true;
   for (const name of ["silent", "off", "supervisor", "tunnel"]) {
-    const known = open[name];
-    const ownSilence = name === "silent" || name === "off";
+    let known = open[name];
     const before = lines.length;
+    const over = (end) => lines.push(`${OVER[name]} ${lasted(end - known.since)}, since ${clock(known.since, zone)}.`);
+    if (ended(name)) {
+      over(signal.back);
+      known = undefined;
+    }
     // What can't be seen now is not over: a silence hides the other two
     if (known && !hears && !(name in problems)) {
       next[name] = known;
@@ -150,8 +159,7 @@ export function round(signal, watch, page, now, zone) {
       if (due) lines.push(`⏳ ${STILL[name]}, since ${clock(known.since, zone)}.`);
       next[name] = due ? { ...known, told: now } : known;
     } else if (known) {
-      const end = ownSilence ? signal.back : now;
-      lines.push(`${OVER[name]} ${lasted(end - known.since)}, since ${clock(known.since, zone)}.`);
+      over(now);
     }
     if (lines.length > before && name !== "off") soft = false;
   }

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, mock, test } from "node:test";
 
-import { MINUTE, heard, isQuiet, lasted } from "./watch.mjs";
+import { MINUTE, heard, isQuiet, lasted, round } from "./watch.mjs";
 import worker, { Watch } from "./worker.mjs";
 
 const ZONE = "America/Chicago";
@@ -119,6 +119,14 @@ test("a short drop says nothing, however often", async () => {
   assert.deepEqual(world.texts(), []);
 });
 
+test("10 minutes offline say nothing, whenever they start", () => {
+  // Two missed signals, each as late as the timer allows, and rounds at any moment in between
+  const signal = heard(undefined, { boot: "one" }, START);
+  for (let quiet = 0; quiet < 3 * 310; quiet += 5) {
+    assert.equal(round(signal, { ran: START }, undefined, START + quiet * 1000, ZONE).text, "", String(quiet));
+  }
+});
+
 test("a long silence is told again once a day", async () => {
   await world.pass(10);
   await world.pass(24 * 60 + 20, null);
@@ -167,6 +175,38 @@ test("a shutdown that was called off doesn't keep the check quiet", async () => 
   await world.pass(10); // the same boot, after the notice: the PC never went down
   await world.pass(20, null);
   assert.match(world.texts()[0], /^🔴/);
+});
+
+for (const [name, body, icon] of [["silence", null, "🔴"], ["planned shutdown", { shutdown_in: 60 }, "⚪"]]) {
+  test(`back from a ${name} and shut down again before the next round: both are told`, async () => {
+    await world.pass(10);
+    if (body) await world.signal(body);
+    await world.pass(24 * 60, null);
+    assert.match(world.texts()[0], new RegExp(`^${icon}`));
+    await world.signal({ boot: "two" });
+    await world.signal({ boot: "two", shutdown_in: 60 });
+    world.telegram = 500; // what isn't taken is tried again
+    await world.pass(5, null);
+    world.telegram = 200;
+    await world.pass(5, null);
+    const [back, ...more] = world.texts();
+    assert.match(back, /^✅ APEX is back\./);
+    assert.deepEqual(more, []);
+    await world.pass(3 * 24 * 60, null);
+    assert.deepEqual(world.texts().map((text) => text.slice(0, 1)), ["⚪"]);
+  });
+}
+
+test("back from a silence and silent again before the next round: both are told", async () => {
+  await world.pass(10);
+  await world.pass(30, null);
+  world.texts();
+  await world.signal({ boot: "two" });
+  mock.timers.tick(30 * MINUTE); // no round meanwhile
+  await worker.scheduled({}, world.env);
+  const [text, ...more] = world.texts();
+  assert.match(text, /^✅ APEX is back\.[^]*\n\n🔴 No sign of life/);
+  assert.deepEqual(more, []);
 });
 
 test("a fast start after a planned shutdown ends the quiet within the notice", () => {
@@ -302,6 +342,17 @@ test("looks from before a silence don't count towards three in a row", async () 
   world.texts();
   await world.pass(5, { boot: "two" }); // just started: the tunnel needs a moment
   assert.deepEqual(world.texts().map((text) => text.slice(0, 1)), ["✅"]);
+});
+
+test("nor when no round ran during that silence", async () => {
+  await world.pass(10);
+  world.page = 530;
+  await world.pass(10);
+  mock.timers.tick(60 * MINUTE);
+  await world.pass(10, { boot: "two" });
+  assert.deepEqual(world.texts(), []);
+  await world.pass(5, { boot: "two" });
+  assert.match(world.texts()[0], /^🟠 The Cloudflare tunnel is down since about Jan 5, 1:25 PM\./);
 });
 
 test("a message Telegram didn't take is tried again, and the PC hears of it", async () => {

@@ -20,6 +20,7 @@ import pytest
 
 from src import outside_check, supervisor
 from src.config import get_settings
+from src.machine import morpheus
 from src.outside_check import CheckFailed, SetupStopped
 from tests.conftest import TELEGRAM_TOKEN
 from tests.test_austin_projects import bot  # noqa: F401 (the fixtures below need it)
@@ -319,6 +320,27 @@ async def test_a_shutdown_whose_answer_never_came_is_announced(
     assert (await carry_out())["waiting"] == 1  # asked again in the next round
     notices = [body["shutdown_in"] for _, _, body in check.got]
     assert notices == [outside_check.LONGEST_NOTICE] * announced
+
+
+async def test_a_shutdowns_lost_answer_leaves_time_to_announce_it(pc, check, client, agent, told):  # noqa: F811
+    waits = {}
+    answer = type(agent).__call__
+
+    def noting(self, request):
+        if request.url.path == "/actions":
+            action = json.loads(request.content)["action"]
+            waits[action] = request.extensions["timeout"]["read"]
+        return answer(self, request)
+    agent.transport = lambda: httpx.MockTransport(lambda request: noting(agent, request))
+    for action in ("shutdown", "reboot"):
+        req = await file(client, action)
+        await approve_and_confirm(client, req["key"])
+        assert (await carry_out())["ok"] == 1
+    from windows.morpheus_agent.actions import COMMAND_SECONDS
+    from windows.morpheus_agent.server import LOCK_WAIT
+    assert COMMAND_SECONDS + LOCK_WAIT < waits["shutdown"] - 10
+    assert waits["shutdown"] + outside_check.SHUTDOWN_TIMEOUT < 60  # the agent's shortest notice
+    assert waits["reboot"] == morpheus.TIMEOUT.read
 
 
 async def test_a_lookup_that_hangs_doesnt_hold_up_the_shutdown(pc, monkeypatch, caplog):
