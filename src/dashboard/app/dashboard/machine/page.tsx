@@ -74,6 +74,7 @@ import {
   untilLabel,
   upsLine,
   waitingWords,
+  withOpen,
   yDomain,
 } from '@/lib/machine';
 
@@ -104,7 +105,7 @@ type Data = {
   alerts: MachineAlert[] | null; // null: the recent alerts could not be loaded
   gpu: GpuStatus | null; // null: the broker could not be read; the rest of the page still shows
   charts: Chart[];
-  history: Record<string, MachineHistory | null>; // by chart id; null: that chart failed to load
+  history: Record<string, MachineHistory | null>; // by chart id; null: that chart failed to load; none: still loading
   hours: number;
   loadedAt: number;
 };
@@ -162,6 +163,8 @@ function Empty({ children }: { children: ReactNode }) {
 }
 
 const card = { background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 16px' } as const;
+// Every table below says its roles itself: on a phone its rows are blocks (.phone-rows in globals.css),
+// and some browsers then no longer tell a screen reader that it is a table
 const table = {
   width: '100%', borderCollapse: 'collapse', fontSize: '13px',
   background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px',
@@ -476,14 +479,14 @@ function FanCurvesSection({ loadedAt, tell }: { loadedAt: number; tell: Tell }) 
             )}
             {past.length > 0 && (
               <div style={{ overflowX: 'auto', marginTop: '12px' }}>
-                <table className="phone-rows" style={table}>
-                  <thead><tr><th style={th}>Profile</th><th style={th}>Change</th><th style={th}>What came of it</th></tr></thead>
-                  <tbody>
+                <table role="table" className="phone-rows" style={table}>
+                  <thead role="rowgroup"><tr role="row"><th role="columnheader" style={th}>Profile</th><th role="columnheader" style={th}>Change</th><th role="columnheader" style={th}>What came of it</th></tr></thead>
+                  <tbody role="rowgroup">
                     {past.map(a => (
-                      <tr key={a.id}>
-                        <td style={{ ...td, whiteSpace: 'nowrap' }}>{a.label}</td>
-                        <td style={{ ...td, overflowWrap: 'anywhere' }}>{a.changes.map(c => <div key={c}>{c}</div>)}</td>
-                        <td data-label="What came of it" style={td}>
+                      <tr role="row" key={a.id}>
+                        <td role="cell" style={{ ...td, whiteSpace: 'nowrap' }}>{a.label}</td>
+                        <td role="cell" style={{ ...td, overflowWrap: 'anywhere' }}>{a.changes.map(c => <div key={c}>{c}</div>)}</td>
+                        <td role="cell" data-label="What came of it" style={td}>
                           {a.state_words}{a.closed_at ? `, ${ago(a.closed_at, loadedAt)}` : ''}
                           {fanResult(a) && <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{fanResult(a)}</div>}
                         </td>
@@ -582,20 +585,20 @@ function PowerSection({ loadedAt, tell }: { loadedAt: number; tell: Tell }) {
           {state.events.length === 0 ? <Empty>No power events yet.</Empty> : (
             <FewRows rows={state.events} few={FEW_POWER_EVENTS}>{shown => (
               <div style={{ overflowX: 'auto' }}>
-                <table className="phone-rows" style={table}>
-                  <thead><tr><th style={th}>When</th><th style={th}>Event</th><th style={thNum}>Charge</th><th style={thNum}>Runtime</th><th style={th}>Detail</th></tr></thead>
-                  <tbody>
+                <table role="table" className="phone-rows" style={table}>
+                  <thead role="rowgroup"><tr role="row"><th role="columnheader" style={th}>When</th><th role="columnheader" style={th}>Event</th><th role="columnheader" style={thNum}>Charge</th><th role="columnheader" style={thNum}>Runtime</th><th role="columnheader" style={th}>Detail</th></tr></thead>
+                  <tbody role="rowgroup">
                     {shown.map(e => (
-                      <tr key={e.id}>
-                        <td style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                      <tr role="row" key={e.id}>
+                        <td role="cell" style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
                           {new Date(e.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' })}
                         </td>
-                        <td style={{ ...td, whiteSpace: 'nowrap', color: TONE_COLOR[powerEventTone(e.kind)] }}>
+                        <td role="cell" style={{ ...td, whiteSpace: 'nowrap', color: TONE_COLOR[powerEventTone(e.kind)] }}>
                           {powerEventWords(e.kind)}{e.drill ? ' (drill)' : ''}
                         </td>
-                        <td data-label="Charge" style={num}>{e.charge_pct === null ? null : fmtValue(e.charge_pct, '%')}</td>
-                        <td data-label="Runtime" style={num}>{e.runtime_min === null ? null : `${Math.round(e.runtime_min)} min`}</td>
-                        <td style={{ ...td, color: 'var(--text-secondary)' }}>{e.detail}</td>
+                        <td role="cell" data-label="Charge" style={num}>{e.charge_pct === null ? null : fmtValue(e.charge_pct, '%')}</td>
+                        <td role="cell" data-label="Runtime" style={num}>{e.runtime_min === null ? null : `${Math.round(e.runtime_min)} min`}</td>
+                        <td role="cell" style={{ ...td, color: 'var(--text-secondary)' }}>{e.detail}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -769,7 +772,8 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
       )}
       {hoverX !== null && hovered.length > 0 && (
         <div role="status" className="chart-readings" style={{
-          left: `calc(${(hoverX / W) * 100}% ${hoverX > W / 2 ? '- 252px' : '+ 18px'})`,
+          // Beside the line, and never outside the card
+          left: `clamp(8px, ${(hoverX / W) * 100}% ${hoverX > W / 2 ? '- 252px' : '+ 18px'}, 100% - 248px)`,
           background: 'var(--bg-elevated)', border: '1px solid var(--border-bright)', borderRadius: '8px',
           padding: '8px 10px', fontSize: '12px', pointerEvents: 'none', boxShadow: '0 4px 12px #0006',
         }}>
@@ -794,17 +798,17 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
         <details style={{ marginTop: '6px' }}>
           <summary style={{ fontSize: '11px', color: 'var(--text-muted)', cursor: 'pointer' }}>As a table</summary>
           <div style={{ overflowX: 'auto' }}>
-            <table className="phone-rows" style={{ ...table, marginTop: '6px', fontSize: '12px' }}>
-              <thead><tr><th style={th}>Sensor</th><th style={thNum}>Lowest</th><th style={thNum}>Average</th><th style={thNum}>Highest</th></tr></thead>
-              <tbody>
+            <table role="table" className="phone-rows" style={{ ...table, marginTop: '6px', fontSize: '12px' }}>
+              <thead role="rowgroup"><tr role="row"><th role="columnheader" style={th}>Sensor</th><th role="columnheader" style={thNum}>Lowest</th><th role="columnheader" style={thNum}>Average</th><th role="columnheader" style={thNum}>Highest</th></tr></thead>
+              <tbody role="rowgroup">
                 {series.map(s => {
                   const sum = summarize(s.points);
                   return (
-                    <tr key={s.sensor}>
-                      <td style={td}>{describeSensor(s.sensor).label}</td>
-                      <td data-label="Lowest" style={num}>{fmtValue(sum?.min, chart.unit)}</td>
-                      <td data-label="Average" style={num}>{fmtValue(sum?.avg, chart.unit)}</td>
-                      <td data-label="Highest" style={num}>{fmtValue(sum?.max, chart.unit)}</td>
+                    <tr role="row" key={s.sensor}>
+                      <td role="cell" style={td}>{describeSensor(s.sensor).label}</td>
+                      <td role="cell" data-label="Lowest" style={num}>{fmtValue(sum?.min, chart.unit)}</td>
+                      <td role="cell" data-label="Average" style={num}>{fmtValue(sum?.avg, chart.unit)}</td>
+                      <td role="cell" data-label="Highest" style={num}>{fmtValue(sum?.max, chart.unit)}</td>
                     </tr>
                   );
                 })}
@@ -872,6 +876,10 @@ export default function MachinePage() {
     ])
       .then(async ([now, rules, alerts, gpu]) => {
         const charts = chartsFor(now.sensors.map(r => r.sensor));
+        if (id !== latestLoad.current) return;
+        const loadedAt = Date.now();
+        // The first time, all but the charts shows at once: a power outage and its Cancel don't wait
+        setData(prev => prev ?? { now, charts, hours: span, loadedAt, rules: rules ?? [], alerts, gpu, history: {} });
         const loaded = await Promise.all(charts.map(c => loadHistory(c, span)));
         if (id !== latestLoad.current) return;
         // A new range none of whose charts loaded is a failed range change: keep the charts shown
@@ -883,7 +891,7 @@ export default function MachinePage() {
         // the alerts, the GPU broker, and a chart when it was the same range (also the reload that
         // follows a failed range change). A failed request never blanks what was on screen
         setData(prev => ({
-          now, charts, hours: span, loadedAt: Date.now(),
+          now, charts, hours: span, loadedAt,
           rules: rules ?? prev?.rules ?? [],
           alerts: alerts ?? prev?.alerts ?? null,
           gpu: gpu ?? prev?.gpu ?? null,
@@ -948,7 +956,7 @@ export default function MachinePage() {
           The build node&apos;s GPU, CPU, memory, disks and temperatures, with their history and alerts
         </p>
       </div>
-      <button onClick={() => load(hours)} style={smallButton}>Refresh</button>
+      <button onClick={() => { if (!data) setLoadError(null); load(hours); }} style={smallButton}>Refresh</button>
     </div>
   );
   const errorBox = loadError && (
@@ -980,7 +988,7 @@ export default function MachinePage() {
     [needs['fan-curves'], '#fan-curves', 'Fan curves'],
   ];
   const openAlerts = sortAlerts(now.alerts);
-  const alerts = data.alerts && sortAlerts(data.alerts);
+  const alerts = data.alerts && sortAlerts(withOpen(data.alerts, now.alerts));
 
   return (
     <div>
@@ -1100,7 +1108,7 @@ export default function MachinePage() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(420px, 100%), 1fr))', gap: '12px' }}>
             {charts.map(c => history[c.id]
               ? <LineChart key={c.id} chart={c} history={history[c.id]!} rules={rules} loadedAt={loadedAt} />
-              : <div key={c.id} style={card}><h3 style={{ fontSize: '13px', fontWeight: 600, margin: '0 0 6px' }}>{c.title}</h3><Empty>This chart could not be loaded.</Empty></div>)}
+              : <div key={c.id} style={card}><h3 style={{ fontSize: '13px', fontWeight: 600, margin: '0 0 6px' }}>{c.title}</h3><Empty>{history[c.id] === null ? 'This chart could not be loaded.' : 'Loading...'}</Empty></div>)}
           </div>
         )}
       </Section>
@@ -1109,33 +1117,33 @@ export default function MachinePage() {
         {!alerts ? <Empty>The recent alerts could not be loaded. The page tries again every minute.</Empty> : alerts.length === 0 ? <Empty>No alerts yet.</Empty> : (
           <FewRows rows={alerts} few={firstShown(alerts, FEW_ALERTS)}>{shown => (
             <div style={{ overflowX: 'auto' }}>
-              <table className="phone-rows" style={table}>
-                <thead>
-                  <tr>
-                    <th style={th}>Alert</th>
-                    <th style={thNum}>Peak</th>
-                    <th style={thNum}>Limit</th>
-                    <th style={th}>Started</th>
-                    <th style={th}>Lasted</th>
-                    <th style={th}>State</th>
+              <table role="table" className="phone-rows" style={table}>
+                <thead role="rowgroup">
+                  <tr role="row">
+                    <th role="columnheader" style={th}>Alert</th>
+                    <th role="columnheader" style={thNum}>Peak</th>
+                    <th role="columnheader" style={thNum}>Limit</th>
+                    <th role="columnheader" style={th}>Started</th>
+                    <th role="columnheader" style={th}>Lasted</th>
+                    <th role="columnheader" style={th}>State</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody role="rowgroup">
                   {shown.map(a => {
                     const unit = describeUnit(a.sensor, rules, now);
                     return (
-                      <tr key={a.id}>
-                        <td style={td}>
+                      <tr role="row" key={a.id}>
+                        <td role="cell" style={td}>
                           {alertTitle(a, rules)}
                           <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{a.sensor}</div>
                         </td>
-                        <td data-label="Peak" style={num}>{fmtReading(a.sensor, a.peak, unit)}</td>
-                        <td data-label="Limit" style={{ ...num, color: 'var(--text-muted)' }}>{fmtLimit(a.sensor, a.threshold, unit)}</td>
-                        <td data-label="Started" style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                        <td role="cell" data-label="Peak" style={num}>{fmtReading(a.sensor, a.peak, unit)}</td>
+                        <td role="cell" data-label="Limit" style={{ ...num, color: 'var(--text-muted)' }}>{fmtLimit(a.sensor, a.threshold, unit)}</td>
+                        <td role="cell" data-label="Started" style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
                           {new Date(a.started_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
                         </td>
-                        <td data-label="Lasted" style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>{lasted(a.started_at, a.ended_at, loadedAt)}</td>
-                        <td data-label="State" style={{ ...td, whiteSpace: 'nowrap', color: a.ended_at ? 'var(--text-muted)' : 'var(--danger)' }}>
+                        <td role="cell" data-label="Lasted" style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>{lasted(a.started_at, a.ended_at, loadedAt)}</td>
+                        <td role="cell" data-label="State" style={{ ...td, whiteSpace: 'nowrap', color: a.ended_at ? 'var(--text-muted)' : 'var(--danger)' }}>
                           {a.ended_at ? '' : '▲ '}{alertState(a)}
                         </td>
                       </tr>
@@ -1149,15 +1157,15 @@ export default function MachinePage() {
         <details style={{ marginTop: '12px' }}>
           <summary style={{ fontSize: '12px', color: 'var(--text-muted)', cursor: 'pointer' }}>Alert rules ({rules.length})</summary>
           <div style={{ overflowX: 'auto', marginTop: '8px' }}>
-            <table className="phone-rows" style={table}>
-              <thead><tr><th style={th}>Watches</th><th style={thNum}>Starts over</th><th style={thNum}>Ends at</th><th style={th}>For</th></tr></thead>
-              <tbody>
+            <table role="table" className="phone-rows" style={table}>
+              <thead role="rowgroup"><tr role="row"><th role="columnheader" style={th}>Watches</th><th role="columnheader" style={thNum}>Starts over</th><th role="columnheader" style={thNum}>Ends at</th><th role="columnheader" style={th}>For</th></tr></thead>
+              <tbody role="rowgroup">
                 {rules.map(r => (
-                  <tr key={r.id}>
-                    <td style={td}>{ruleTitle(r)}<div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{r.sensors}</div></td>
-                    <td data-label="Starts over" style={num}>{fmtLimit(r.sensors, r.over, r.unit)}</td>
-                    <td data-label="Ends at" style={{ ...num, color: 'var(--text-muted)' }}>{fmtLimit(r.sensors, r.clear, r.unit)}</td>
-                    <td data-label="For" style={{ ...td, color: 'var(--text-secondary)' }}>{r.minutes} {r.minutes === 1 ? 'minute' : 'minutes in a row'}</td>
+                  <tr role="row" key={r.id}>
+                    <td role="cell" style={td}>{ruleTitle(r)}<div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{r.sensors}</div></td>
+                    <td role="cell" data-label="Starts over" style={num}>{fmtLimit(r.sensors, r.over, r.unit)}</td>
+                    <td role="cell" data-label="Ends at" style={{ ...num, color: 'var(--text-muted)' }}>{fmtLimit(r.sensors, r.clear, r.unit)}</td>
+                    <td role="cell" data-label="For" style={{ ...td, color: 'var(--text-secondary)' }}>{r.minutes} {r.minutes === 1 ? 'minute' : 'minutes in a row'}</td>
                   </tr>
                 ))}
               </tbody>

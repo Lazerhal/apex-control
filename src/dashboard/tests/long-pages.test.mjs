@@ -19,6 +19,9 @@ const alerts = tree => all(tree, n => n.props.role === 'alert').map(words);
 const has = (tree, name) => all(tree, n => n.type === 'button' && words(n) === name).length > 0;
 const rows = (tree, part) => all(all(tree, n => n.props.id === part), n => n.type === 'tbody').slice(0, 1).flatMap(t => all(t, n => n.type === 'tr'));
 
+// The Reuse page has a second Refresh, over the prompts
+const pressFirst = (page, name) => { all(page.tree, n => n.type === 'button' && words(n) === name)[0].props.onClick(); return page.settle(); };
+
 describe('the Reuse page', () => {
   const show = changes => open('app/dashboard/reuse/page.tsx', api(changes));
   const project = (id, key) => ({ id, apex_id: `SAAS-${id}`, key, name: key });
@@ -84,6 +87,15 @@ describe('the Reuse page', () => {
     assert.ok(words(page.tree).includes('Nothing in the registry matches.'));
     await page.press('Show all 2');
     assert.ok(words(page.tree).includes('Entry a') && words(page.tree).includes('Entry b'));
+  });
+
+  test('a filter never takes away the entry that is being edited', async () => {
+    const page = await show({ '/api/reuse': full });
+    await page.press('Entry a');
+    await page.press('Edit');
+    one(page.tree, n => n.props['aria-label'] === 'Type').props.onChange({ target: { value: 'prompt' } });
+    await page.settle();
+    assert.equal(all(page.tree, n => n.type === 'input' && n.props.maxLength === 100)[0].props.value, 'Entry a');
   });
 
   test('an empty registry has no filters and says how it fills; a failed load never looks empty', async () => {
@@ -153,6 +165,27 @@ describe('the Machine page', () => {
     assert.equal(waiting(modes.tree)[0], 'The machine modes could not be loaded. Mode');
   });
 
+  test('a power outage and its Cancel are there while the charts still load', async () => {
+    const answer = api({ '/api/machine/fans': noFans, '/api/machine/power': power({ on_battery: true, outage_started_at: at(1), due_at: at(-4) }) });
+    const { tree } = await open('app/dashboard/machine/page.tsx', async url => (url.startsWith('/api/machine/history') ? new Promise(() => {}) : answer(url)));
+    assert.match(waiting(tree)[0], /^Power out since/);
+    assert.ok(has(tree, 'Cancel shutdown'));
+    assert.match(words(one(tree, n => n.props.id === 'history')), /Loading\.\.\./);
+    assert.doesNotMatch(words(tree), /could not be loaded/);
+  });
+
+  test('Refresh after a first load that failed shows that it loads', async () => {
+    for (const [name, path, loading] of [['machine', '/api/machine/now', 'Loading the newest readings...'], ['reuse', '/api/reuse', 'Loading the registry and the suggestions...']]) {
+      let asked = 0;
+      const answer = api({ [path]: down, '/api/machine/fans': noFans });
+      const page = await open(`app/dashboard/${name}/page.tsx`, async url => (url === path && ++asked > 1 ? new Promise(() => {}) : answer(url)));
+      assert.equal(alerts(page.tree).length, 1);
+      await (name === 'reuse' ? pressFirst(page, 'Refresh') : page.press('Refresh'));
+      assert.deepEqual(alerts(page.tree), []);
+      assert.ok(words(page.tree).includes(loading));
+    }
+  });
+
   test('a long list keeps its older rows back, never an open alert', async () => {
     const event = id => ({ id, at: at(id), kind: 'on_mains', source: 'morpheus', on_battery: false, charge_pct: 100, runtime_min: null, detail: null, drill: false });
     const page = await show({
@@ -195,6 +228,8 @@ describe('the Machine page', () => {
     // The columns' names are hidden there, so a cell with only a figure in it carries its own
     const source = readFileSync(new URL('../app/dashboard/machine/page.tsx', import.meta.url), 'utf8');
     for (const [cell] of source.matchAll(/<td[^>]*style=\{(?:num|\{ \.\.\.num)[^>]*>/g)) assert.match(cell, /data-label="/);
-    assert.equal(source.match(/<table /g).length, source.match(/<table className="phone-rows"/g).length);
+    assert.equal(source.match(/<table /g).length, source.match(/<table role="table" className="phone-rows"/g).length);
+    // Its rows are blocks there, so each part says what it is to a screen reader
+    for (const [part] of source.matchAll(/<(?:thead|tbody|tr|th|td)\b[^>]*/g)) assert.match(part, / role="/);
   });
 });

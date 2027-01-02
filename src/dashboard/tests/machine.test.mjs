@@ -512,11 +512,17 @@ describe('what is easy to miss', () => {
     assert.equal(m.allNever([timer(0, { taken_at: '2026-12-22T00:40:00Z' })], now), false);
     assert.equal(m.allNever([timer(0, { sensor: 'gpu0.util_pct' })], now), false);
     assert.equal(m.allNever([], now), false);
+    // The guard's own count says nothing about a timer when none came
+    assert.equal(m.allNever([timer(0, { sensor: 'power.guard.unseen' })], now), false);
   });
   test('a short list never hides an open alert', () => {
     const alerts = [...Array(12)].map((_, i) => ({ ended_at: i < 11 ? null : 'x' }));
     assert.equal(m.firstShown(alerts, 10), 11);
     assert.equal(m.firstShown(alerts.slice(9), 10), 10);
+  });
+  test('an alert that has been open for long stays in the list', () => {
+    const [old, recent] = [{ id: 'old' }, { id: 'recent' }];
+    assert.deepEqual(m.withOpen([recent], [recent, old]), [recent, old]);
   });
   test('a narrow chart has fewer times under it', () => {
     assert.deepEqual([296, 400, 640].map(m.timeSteps), [2, 3, 4]);

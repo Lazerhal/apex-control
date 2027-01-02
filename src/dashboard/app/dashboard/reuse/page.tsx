@@ -183,7 +183,9 @@ export default function ReusePage() {
   };
 
   const assets = data?.assets ?? [];
-  const shown = filterAssets(assets, { type, project, search });
+  const fits = new Set(filterAssets(assets, { type, project, search }));
+  // One that is being edited stays, or a filter would take away what is typed in it
+  const shown = assets.filter(a => fits.has(a) || a.id === editing);
   const counts = countByType(assets);
   // A filter that is set stays in its list, also once the last entry it fits is gone
   const types = TYPES.filter(t => counts[t] || t === type);
@@ -200,7 +202,7 @@ export default function ReusePage() {
             Shared code, components and prompts, and where else they could go
           </p>
         </div>
-        <button onClick={() => load()} style={smallButton}>Refresh</button>
+        <button onClick={() => { if (!data) setLoadError(null); load(); }} style={smallButton}>Refresh</button>
         <button onClick={() => { setEditing('new'); setFormError(null); }} style={primaryButton} disabled={editing === 'new' || saving}>Add entry</button>
       </div>
 

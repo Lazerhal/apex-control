@@ -397,10 +397,10 @@ export function groupReadings(readings: MachineReading[]): { group: SensorGroup;
   }));
 }
 
-// True when a card of sleep timers has nothing to say but Never: every one is a fresh 0, the
-// guard's own count of timers it can't see included
+// True when a card of sleep timers has nothing to say but Never: there are timers, and every one is a
+// fresh 0, the guard's own count of timers it can't see included
 export function allNever(readings: MachineReading[], now: number = Date.now()): boolean {
-  return readings.length > 0 && readings.every(r =>
+  return readings.some(r => isSleepTimer(r.sensor)) && readings.every(r =>
     describeSensor(r.sensor).group === 'sleep' && r.value === 0 && !isStale(r.taken_at, now));
 }
 
@@ -486,6 +486,12 @@ export function alertTitle(alert: MachineAlert, rules: MachineRule[]): string {
 export function alertState(alert: MachineAlert): string {
   if (!alert.ended_at) return 'open';
   return alert.ended_why === 'stale' ? 'ended: no readings' : 'ended: back under';
+}
+
+// The newest alerts with every open one: one that has been open for long may be older than the newest 50
+export function withOpen(newest: MachineAlert[], open: MachineAlert[]): MachineAlert[] {
+  const there = new Set(newest.map(a => a.id));
+  return [...newest, ...open.filter(a => !there.has(a.id))];
 }
 
 // How many of a sorted list show before Show all: never fewer than are open
