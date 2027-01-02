@@ -62,6 +62,7 @@ def test_robots_delay_and_odd_files():
     assert names.rules == () and time.monotonic() - started < 2
     # More rules than are read: what the rest says isn't known, so nothing is read
     assert robots.parse("User-agent: *\n" + "Allow: /\n" * 3000).allow("https://x.example/a") is False
+    assert robots.parse("User-agent: *\n" + "Allow: /\n" * robots.MAX_RULES).allow("https://x.example/a")
 
 
 # ── The reader ────────────────────────────────────────────────────
@@ -1076,6 +1077,11 @@ def test_the_message_says_what_changed_and_what_is_thin():
     assert 'DeckPro: "Plans from $12"' in text and "Since Dec 2, 2026:" in text
     assert "The prices on its page were $9 and are now $12." in text and "A thin result:\n- Only 1" in text
     assert "The first scan" in scans.message(a_scan())
+
+
+def test_the_page_a_model_means():
+    assert [scans._page(["a", "b"], n) for n in (1, 2, "2", " 1", 1.0)] == ["a", "b", "b", "a", "a"]
+    assert [scans._page(["a", "b"], n) for n in (0, 3, -1, "3", "x", "", 1.5, True, None, [1], float("nan"), float("inf"))] == [None] * 12
 
 
 def test_read_json():

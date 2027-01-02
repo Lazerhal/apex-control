@@ -302,7 +302,10 @@ def _where(quote: str, page: scan_web.Read) -> tuple[int, int]:
 
 
 def _page(pages: list[scan_web.Read], n) -> scan_web.Read | None:
-    return pages[n - 1] if type(n) is int and 1 <= n <= len(pages) else None
+    """The page a model means: 1, or "1" and 1.0 as some write it."""
+    if isinstance(n, str) and n.strip().isdecimal() and len(n) < 5:
+        n = int(n)
+    return pages[int(n) - 1] if type(n) in (int, float) and n in range(1, len(pages) + 1) else None
 
 
 def _items(found: dict | None, name: str) -> list[dict]:

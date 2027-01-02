@@ -4,7 +4,7 @@ import { ApiError, apiFetch } from '@/lib/api';
 import { ago } from '@/lib/findings';
 import {
   type Claim, type Place, type Rival, type Scan, type ScanKind, type ScansPage,
-  KIND_LABELS, day, failureLines, link, promotion, proof, schedule, shownScans, startError, summary,
+  KIND_LABELS, day, failureLines, link, promotion, proof, scanTarget, schedule, shownScans, startError, summary,
 } from '@/lib/scans';
 
 // How often the page looks for news while a scan is going, and while it knows of none: Telegram and
@@ -164,7 +164,7 @@ export function ScansSection({ project }: { project: string }) {
 
   if (!page) return loadError ? <p role="alert" style={{ fontSize: '13px', color: '#EF4444' }}>{loadError}</p> : null;
   const ready = page.projects.filter(p => !p.why_not);
-  const key = ready.some(p => p.key === chosen) ? chosen : ready.some(p => p.key === project) ? project : ready[0]?.key ?? '';
+  const key = scanTarget(ready.map(p => p.key), chosen, project);
   const shown = shownScans(page, project);
   const refused = page.projects.filter(p => p.why_not && (project === 'all' || p.key === project));
   return (
@@ -177,10 +177,11 @@ export function ScansSection({ project }: { project: string }) {
       {ready.length > 0 && (
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '12px' }}>
           <select value={key} onChange={e => setChosen(e.target.value)} aria-label="Project to scan" style={{ ...field, maxWidth: '100%' }}>
+            {!key && <option value="">Choose a project</option>}
             {ready.map(p => <option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}
           </select>
-          <button style={button} disabled={starting || !!going} onClick={() => start('growth')}>Look for places</button>
-          <button style={button} disabled={starting || !!going} onClick={() => start('competitors')}>Look at competitors</button>
+          <button style={button} disabled={starting || !!going || !key} onClick={() => start('growth')}>Look for places</button>
+          <button style={button} disabled={starting || !!going || !key} onClick={() => start('competitors')}>Look at competitors</button>
           {going && <span role="status" style={small}>Looking at {going.project} now ({going.kind}). This takes some minutes.</span>}
         </div>
       )}

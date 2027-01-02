@@ -92,8 +92,10 @@ def parse(text: str, agent: str = AGENT) -> Rules:
                 named = named or name == agent
         elif field in ("allow", "disallow"):
             open_names = False
-            if value and current and count < MAX_RULES:     # an empty rule says nothing
+            if value and current:       # an empty rule says nothing
                 count += 1
+                if count > MAX_RULES:
+                    return NOTHING      # more than is read here: what the rest says isn't known
                 for name in current:
                     groups[name].append((field == "allow", _normal(value)))
         elif field == "crawl-delay":
@@ -101,7 +103,5 @@ def parse(text: str, agent: str = AGENT) -> Rules:
             if re.fullmatch(r"\d{1,6}(?:\.\d{1,3})?", value):
                 for name in current:
                     delays[name] = max(delays[name], float(value))
-    if count >= MAX_RULES:
-        return NOTHING      # more than is read here: what the rest says isn't known
     mine = agent if named else "*"
     return Rules(tuple(groups[mine]), delays[mine])

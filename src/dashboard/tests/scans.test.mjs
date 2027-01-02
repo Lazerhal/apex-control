@@ -13,7 +13,7 @@ const { outputText } = ts.transpileModule(readFileSync(modulePath, 'utf8'), {
 });
 const compiled = { exports: {} };
 new Function('require', 'module', 'exports', outputText)(require, compiled, compiled.exports);
-const { day, failureLines, link, promotion, proof, schedule, shownScans, startError, summary } = compiled.exports;
+const { day, failureLines, link, promotion, proof, scanTarget, schedule, shownScans, startError, summary } = compiled.exports;
 
 const scan = over => ({ kind: 'growth', project: 'DCL', result: 'good', places: [], rivals: [], changes: [], compared_with: null, ...over });
 const claim = over => ({ quote: 'q', url: 'https://a.example', page: 'A', read_on: '2027-01-01', published_on: null, whole: true, ...over });
@@ -52,6 +52,14 @@ test('what is scanned by itself and what only when asked', () => {
   assert.equal(schedule({ ...page, projects: [project('VLF', false)] }), 'Only when asked: VLF.');
   assert.equal(schedule({ ...page, projects: [] }), '');
   assert.match(schedule({ ...page, on: false }), /only when asked/);
+});
+
+test('the buttons scan the project the page shows, or the one chosen', () => {
+  assert.equal(scanTarget(['DCL', 'GGD'], '', 'all'), 'DCL');
+  assert.equal(scanTarget(['DCL', 'GGD'], '', 'GGD'), 'GGD');
+  assert.equal(scanTarget(['DCL', 'GGD'], 'DCL', 'GGD'), 'DCL');
+  assert.equal(scanTarget(['DCL', 'GGD'], '', 'NEW'), '');
+  assert.equal(scanTarget([], '', 'all'), '');
 });
 
 test('failures and refusals have words', () => {

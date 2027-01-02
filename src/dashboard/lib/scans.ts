@@ -116,6 +116,13 @@ export function summary(scan: Scan): string {
   return `${things}${changes}${scan.result === 'good' ? '' : scan.result === 'nothing' ? ', nothing found' : ', thin result'}`;
 }
 
+// Which project the buttons scan: the one chosen there, else the one the page shows. Never another than the
+// page shows without being chosen
+export function scanTarget(ready: string[], chosen: string, shown: string): string {
+  if (ready.includes(chosen)) return chosen;
+  return shown === 'all' ? ready[0] ?? '' : ready.includes(shown) ? shown : '';
+}
+
 // When scans happen. The job leaves out projects that are local only, have no public page or no audience
 export function schedule(page: Pick<ScansPage, 'on' | 'every_days' | 'projects'>): string {
   if (!page.on) return 'They are done only when asked (SCOUT_SCANS is off).';
