@@ -1,7 +1,8 @@
 // The Findings page's data and the pure helpers it uses (tested in tests/findings.test.mjs).
 // Findings are Oracle's recommendations (the recommendations table). Sentinel's findings
-// ingestor writes them from Sentry and Plausible (src/findings_ingest) once those are set up,
-// and Oracle's daily look (src/daily_findings.py) from everything else. The page must read well empty.
+// ingestor writes them hourly from Sentry, Plausible and PostHog (src/findings_ingest) once
+// those are set up, Oracle's daily look (src/daily_findings.py) from everything else, and
+// src/kill_score.py adds findings as well. The page must read well empty.
 
 export type FindingProject = {
   id: string;

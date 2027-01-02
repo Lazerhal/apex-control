@@ -158,7 +158,7 @@ def _new(idea: Idea, build: str, aside: tuple[str, ...]) -> Standing:
 def _as_project(known: Known, build: str) -> Standing:
     project = known.project
     if project is None or not project.key:
-        return Standing("closed", None, "It became a project that is deleted now.")
+        return Standing("closed", None, "It became a project that was removed from APEX.")
     key = project.key
     alive = [cr for cr in known.builds if cr.status not in first_build.GAVE_UP]
     merged = next((cr for cr in alive if cr.status == "merged"), None)

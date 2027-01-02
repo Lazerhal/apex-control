@@ -29,6 +29,7 @@ import asyncio
 import logging
 from fractions import Fraction
 from time import monotonic  # datetime's time is imported below
+from collections.abc import Container
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -288,10 +289,10 @@ async def query(client: httpx.AsyncClient, base_url: str, key: str, project_id: 
 
 
 async def read(client: httpx.AsyncClient, settings, now: datetime | None = None,
-               started: float | None = None) -> SourceRead:
-    """Every project in POSTHOG_PROJECTS. One that fails is an error of its own; the others are
-    still read. started is when the hour's read began (monotonic()); READ_BUDGET_SECONDS counts
-    from it."""
+               started: float | None = None, skip: Container[str] = ()) -> SourceRead:
+    """Every project in POSTHOG_PROJECTS but those of the APEX projects in skip (keys). One that
+    fails is an error of its own; the others are still read. started is when the hour's read
+    began (monotonic()); READ_BUDGET_SECONDS counts from it."""
     found = SourceRead()
     if not settings.posthog_ready:
         return found
@@ -301,6 +302,8 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None,
     base_url = settings.posthog_url.rstrip("/")
     started = monotonic() if started is None else started
     for project_key, project_id in settings.posthog_project_list:
+        if project_key.upper() in skip:
+            continue
         # Projects are read one after another, each allowed QUERY_TIMEOUT_SECONDS in all: none
         # starts unless it can end inside the budget, so what was read is still saved
         if monotonic() - started + QUERY_TIMEOUT_SECONDS > READ_BUDGET_SECONDS:

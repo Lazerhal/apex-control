@@ -8,6 +8,13 @@ from src.telegram_bot import bot
 NOWHERE = "00000000-0000-0000-0000-000000000000"
 
 
+async def with_a_removed_projects_key(client, db, key, **fields):
+    """A new project with the key of a removed one, as a repo from a spec can get it. The API itself refuses."""
+    made = (await client.post("/api/projects", json={"type": "saas", **fields})).json()
+    await db.execute("update projects set key = $1 where id = $2", key, uuid.UUID(made["id"]))
+    return {**made, "key": key}
+
+
 async def test_create(client, db):
     res = await client.post("/api/projects", json={
         "name": "alpha", "type": "saas", "goal": "ship", "monthly_cost_usd": 12.5})
@@ -150,9 +157,12 @@ async def test_key_is_unique_among_live_projects(client, project, db):
     res = await client.patch(f"/api/projects/{other['id']}", json={"key": "APX"})
     assert res.status_code == 409
     assert await db.fetchval("select count(*) from projects where key = 'APX'") == 1
-    # A deleted project's key can be given to another
+    # A removed project keeps its key: it may come back with it
     await client.delete(f"/api/projects/{project['id']}")
-    assert (await client.patch(f"/api/projects/{other['id']}", json={"key": "APX"})).status_code == 200
+    for res in (await client.patch(f"/api/projects/{other['id']}", json={"key": "APX"}),
+                await client.post("/api/projects", json={"name": "three", "type": "saas", "key": "APX"})):
+        assert res.status_code == 409 and "APX belongs to demo, which was removed" in res.json()["detail"]
+    assert await db.fetchval("select count(*) from projects") == 2
 
 
 # ── apex_id clashes ───────────────────────────────────────────────

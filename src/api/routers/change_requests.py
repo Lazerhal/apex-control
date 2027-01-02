@@ -68,6 +68,11 @@ async def _change_status(db: AsyncSession, cr: ChangeRequest, project_key: str, 
     if new is None and not TRANSITIONS[old]:
         raise HTTPException(status_code=409, detail=f"A {old} change request cannot be edited")
     if new == "queued":
+        # Held until the commit: a removal of the project at the same moment waits and then sees this request in
+        # hand (src/project_removal.py), or it is over and there is no project to build for
+        if await db.scalar(select(Project.id).where(Project.id == cr.project_id, Project.deleted_at.is_(None))
+                           .with_for_update(read=True, key_share=True)) is None:
+            raise HTTPException(status_code=404, detail="Change request not found")
         cr.error = None  # a retry starts clean, unless this same change sets an error
     for field, value in (changes or {}).items():
         setattr(cr, field, value)

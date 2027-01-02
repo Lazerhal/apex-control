@@ -929,6 +929,10 @@ async def test_a_project_without_a_key_is_named(client, db):
     res = await client.post("/api/projects", json={"name": "No key", "type": "saas"})
     loaded = await load()
     assert list(loaded.skipped.values())[0] == [res.json()["apex_id"]]
+    await look_now()
+    assert "Projects without a key" in [s.source for s in (await shown()).skipped]
+    await client.delete(f"/api/projects/{res.json()['id']}")
+    assert "Projects without a key" not in [s.source for s in (await shown()).skipped]
 
 
 def test_evidence_without_a_time_is_apex_s_own():

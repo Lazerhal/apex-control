@@ -29,7 +29,7 @@ KEPT = DASHBOARD / "page-answers.json"
 WRITE = os.environ.get("PAGE_ANSWERS") == "write"
 # What the pages read. {id} is the first project's, or the idea's (url())
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
-/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/score /api/ideas/{id}/spec
+/api/projects/{id}/tasks /api/projects/{id}/changes /api/projects/{id}/removal /api/projects/removed /api/tasks /api/ideas /api/ideas/{id}/score /api/ideas/{id}/spec
 /api/ideas/{id}/spec/versions/{id} /api/ideas/{id}/repo /api/idea-gates /api/workflow /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
@@ -73,6 +73,9 @@ async def made_up(client, db) -> dict[str, str]:
                                      (second, "Pick the first ten topics", "low")):
         await post(f"/api/projects/{project['id']}/tasks", title=title, priority=priority)
     await post(f"/api/projects/{first['id']}/notes", content="The supplier answers on Mondays.")
+    # Tried once, and taken out again
+    tried = await post("/api/projects", name="Example Trial", key="EXT", type="saas", local_path="~/repos/example-trial")
+    assert (await client.delete(f"/api/projects/{tried['id']}")).status_code == 200
     idea = await post("/api/ideas", title="A made-up idea", raw_description="Something small that sells.")
     await post("/api/change-requests", project="EXS", text="Make the checkout button larger")
     await post("/api/approvals", type="newsletter.send", title="Send the made-up newsletter",

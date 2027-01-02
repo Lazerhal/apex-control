@@ -358,7 +358,8 @@ async def test_a_deleted_projects_key_is_not_suggested_but_can_be_chosen(client,
     old = (await client.post("/api/projects", json={"name": "Old", "type": "saas", "key": "QUT"})).json()
     await client.delete(f"/api/projects/{old['id']}")
     assert (await client.post(path(ready, "/preview"), json={})).json()["key"] == "QTR"
-    assert (await client.post(path(ready, "/preview"), json={"key": "QUT"})).json()["key"] == "QUT"
+    chosen = (await client.post(path(ready, "/preview"), json={"key": "QUT"})).json()
+    assert chosen["key"] == "QUT" and "It was the key of Old, which you removed" in chosen["description"]
 
 
 async def test_only_an_approved_spec_and_only_hunter(client, idea, places, db, app, monkeypatch):

@@ -20,6 +20,7 @@ limited to that window, so users count towards the rank only for an issue first 
 """
 import logging
 import re
+from collections.abc import Container
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlsplit
 
@@ -209,15 +210,18 @@ def scope(org: str, slug: str) -> str:
     return f"sentry {org}/{slug}/"
 
 
-async def read(client: httpx.AsyncClient, settings, now: datetime | None = None) -> SourceRead:
-    """Every Sentry project in SENTRY_PROJECTS. One that fails is an error of its own; the others
-    are still read."""
+async def read(client: httpx.AsyncClient, settings, now: datetime | None = None,
+               skip: Container[str] = ()) -> SourceRead:
+    """Every Sentry project in SENTRY_PROJECTS but those of the APEX projects in skip (keys). One that
+    fails is an error of its own; the others are still read."""
     now = now or datetime.now(timezone.utc)
     found = SourceRead()
     if not settings.sentry_ready:
         return found
     base_url = settings.sentry_url.rstrip("/")
     for project_key, org, slug in settings.sentry_project_list:
+        if project_key.upper() in skip:
+            continue
         try:
             drafts, whole = await read_project(client, base_url, settings.sentry_token,
                                                project_key, org, slug, now)

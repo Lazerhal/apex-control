@@ -441,6 +441,27 @@ async def test_unknown_project_key_fails_the_run_but_saves_the_rest(client, sess
                                 "PLAUSIBLE_SITES or POSTHOG_PROJECTS)"]
 
 
+async def test_a_removed_projects_key_in_the_settings_is_no_mistake(client, session, db):
+    await new_project(client, "GearGame Daily", "GGD")
+    await new_project(client, "DIY Cutlist", "DCL")
+    await db.execute("update projects set deleted_at = now() where key = 'DCL'")
+    world = World({"geargamedaily": [issue("4001")]}, sentry_status={"diycutlist-backend": 403})
+    counts = await ingest(session, world, **{
+        **SENTRY_BOTH, **PLAUSIBLE, "plausible_sites": "DCL=diycutlist.com", "posthog_key": "phx_" + "a" * 43,
+        "posthog_projects": "DCL=123"})
+    assert counts["made"] == 1 and counts["unknown_projects"] == counts["errors"] == []
+    assert counts["read"] == {"sentry": 1, "plausible": 0, "posthog": 0}
+    assert len(world.calls) == 1  # nothing is asked about it
+
+
+async def test_a_dry_run_asks_nothing_about_a_removed_project(client, db, monkeypatch, capsys):
+    await new_project(client, "GearGame Daily", "GGD")
+    await db.execute("update projects set deleted_at = now()")
+    monkeypatch.setattr(run, "get_settings", lambda: settings(**SENTRY))
+    await run._main(["--dry-run"])  # a read would fail: there is no Sentry here
+    assert "Read 0 Sentry project(s)" in capsys.readouterr().out
+
+
 async def test_save_with_nothing_to_save(session):
     assert (await save(session, []))["made"] == 0
 

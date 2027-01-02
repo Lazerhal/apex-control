@@ -8,6 +8,7 @@ be read and saved; then the job fails, naming what failed, so the supervisor say
 import argparse
 import asyncio
 import logging
+from collections.abc import Container
 from datetime import datetime, timezone
 
 import httpx
@@ -15,7 +16,7 @@ import httpx
 from src.config import get_settings
 from src.findings_ingest import plausible, posthog, sentry
 from src.findings_ingest.sources import Draft, SourceError
-from src.findings_ingest.store import save
+from src.findings_ingest.store import removed_keys, save
 
 logger = logging.getLogger(__name__)
 
@@ -26,19 +27,20 @@ def is_set_up(settings) -> bool:
 
 
 async def read_all(settings, client: httpx.AsyncClient | None = None,
-                   now: datetime | None = None
+                   now: datetime | None = None, skip: Container[str] = ()
                    ) -> tuple[list[Draft], dict, list[str], list[tuple[str, str]], list[str]]:
     """Every finding the sources give, how many projects and sites each read, what failed, what
-    was read whole (store.save's covered) and the project keys read (store.save's keys_read)."""
+    was read whole (store.save's covered) and the project keys read (store.save's keys_read).
+    skip: the keys of the APEX projects nothing is read for."""
     now = now or datetime.now(timezone.utc)
     own = client is None
     client = client or httpx.AsyncClient(follow_redirects=False)
     # PostHog's time budget counts from here, so Sentry and Plausible's time is in it too
     started = posthog.monotonic()
     try:
-        found = {"sentry": await sentry.read(client, settings, now),
-                 "plausible": await plausible.read(client, settings, now),
-                 "posthog": await posthog.read(client, settings, now, started=started)}
+        found = {"sentry": await sentry.read(client, settings, now, skip=skip),
+                 "plausible": await plausible.read(client, settings, now, skip=skip),
+                 "posthog": await posthog.read(client, settings, now, started=started, skip=skip)}
     finally:
         if own:
             await client.aclose()
@@ -52,7 +54,9 @@ async def read_all(settings, client: httpx.AsyncClient | None = None,
 async def ingest(db, settings=None, client: httpx.AsyncClient | None = None,
                  now: datetime | None = None) -> dict:
     settings = settings or get_settings()
-    drafts, read, errors, covered, keys = await read_all(settings, client, now)
+    removed = await removed_keys(db)
+    await db.commit()  # no transaction stays open while the services answer
+    drafts, read, errors, covered, keys = await read_all(settings, client, now, skip=removed)
     counts = await save(db, drafts, now, covered, keys)
     if counts["unknown_projects"]:
         errors.append("no live project with the key " + ", ".join(counts["unknown_projects"])
@@ -97,7 +101,10 @@ async def _main(argv=None) -> None:
     if not is_set_up(settings):
         return
     if args.dry_run:
-        drafts, read, errors, _, _ = await read_all(settings)
+        from src.db.session import AsyncSessionLocal
+        async with AsyncSessionLocal() as db:
+            removed = await removed_keys(db)
+        drafts, read, errors, _, _ = await read_all(settings, skip=removed)
         print(f"Read {read['sentry']} Sentry project(s), {read['plausible']} Plausible site(s) "
               f"and {read['posthog']} PostHog project(s).")
         for d in drafts:

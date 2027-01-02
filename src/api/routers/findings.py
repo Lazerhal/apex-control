@@ -1,8 +1,9 @@
 """The Findings page: Oracle's recommendations for every live project, and marking them.
 
 Findings live in the recommendations table. Sentinel's findings ingestor (src/findings_ingest)
-writes them from Sentry errors and Plausible traffic once those are set up, and Oracle's daily look
-(src/daily_findings.py) from everything else APEX stores.
+writes them hourly from Sentry errors, Plausible traffic and PostHog once those are set up,
+Oracle's daily look (src/daily_findings.py) from everything else APEX stores, and
+src/kill_score.py adds findings as well.
 """
 import uuid
 from datetime import datetime, timezone

@@ -21,6 +21,7 @@ A finding keeps being updated through its ISO week; the next week a new one may 
 visitors finding still open from an earlier week is updated rather than made again.
 """
 import logging
+from collections.abc import Container
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -208,9 +209,10 @@ async def read_site(client: httpx.AsyncClient, base_url: str, key: str, project_
     return drafts, has_baseline(numbers[1])
 
 
-async def read(client: httpx.AsyncClient, settings, now: datetime | None = None) -> SourceRead:
-    """Every site in PLAUSIBLE_SITES. One that fails is an error of its own; the others are still
-    read."""
+async def read(client: httpx.AsyncClient, settings, now: datetime | None = None,
+               skip: Container[str] = ()) -> SourceRead:
+    """Every site in PLAUSIBLE_SITES but those of the APEX projects in skip (keys). One that fails is
+    an error of its own; the others are still read."""
     found = SourceRead()
     if not settings.plausible_ready:
         return found
@@ -218,6 +220,8 @@ async def read(client: httpx.AsyncClient, settings, now: datetime | None = None)
     today = now.astimezone(ZoneInfo(settings.apex_timezone)).date()
     base_url = settings.plausible_url.rstrip("/")
     for project_key, site in settings.plausible_site_list:
+        if project_key.upper() in skip:
+            continue
         try:
             drafts, compared = await read_site(client, base_url, settings.plausible_key,
                                                project_key, site, today)
