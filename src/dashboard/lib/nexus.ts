@@ -12,37 +12,74 @@ export type NexusModule = {
   state: NexusState;
   words: string;
   events: number;
+  waiting: number; // its own requests that wait for your OK and name no project
   last_at: string | null;
 };
 
+export type NexusProject = {
+  id: string; // project:EXS
+  key: string;
+  name: string;
+  color: number; // see projectColor
+  state: 'waiting' | 'working' | 'fine' | 'quiet';
+  words: string;
+  events: number;
+  waiting: number;
+  last_at: string | null;
+};
+
+// Between two modules, or from a module to a project
 export type NexusLink = {
   sender: string;
   receiver: string;
   count: number;
   errors: number;
-  last_at: string;
+  last_at: string | null; // null: it only runs now, and has no events yet
   last_what: string;
+  lately: Record<string, number>; // the events of the last 15 minutes by project ('' without one)
+  running: boolean;
 };
 
-// One event. Without a sender it is the receiver's own work, or doesn't say who asked
-export type NexusTrip = { seq: number; at: string; sender: string | null; receiver: string; what: string; ok: boolean };
+// One event. Without a sender it is the receiver's own work, or doesn't say who asked. With a project it
+// goes on from the receiver to that
+export type NexusTrip = { seq: number; at: string; sender: string | null; receiver: string; project: string | null; what: string; ok: boolean };
+
+export type NexusWaiting = { key: string; node: string; since: string };
+
+export type NexusNumbers = {
+  waiting: number; building: number; queued: number; jobs: number; hour: number; day: number; errors: number;
+  gpu_pct: number | null; gpu_c: number | null; cpu_pct: number | null; memory_pct: number | null;
+};
 
 export type NexusMap = {
   hours: number;
   seq: number;
   pace: { level: 'full' | 'still' | 'off'; why: string };
   modules: NexusModule[];
+  projects: NexusProject[];
+  projects_left_out: number;
+  waiting: NexusWaiting[]; // the oldest ones: numbers.waiting counts them all
+  numbers: NexusNumbers;
   links: NexusLink[];
   recent: NexusTrip[]; // newest first
 };
 
 export const STATES: Record<NexusState, { label: string; color: string }> = {
   trouble: { label: 'Needs a look', color: '#EF4444' },
-  paused: { label: 'Paused', color: '#F59E0B' },
+  paused: { label: 'Paused', color: '#CBD5E1' },
   working: { label: 'Working', color: '#3B82F6' },
   fine: { label: 'Fine', color: '#10B981' },
   quiet: { label: 'Quiet', color: '#9CA3AF' },
 };
+
+// Orange says one thing on this page: it waits for your OK
+export const WAITING_COLOR = '#FF8A1F';
+
+// A project's color, by its place in the order they were made. None is near orange or red
+export const PROJECT_COLORS = [
+  '#4EA8FF', '#3DDC97', '#B57BFF', '#FF7AC6', '#35D6E6', '#C6E84E', '#7C8CFF', '#F3E36B', '#E58CFF', '#8FE3C8', '#A9C9E8', '#D8B4C8',
+];
+export const projectColor = (color: number): string => PROJECT_COLORS[color % PROJECT_COLORS.length];
 
 // ── Where the modules stand ───────────────────────────────────────
 
@@ -53,34 +90,40 @@ export type Spot = [x: number, y: number, z: number];
 // purpose: from where the map starts, no module covers another or its name, on a phone either
 // (tests/nexus.test.mjs)
 export const SPOTS: Record<string, Spot> = {
-  austin: [-4.5, 3.6, 1.4],
-  nexus: [1.2, 3.6, -2.8],
   core: [0, 0, 0],
-  ideas: [-6.4, 0.2, 2.8],
-  forge: [-4.9, 0.2, 0.1],
-  scribe: [-3.4, 0.2, -3.9],
-  oracle: [3.2, 0.2, -5.5],
-  ledger: [6.4, 0.2, -2.1],
-  scout: [5.5, 0.2, 4.3],
-  ventures: [2.6, 0.2, 3.7],
-  sentinel: [-4.9, -3.4, 0.6],
-  hermes: [-1.9, -3.4, 2.5],
-  morpheus: [2.9, -3.4, 1.9],
+  austin: [-2.6, 4.9, -4.9],
+  nexus: [2.9, 4.9, -4.5],
+  ideas: [-3.6, -0.6, -0.1],
+  forge: [-6, 1.3, -1.5],
+  scribe: [3.3, 0.3, 4.6],
+  oracle: [5.7, 1.3, -2.3],
+  ledger: [-5.4, -0.6, 2.7],
+  scout: [-1.2, 0.2, 5.9],
+  ventures: [2.4, -0.6, -2.7],
+  sentinel: [3.8, -4.9, 0.5],
+  hermes: [3.7, -4.9, 4.2],
+  morpheus: [-0.7, -4.9, 5.6],
 };
 
 // A module the page doesn't know yet still gets a place: on a wider ring, so it covers no other
 export function spotOf(id: string, index: number): Spot {
   if (Object.hasOwn(SPOTS, id)) return SPOTS[id];
   const angle = index * 2.4; // the golden angle: neighbors never line up
-  return [Math.cos(angle) * 8, 0.2, Math.sin(angle) * 8];
+  return [Math.cos(angle) * 6.4, 0.2, Math.sin(angle) * 6.4];
+}
+
+// Projects go round the modules, evenly, one a little higher and the next a little lower
+export function projectSpot(index: number, count: number): Spot {
+  const angle = 4.88 + (index / Math.max(1, count)) * Math.PI * 2;
+  return [Math.sin(angle) * 8, index % 2 ? -0.9 : 1.1, Math.cos(angle) * 8];
 }
 
 // ── What is new ───────────────────────────────────────────────────
 
-// The trips in this answer that weren't in the last one and have both ends, oldest first
+// The trips in this answer that weren't in the last one and go somewhere, oldest first
 export function newTrips(seen: ReadonlySet<number> | null, map: NexusMap): NexusTrip[] {
   if (!seen) return []; // the first answer: all of it happened before you looked
-  return map.recent.filter(t => t.sender !== null && !seen.has(t.seq)).reverse();
+  return map.recent.filter(t => (t.sender !== null || t.project !== null) && !seen.has(t.seq)).reverse();
 }
 
 // ── Whether 3D may run ────────────────────────────────────────────
@@ -96,6 +139,7 @@ export function drawing(
   pace: NexusMap['pace'],
   device: { lessMotion: boolean; problem: string | null },
   allowed: { busy: boolean; motion: boolean },
+  stopped = false, // with the page's own button
 ): Drawing {
   const off = (note: string, offer: Drawing['offer']): Drawing => ({ show: false, moving: false, note, offer });
   if (device.problem) return off(device.problem, null);
@@ -103,32 +147,38 @@ export function drawing(
   if (device.lessMotion && !allowed.motion) return off('3D is off because this device asks for less motion.', 'motion');
   if (pace.level !== 'full') return { show: true, moving: false, note: `Nothing travels for now: ${pace.why}.`, offer: null };
   if (device.lessMotion) return { show: true, moving: false, note: 'Nothing travels, because this device asks for less motion.', offer: null };
+  if (stopped) return { show: true, moving: false, note: 'It stands still, because you stopped it here.', offer: null };
   return { show: true, moving: true, note: '', offer: null };
 }
 
 // ── The list ──────────────────────────────────────────────────────
 
-// A module's links in words: ['From Core: 12, 1 with an error', 'To Hermes: 3']
+export const isProject = (id: string): boolean => id.startsWith('project:');
+export const nameOf = (id: string, map: NexusMap): string => [...map.modules, ...map.projects].find(m => m.id === id)?.name ?? id;
+
+// The links of a module or project in words: ['From Core: 12, 1 with an error', 'To Hermes: 3']
 export function linkWords(id: string, map: NexusMap): string[] {
-  const name = (other: string) => map.modules.find(m => m.id === other)?.name ?? other;
+  const name = (other: string) => nameOf(other, map);
   const count = (l: NexusLink) =>
-    `${l.count}${l.errors ? `, ${l.errors} with an error` : ''}`;
+    [l.count ? `${l.count}` : '', l.errors ? `${l.errors} with an error` : '', l.running ? 'running now' : ''].filter(Boolean).join(', ');
   return [
     ...map.links.filter(l => l.receiver === id).map(l => `From ${name(l.sender)}: ${count(l)}`),
     ...map.links.filter(l => l.sender === id).map(l => `To ${name(l.receiver)}: ${count(l)}`),
   ];
 }
 
-// The line above the map: how many need a look, and what travelled
+// The line above the map: what needs a look, what waits for you, and what travelled
 export function headline(map: NexusMap): string {
   const bad = map.modules.filter(m => m.state === 'trouble');
-  const trips = map.links.reduce((sum, l) => sum + l.count, 0);
+  const waiting = map.numbers.waiting;
+  const ask = waiting === 0 ? '' : ` ${waiting} ${waiting === 1 ? 'request waits' : 'requests wait'} for your OK.`;
+  const trips = map.links.filter(l => !isProject(l.receiver)).reduce((sum, l) => sum + l.count, 0);
   const first = bad.length === 0 ? 'No module needs a look.'
     : bad.length === 1 ? `${bad[0].name} needs a look.`
     : `${bad.length} modules need a look: ${bad.map(m => m.name).join(', ')}.`;
   const second = trips === 0 ? `Nothing passed between modules in the last ${map.hours} hours.`
     : `${trips} ${trips === 1 ? 'event' : 'events'} passed between modules in the last ${map.hours} hours.`;
-  return `${first} ${second}`;
+  return `${first}${ask} ${second}`;
 }
 
 // ── Live updates ──────────────────────────────────────────────────

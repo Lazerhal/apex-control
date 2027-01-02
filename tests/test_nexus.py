@@ -338,6 +338,7 @@ def test_a_project_in_words():
     assert nexus.project_state(project, 0) == ("quiet", "Nothing logged in the last 24 hours")
     assert nexus.project_state(project, 1) == ("fine", "1 event in the last 24 hours")
     project.queued = 2
+    assert nexus.project_state(project, 0) == ("fine", "2 requests in the queue")
     project.building = ["EXS-1"]
     assert nexus.project_state(project, 1) == ("working", "Building EXS-1, 2 requests in the queue")
     project.waiting = 3

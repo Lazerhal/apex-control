@@ -8,13 +8,15 @@ type Props = {
   trips: NexusTrip[]; // the newest ones, a new list for each answer that had some
   moving: boolean;
   selected: string | null;
+  full: boolean; // it fills what it is in, instead of having its own height
+  aside: number; // pixels at each side that something else covers
   onSelect: (id: string | null) => void;
   onProblem: (problem: string) => void;
 };
 
 // The box the 3D map is drawn in. Everything it shows is in the list under it too, so it is hidden from
 // screen readers. Taking it off the page gives the graphics card's memory back
-export default function NexusView({ map, trips, moving, selected, onSelect, onProblem }: Props) {
+export default function NexusView({ map, trips, moving, selected, full, aside, onSelect, onProblem }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const [scene, setScene] = useState<NexusScene | null>(null);
   // What was there when the map came on the page happened before it: it never travels late
@@ -50,11 +52,17 @@ export default function NexusView({ map, trips, moving, selected, onSelect, onPr
     };
   }, []);
 
-  // In this order: a trip needs its link
+  // In this order: the map is fitted into what is free, and a trip needs its link
+  useEffect(() => { scene?.setAside(aside); }, [scene, aside]);
   useEffect(() => { scene?.setMap(map); }, [scene, map]);
   useEffect(() => { scene?.setMoving(moving); }, [scene, moving]);
   useEffect(() => { scene?.select(selected); }, [scene, selected]);
   useEffect(() => { if (trips !== before) scene?.travel(trips); }, [scene, trips, before]);
 
-  return <div ref={box} aria-hidden="true" style={{ position: 'relative', aspectRatio: '8 / 7', maxHeight: 'clamp(340px, 62vh, 640px)', width: '100%', overflow: 'hidden' }} />;
+  return (
+    <div ref={box} aria-hidden="true" style={{
+      overflow: 'hidden', width: '100%',
+      ...(full ? { position: 'absolute', inset: 0, height: '100%' } : { position: 'relative', aspectRatio: '8 / 7', maxHeight: 'clamp(360px, 68vh, 760px)' }),
+    }} />
+  );
 }

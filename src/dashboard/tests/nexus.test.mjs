@@ -21,10 +21,15 @@ function load(file, modules = {}) {
 const nexus = load('nexus.ts', { './event-feed': load('event-feed.ts') });
 const scene = load('nexus-scene.ts', { three: THREE, './nexus': nexus });
 
-const mod = (id, extra = {}) => ({ id, name: id[0].toUpperCase() + id.slice(1), about: '', state: 'fine', words: '', events: 0, last_at: null, ...extra });
-const link = (sender, receiver, count = 1, errors = 0) => ({ sender, receiver, count, errors, last_at: '2027-01-01T00:00:00Z', last_what: 'x' });
-const trip = (seq, sender = 'core', extra = {}) => ({ seq, at: '2027-01-01T00:00:00Z', sender, receiver: 'oracle', what: 'job completed', ok: true, ...extra });
-const mapOf = (extra = {}) => ({ hours: 24, seq: 0, pace: { level: 'full', why: '' }, modules: [mod('core'), mod('oracle'), mod('hermes')], links: [], recent: [], ...extra });
+const mod = (id, extra = {}) => ({ id, name: id[0].toUpperCase() + id.slice(1), about: '', state: 'fine', words: '', events: 0, waiting: 0, last_at: null, ...extra });
+const project = (key, extra = {}) => ({ id: `project:${key}`, key, name: `The ${key}`, color: 0, state: 'fine', words: '', events: 0, waiting: 0, last_at: null, ...extra });
+const link = (sender, receiver, count = 1, errors = 0, extra = {}) => ({ sender, receiver, count, errors, last_at: '2027-01-01T00:00:00Z', last_what: 'x', lately: {}, running: false, ...extra });
+const trip = (seq, sender = 'core', extra = {}) => ({ seq, at: '2027-01-01T00:00:00Z', sender, receiver: 'oracle', project: null, what: 'job completed', ok: true, ...extra });
+const numbers = { waiting: 0, building: 0, queued: 0, jobs: 0, hour: 0, day: 0, errors: 0, gpu_pct: null, gpu_c: null, cpu_pct: null, memory_pct: null };
+const mapOf = (extra = {}) => ({
+  hours: 24, seq: 0, pace: { level: 'full', why: '' }, modules: [mod('core'), mod('oracle'), mod('hermes')], projects: [], projects_left_out: 0,
+  waiting: [], links: [], recent: [], ...extra, numbers: { ...numbers, ...extra.numbers },
+});
 
 describe('newTrips', () => {
   test('nothing travels on the first answer: it happened before you looked', () => {
@@ -36,6 +41,9 @@ describe('newTrips', () => {
   });
   test("a module's own work, or one that names nobody, goes nowhere", () => {
     assert.deepEqual(nexus.newTrips(new Set(), mapOf({ recent: [trip(1, null)] })), []);
+  });
+  test("a module's own work on a project goes to that project", () => {
+    assert.equal(nexus.newTrips(new Set(), mapOf({ recent: [trip(1, null, { project: 'project:EXS' })] })).length, 1);
   });
 });
 
@@ -67,6 +75,12 @@ describe('drawing', () => {
     const d = nexus.drawing(full, { ...device, lessMotion: true }, { busy: false, motion: true });
     assert.deepEqual([d.show, d.moving], [true, false]);
   });
+  test('stopped by hand it stands still and says so, but not in place of a better reason', () => {
+    const d = nexus.drawing(full, device, no, true);
+    assert.deepEqual([d.show, d.moving], [true, false]);
+    assert.match(d.note, /you stopped it/);
+    assert.match(nexus.drawing(still, device, no, true).note, /the PC is in use/);
+  });
   test('where 3D cannot run there is nothing to press', () => {
     assert.deepEqual(nexus.drawing(full, { lessMotion: false, problem: 'No 3D here' }, { busy: true, motion: true }),
       { show: false, moving: false, note: 'No 3D here', offer: null });
@@ -78,6 +92,16 @@ describe('the words', () => {
     const map = mapOf({ links: [link('core', 'oracle', 12, 1), link('oracle', 'hermes', 3)] });
     assert.deepEqual(nexus.linkWords('oracle', map), ['From Core: 12, 1 with an error', 'To Hermes: 3']);
     assert.deepEqual(nexus.linkWords('core', map), ['To Oracle: 12, 1 with an error']);
+  });
+  test('a link to a project, and work under way', () => {
+    const map = mapOf({ projects: [project('EXS')], links: [link('core', 'project:EXS', 2, 0, { running: true }), link('oracle', 'project:EXS', 0, 0, { running: true })] });
+    assert.deepEqual(nexus.linkWords('project:EXS', map), ['From Core: 2, running now', 'From Oracle: running now']);
+    assert.deepEqual(nexus.linkWords('core', map), ['To The EXS: 2, running now']);
+  });
+  test('the headline counts what waits for you, and no trip twice', () => {
+    const map = mapOf({ numbers: { waiting: 1 }, projects: [project('EXS')], links: [link('core', 'oracle'), link('oracle', 'project:EXS')] });
+    assert.equal(nexus.headline(map), 'No module needs a look. 1 request waits for your OK. 1 event passed between modules in the last 24 hours.');
+    assert.match(nexus.headline(mapOf({ numbers: { waiting: 2 } })), /2 requests wait for your OK/);
   });
   test('the headline names what needs a look', () => {
     assert.equal(nexus.headline(mapOf()), 'No module needs a look. Nothing passed between modules in the last 24 hours.');
@@ -288,59 +312,67 @@ describe('startLive', () => {
 
 // ── Places ──
 
-describe('where the modules stand', () => {
-  // The space a name takes under its module, in pixels: with its state under it, or on a phone alone
-  for (const [width, height, half, tall] of [[1000, 560, 42, 31], [1400, 640, 42, 31], [720, 500, 42, 31], [360, 420, 28, 16]]) {
-    test(`from the start nothing covers a module or its name at ${width} by ${height}`, () => {
-      const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100);
-      scene.placeCamera(camera, width / height, scene.START.turn, scene.START.tilt);
+describe('where things stand', () => {
+  const projects = count => Array.from({ length: count }, (_, i) => nexus.projectSpot(i, count));
+  const camera = (spots, width, height, turn = scene.START.turn) => {
+    const made = new THREE.PerspectiveCamera(42, 1, 0.1, 800);
+    scene.placeCamera(made, width / height, { turn, tilt: scene.START.tilt, far: scene.cameraDistance(spots, width, height), to: scene.HOME });
+    return made;
+  };
+  for (const [width, height] of [[1100, 640], [1400, 760], [1180, 1080]]) {
+    test(`from the start no module covers another at ${width} by ${height}`, () => {
+      const made = camera([...Object.values(nexus.SPOTS), ...projects(4)], width, height);
       const pixels = v => {
-        const p = v.clone().project(camera);
+        const p = v.clone().project(made);
         return [((p.x + 1) / 2) * width, ((1 - p.y) / 2) * height];
       };
       const shown = Object.entries(nexus.SPOTS).map(([id, spot]) => {
         const at = new THREE.Vector3(...spot);
-        const size = id === 'core' ? 0.95 : 0.62; // with some hundred events
         const [x, y] = pixels(at);
-        const radius = Math.abs(pixels(at.clone().setY(at.y + size))[1] - y);
-        const [nameX, nameY] = pixels(at.clone().setY(at.y - size - 0.12));
-        return { id, ball: [x - radius, y - radius, x + radius, y + radius], name: [nameX - half, nameY, nameX + half, nameY + tall] };
+        return { id, x, y, radius: Math.abs(pixels(at.clone().setY(at.y + (id === 'core' ? scene.CORE_SIZE : 0.5)))[1] - y) };
       });
-      const cross = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
-      for (const a of shown) {
-        assert.ok(a.name[0] > 0 && a.name[2] < width && a.ball[1] > 0 && a.name[3] < height, `${a.id} is cut off`);
-        for (const b of shown) {
-          if (a === b) continue;
-          assert.ok(!cross(a.name, b.name), `${a.id} and ${b.id}: names`);
-          assert.ok(!cross(a.name, b.ball), `${b.id} covers the name of ${a.id}`);
-        }
+      for (const a of shown) for (const b of shown) {
+        if (a !== b) assert.ok(Math.hypot(a.x - b.x, a.y - b.y) > a.radius + b.radius, `${a.id} and ${b.id}`);
       }
     });
   }
-  test('turned any way, no module leaves the picture', () => {
-    for (const [width, height] of [[1155, 570], [900, 600], [548, 480], [320, 280]]) {
-      for (let turn = 0; turn < 6.3; turn += 0.1) {
-        const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 400);
-        scene.placeCamera(camera, width / height, turn, scene.START.tilt);
-        for (const [id, spot] of Object.entries(nexus.SPOTS)) {
-          const low = new THREE.Vector3(...spot).setY(spot[1] - 0.62).project(camera);
-          assert.ok(Math.abs(low.x) < 0.97 && Math.abs(low.y) < 0.97, `${id} at ${turn.toFixed(1)} in ${width} by ${height}`);
+  test('turned any way, nothing leaves the picture, with any number of projects', () => {
+    for (const [width, height] of [[1155, 640], [900, 760], [548, 480], [320, 280], [3840, 2160]]) {
+      for (const count of [0, 1, 5, 12]) {
+        const spots = [...Object.values(nexus.SPOTS), ...projects(count)];
+        for (let turn = 0; turn < 6.3; turn += 0.37) {
+          const made = camera(spots, width, height, turn);
+          for (const spot of spots) {
+            const low = new THREE.Vector3(...spot).setY(spot[1] - 0.55).project(made);
+            assert.ok(Math.abs(low.x) < 1 && Math.abs(low.y) < 1, `${spot} at ${turn.toFixed(1)} in ${width} by ${height}`);
+          }
         }
       }
     }
   });
+  test('numbers at the sides push the map back, not aside', () => {
+    const spots = Object.values(nexus.SPOTS);
+    assert.ok(scene.cameraDistance(spots, 700, 1080) > scene.cameraDistance(spots, 1920, 1080));
+  });
   test('a module the page does not know yet gets a place of its own', () => {
     assert.deepEqual(nexus.spotOf('core', 3), nexus.SPOTS.core);
     const spots = [nexus.spotOf('new', 13), nexus.spotOf('newer', 14), nexus.spotOf('toString', 15)];
-    for (const spot of spots) assert.ok(Math.hypot(spot[0], spot[2]) > 7.9);
+    for (const spot of spots) assert.ok(Math.hypot(spot[0], spot[2]) > 6.2);
     assert.notDeepEqual(spots[0], spots[1]);
   });
-  test('the way there and the way back are two lines', () => {
-    const [a, b] = [new THREE.Vector3(...nexus.SPOTS.core), new THREE.Vector3(...nexus.SPOTS.oracle)];
-    const there = scene.linkCurve(a, b).getPoint(0.5);
-    const back = scene.linkCurve(b, a).getPoint(0.5);
-    assert.ok(there.distanceTo(back) > 0.5);
-    assert.ok(scene.linkCurve(a, b).getPoint(1).distanceTo(b) < 1e-9);
+  test('projects have a color each, and none that means something else', () => {
+    assert.equal(new Set(nexus.PROJECT_COLORS).size, 12);
+    for (const color of nexus.PROJECT_COLORS) {
+      const { h } = new THREE.Color(color).getHSL({});
+      assert.ok(h > 0.13 && h < 0.95, `${color} is too near orange or red`);
+    }
+    assert.equal(nexus.projectColor(13), nexus.PROJECT_COLORS[1]);
+  });
+  test('a line starts and ends outside what it joins, and the way back is a line of its own', () => {
+    const [a, b] = [new THREE.Vector3(0, 0, 0), new THREE.Vector3(5, 1, 0)];
+    const there = scene.linkCurve(a, b, 1.8, 0.6);
+    assert.ok(Math.abs(there.getPoint(0).distanceTo(a) - 1.8) < 1e-9 && Math.abs(there.getPoint(1).distanceTo(b) - 0.6) < 1e-9);
+    assert.ok(there.getPoint(0.5).distanceTo(scene.linkCurve(b, a, 0.6, 1.8).getPoint(0.5)) > 0.5);
   });
 });
 
@@ -357,7 +389,7 @@ function drawn() {
   });
   class Renderer {
     domElement = { ...element(), getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 560 }) };
-    setPixelRatio() {}
+    setPixelRatio(ratio) { h.ratio = ratio; }
     setSize() {}
     render() { h.renders++; }
     dispose() {}
@@ -366,7 +398,7 @@ function drawn() {
   const page = {
     document: Object.assign(element(), { createElement: element, hidden: false }), window: { devicePixelRatio: 3 }, performance: { now: () => h.now },
     requestAnimationFrame: fn => h.frames.push(fn), cancelAnimationFrame: () => { h.frames = []; },
-    ResizeObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { constructor(fn) { h.resize = fn; } observe() {} disconnect() {} },
     IntersectionObserver: class { constructor(fn) { h.inView = yes => fn([{ isIntersecting: yes }]); } observe() {} disconnect() {} },
     setTimeout: (fn, ms) => { h.timers.set(fn, ms); return fn; }, clearTimeout: fn => h.timers.delete(fn),
   };
@@ -391,35 +423,166 @@ function drawn() {
 }
 
 describe('the scene', () => {
+  const shop = project('EXS', { events: 30, color: 1 });
   const map = mapOf({ links: [link('core', 'oracle', 5)] });
-  test('draws once for a new map, and then nothing until something happens', () => {
+  const withShop = (links, extra = {}) => mapOf({ projects: [shop], links, ...extra });
+  const still = (shown = map) => {
     const h = drawn();
+    h.scene.setMoving(false);
+    h.scene.setMap(shown);
+    h.run();
+    return h;
+  };
+  const send = (h, name, x, y) => h.listeners[name].forEach(fn => fn({ type: name, pointerId: 1, button: 0, clientX: x, clientY: y }));
+  const tap = (h, x, y) => ['pointerdown', 'pointerup'].forEach(name => send(h, name, x, y));
+  const onScreen = (h, id) => {
+    const spot = h.scene.nodes.get(id).at.clone().project(h.scene.camera);
+    return [((spot.x + 1) / 2) * 1000, ((1 - spot.y) / 2) * 560];
+  };
+
+  test('standing still it draws once for a new map, and then nothing until something happens', () => {
+    const h = drawn();
+    h.scene.setMoving(false);
     h.scene.setMap(map);
     assert.ok(h.run() >= 1);
     assert.equal(h.frames.length, 0);
     assert.equal(h.run(60_000), 0);
   });
-  test('a trip is drawn at 30 frames a second at most, and then it is still again', () => {
+  test('moving, it turns slowly, at 30 frames a second at most', () => {
+    const h = drawn();
+    h.scene.setMap(map);
+    h.run(1000);
+    const before = h.scene.view.turn;
+    const frames = h.run(10_000);
+    assert.ok(frames > 200 && frames <= 313, `${frames} frames in 10 seconds`);
+    assert.ok(Math.abs(h.scene.view.turn - before - 0.25) < 0.02);
+  });
+  test('after you turned it, it rests before it goes on', () => {
     const h = drawn();
     h.scene.setMap(map);
     h.run();
-    h.scene.travel([trip(1)]);
-    const frames = h.run(5000);
-    assert.ok(frames > 20 && frames <= 55, `${frames} frames for 1.6 seconds`);
-    assert.equal(h.frames.length, 0);
+    send(h, 'pointerdown', 500, 280);
+    send(h, 'pointermove', 560, 280);
+    h.run(3000); // held: it waits for the hand
+    const turned = h.scene.view.turn;
+    assert.ok(turned < scene.START.turn - 0.3);
+    send(h, 'pointerup', 560, 280);
+    h.run(7000);
+    assert.equal(h.scene.view.turn, turned);
+    h.run(4000);
+    assert.ok(h.scene.view.turn > turned);
+    assert.deepEqual(h.picked, []);
+  });
+  test('a line has a dot for each late event, in its project\'s color, and more while work runs', () => {
+    const h = still(withShop([
+      link('core', 'oracle', 9, 0, { lately: { '': 2, 'project:EXS': 1 } }),
+      link('oracle', 'project:EXS', 99, 0, { lately: { 'project:EXS': 99 } }),
+      link('core', 'hermes', 0, 0, { running: true }),
+      link('hermes', 'core', 400),
+    ]));
+    const dots = id => h.scene.lines.get(id).dots;
+    const green = new THREE.Color(nexus.projectColor(1)).getHexString();
+    assert.deepEqual(dots('core>oracle').map(d => d.color.getHexString()), ['ffffff', 'ffffff', green]);
+    assert.equal(dots('oracle>project:EXS').length, 24); // at most
+    assert.equal(dots('core>hermes').length, 10);
+    assert.equal(dots('hermes>core').length, 0); // all of it is over 15 minutes old
+    assert.equal(h.scene.stream.geometry.getAttribute('position').count, 37 * 4);
+  });
+  test('the dots go along their line, and stay where they are when it stands still', () => {
+    const h = drawn();
+    h.scene.setMap(mapOf({ links: [link('core', 'oracle', 1, 0, { lately: { '': 1 } })] }));
+    h.run();
+    const place = () => [0, 1, 2].map(i => h.scene.stream.geometry.getAttribute('position').array[i]);
+    const before = place();
+    h.run(500);
+    assert.notDeepEqual(place(), before);
+    h.scene.setMoving(false);
+    h.run();
+    const stood = place();
+    h.scene.setMap(mapOf({ links: [link('core', 'oracle', 2, 0, { lately: { '': 1 } })] }));
+    h.run();
+    assert.deepEqual(place(), stood);
+  });
+  test('the ball holds the day\'s events, 600 at most, the project\'s in its color', () => {
+    const count = day => still(withShop([], { numbers: { day } })).scene.specks.geometry.getAttribute('position').count;
+    assert.deepEqual([count(0), count(40), count(9000)], [0, 40, 600]);
+    const h = still(withShop([], { numbers: { day: 40 } }));
+    const tints = h.scene.specks.geometry.getAttribute('color');
+    const green = new THREE.Color(nexus.projectColor(1));
+    const its = Array.from({ length: 40 }, (_, i) => Math.abs(tints.getX(i) - green.r) < 1e-6).filter(Boolean);
+    assert.equal(its.length, 30);
+  });
+  test('a trip goes on from the module to its project, and then is gone', () => {
+    const h = drawn();
+    h.scene.setMap(withShop([link('core', 'oracle'), link('oracle', 'project:EXS')]));
+    h.run();
+    h.scene.travel([trip(1, 'core', { project: 'project:EXS' })]);
+    const [made] = h.scene.trips;
+    assert.equal(made.legs.length, 2);
+    h.run(700);
+    const near = id => made.ball.position.distanceTo(h.scene.nodes.get(id).at);
+    assert.ok(made.ball.visible);
+    h.run(700);
+    assert.ok(near('oracle') < 1.2);
+    h.run(1500);
+    assert.ok(near('project:EXS') < 1.4);
+    assert.ok(h.scene.nodes.get('oracle').flashAt > 0); // it flared up on the way
+    h.run(400);
+    assert.equal(h.scene.trips.length, 0);
+    assert.ok(h.scene.nodes.get('project:EXS').flashAt > h.scene.nodes.get('oracle').flashAt);
   });
   test('a trip on a line that is not there is left out', () => {
     const h = drawn();
     h.scene.setMap(map);
-    h.run();
     h.scene.travel([trip(1, 'hermes'), trip(2, null)]);
-    assert.ok(h.run(5000) <= 1);
+    assert.equal(h.scene.trips.length, 0);
   });
-  test('told to stand still, a line lights up and dims again: a frame each', () => {
+  test('what waits for your OK has an orange ring and says so; nothing else does', () => {
+    const h = still(mapOf({ projects: [project('EXS', { waiting: 2, state: 'waiting' }), project('DEM')] }));
+    const [exs, dem] = ['project:EXS', 'project:DEM'].map(id => h.scene.nodes.get(id));
+    assert.deepEqual([exs.halo.visible, dem.halo.visible, h.scene.nodes.get('core').halo.visible], [true, false, false]);
+    assert.deepEqual([exs.waitLine.textContent, dem.waitLine.textContent], ['2 wait for your OK', '']);
+  });
+  test('a module in trouble is red', () => {
+    const h = still(mapOf({ modules: [mod('core'), mod('oracle', { state: 'trouble' })] }));
+    assert.equal(h.scene.nodes.get('oracle').glow.material.color.getHexString(), 'ef4444');
+  });
+  test('picked, it flies there from outside; let go, it flies back', () => {
     const h = drawn();
     h.scene.setMap(map);
-    h.scene.setMoving(false);
     h.run();
+    const far = h.scene.view.far;
+    h.scene.select('oracle');
+    h.run(300);
+    assert.ok(h.scene.view.far < far && h.scene.view.far > 7.5); // on its way
+    h.run(5000);
+    const { view, camera, nodes } = h.scene;
+    assert.ok(Math.abs(view.far - 7.5) < 0.01 && view.to.distanceTo(nodes.get('oracle').at) < 0.02);
+    assert.ok(camera.position.distanceTo(nodes.get('oracle').at) < camera.position.distanceTo(nodes.get('core').at));
+    const turned = view.turn;
+    h.run(3000);
+    assert.ok(Math.abs(view.turn - turned) < 0.01); // it holds still to be read
+    h.scene.select(null);
+    h.run(6000);
+    assert.ok(Math.abs(view.far - far) < 0.01);
+  });
+  test('where nothing may move it is there at once, in one frame', () => {
+    const h = still();
+    h.scene.select('oracle');
+    assert.equal(h.run(5000), 1);
+    assert.equal(h.scene.view.far, 7.5);
+  });
+  test('a picked project that is gone lets the map go back', () => {
+    const h = still(withShop([]));
+    h.scene.select('project:EXS');
+    h.run();
+    h.scene.setMap(map);
+    h.run();
+    assert.equal(h.scene.view.far, h.scene.allFar);
+    assert.equal(h.scene.nodes.get('core').dim, 1);
+  });
+  test('told to stand still, a line lights up and dims again: a frame each', () => {
+    const h = still();
     h.scene.travel([trip(1)]);
     assert.equal(h.run(3000), 1);
     const [[dim, ms]] = h.timers;
@@ -429,9 +592,7 @@ describe('the scene', () => {
     assert.equal(h.frames.length, 0);
   });
   test('a lit line stays red when a good event follows a bad one', () => {
-    const h = drawn();
-    h.scene.setMap(map);
-    h.scene.setMoving(false);
+    const h = still();
     h.scene.travel([trip(1, 'core', { ok: false }), trip(2)]);
     const [line] = h.scene.lines.values();
     assert.equal(line.bad, true);
@@ -440,9 +601,7 @@ describe('the scene', () => {
     assert.equal(line.bad, false);
   });
   test('each lit line goes out at its own time', () => {
-    const h = drawn();
-    h.scene.setMap(mapOf({ links: [link('core', 'oracle'), link('core', 'hermes')] }));
-    h.scene.setMoving(false);
+    const h = still(mapOf({ links: [link('core', 'oracle'), link('core', 'hermes')] }));
     const opacity = id => h.scene.lines.get(id).tube.material.opacity;
     const dim = () => {
       const [[fn, ms]] = h.timers;
@@ -467,7 +626,7 @@ describe('the scene', () => {
     h.run(200);
     h.hide(true);
     h.hide(false);
-    assert.ok(h.run(5000) <= 1);
+    assert.equal(h.scene.trips.length, 0);
     h.scene.setMoving(false);
     h.scene.travel([trip(3)]);
     h.hide(true);
@@ -485,58 +644,50 @@ describe('the scene', () => {
     h.scene.setMap(map);
     assert.equal(h.run(5000), 0);
     h.inView(true);
-    assert.equal(h.run(5000), 1);
+    assert.ok(h.run(1000) > 20);
   });
-  test('a tap picks the module under it, a drag only turns the map', () => {
+  test('a tap picks what is under it, and nothing picks nothing', () => {
+    const h = still(withShop([]));
+    for (const id of ['core', 'oracle', 'project:EXS']) tap(h, ...onScreen(h, id));
+    tap(h, 5, 5);
+    assert.deepEqual(h.picked, ['core', 'oracle', 'project:EXS', null]);
+  });
+  test('a tap on a name picks what it names; where two cross, the one that steps back is not hit', () => {
     const h = drawn();
+    h.scene.setMoving(false);
     h.scene.setMap(map);
+    for (const { label } of h.scene.nodes.values()) Object.assign(label, { offsetWidth: 90, offsetHeight: 30 });
     h.run();
-    const send = (name, x, y) => h.listeners[name].forEach(fn => fn({ type: name, pointerId: 1, button: 0, clientX: x, clientY: y }));
-    send('pointerdown', 500, 280);
-    send('pointerup', 500, 280);
-    assert.deepEqual(h.picked, ['core']);
-    send('pointerdown', 500, 280);
-    send('pointermove', 560, 280);
-    send('pointerup', 560, 280);
-    assert.deepEqual(h.picked, ['core']);
-    assert.equal(h.run(), 1);
-    send('pointerdown', 5, 5);
-    send('pointerup', 5, 5);
-    assert.deepEqual(h.picked, ['core', null]);
-  });
-  test('a tap on a name picks its module, and the one on top where two names cross', () => {
-    const h = drawn();
-    h.scene.setMap(map);
+    const { box } = h.scene.nodes.get('oracle');
+    assert.ok(box.shown);
+    tap(h, box.x + 4, box.y + 26);
+    assert.deepEqual(h.picked, ['oracle']);
+    for (const { label } of h.scene.nodes.values()) Object.assign(label, { offsetWidth: 900, offsetHeight: 300 });
+    h.resize();
     h.run();
-    const tap = (x, y) => ['pointerdown', 'pointerup'].forEach(name =>
-      h.listeners[name].forEach(fn => fn({ type: name, pointerId: 1, button: 0, clientX: x, clientY: y })));
-    const name = (id, left, zIndex) => {
-      const { label } = h.scene.nodes.get(id);
-      label.getBoundingClientRect = () => ({ left, top: 530, width: 60, height: 28 });
-      label.style.zIndex = zIndex;
-    };
-    name('oracle', 10, '50');
-    name('hermes', 50, '900');
-    tap(20, 540);
-    tap(60, 540);
-    tap(200, 540);
-    assert.deepEqual(h.picked, ['oracle', 'hermes', null]);
+    const shown = [...h.scene.nodes.values()].filter(n => n.box.shown);
+    assert.ok(shown.length < 3 && shown.every(n => n.label.style.opacity === '1'));
   });
-  test('an arrow stays outside a module that grows', () => {
-    const h = drawn();
-    h.scene.setMap(map);
-    const [line] = h.scene.lines.values();
-    const far = () => line.head.position.distanceTo(new THREE.Vector3(...nexus.SPOTS.oracle));
-    const before = far();
-    h.scene.setMap({ ...map, modules: map.modules.map(m => ({ ...m, events: 900 })) });
-    assert.ok(far() > before + 0.1);
+  test('numbers at the sides push the camera back', () => {
+    const h = still();
+    const far = h.scene.view.far;
+    h.scene.setAside(300);
+    h.run();
+    assert.ok(h.scene.view.far > far);
   });
-  test('a module or line that is gone leaves the map', () => {
+  test('a big screen is drawn with no more pixels than 2560 by 1440', () => {
+    const h = still();
+    Object.assign(h.box, { clientWidth: 3840, clientHeight: 2160 });
+    h.resize();
+    assert.ok(Math.abs(3840 * 2160 * h.ratio ** 2 - 2560 * 1440) < 1);
+  });
+  test('a module, project or line that is gone leaves the map', () => {
     const h = drawn();
-    h.scene.setMap(map);
-    h.scene.travel([trip(1)]);
+    h.scene.setMap(withShop([link('core', 'oracle'), link('oracle', 'project:EXS')]));
+    h.scene.travel([trip(1, 'core', { project: 'project:EXS' })]);
     h.scene.setMap(mapOf({ modules: [mod('core')] }));
-    assert.ok(h.run(5000) <= 1);
+    assert.deepEqual([h.scene.nodes.size, h.scene.lines.size, h.scene.trips.length], [1, 0, 0]);
+    h.run();
   });
   test('taken off the page it gives the card back, and does not call that a loss', () => {
     const h = drawn();

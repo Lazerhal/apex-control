@@ -452,7 +452,8 @@ def project_state(project: OnMap, events: int) -> tuple[str, str]:
         parts.append(f"{project.waiting} {'waits' if project.waiting == 1 else 'wait'} for your OK")
     if project.queued:
         parts.append(f"{_count(project.queued, 'request')} in the queue")
-    state = "waiting" if project.waiting else WORKING if parts else FINE if events else QUIET
+    state = ("waiting" if project.waiting else WORKING if project.building else
+             FINE if events or project.queued else QUIET)
     return state, ", ".join(parts) or (f"{_count(events, 'event')} in the last {HOURS} hours" if events else
                                        f"Nothing logged in the last {HOURS} hours")
 

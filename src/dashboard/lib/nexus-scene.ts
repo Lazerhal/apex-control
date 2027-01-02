@@ -1,76 +1,173 @@
 // Draws the Nexus map with three.js. Loaded only when the map is shown (components/nexus-view.tsx), so
 // no other page carries the library.
 //
-// It draws on demand: a frame is drawn when something changed, a trip is on its way or the map is being
-// turned, and never otherwise. Nothing here moves by itself, so a map where nothing happens costs nothing.
+// Everything that glows is a soft round picture laid on top of what is behind it, made here once: no
+// shader and no pass over the finished frame, so it stays light on the card. While things may move the
+// map turns slowly and is drawn FRAME_MS apart. Standing still it is drawn only when something changed.
+//
+// What the dots are (src/nexus.py): on a line, its events of the last 15 minutes, going round and round;
+// in the glass ball, the events of the last day; a bright one, an event that came in just now.
 import {
-  BufferGeometry, Color, ConeGeometry, DirectionalLight, Group, HemisphereLight, IcosahedronGeometry, LineBasicMaterial,
-  LineLoop, Mesh, MeshBasicMaterial, MeshStandardMaterial, PerspectiveCamera, QuadraticBezierCurve3, Raycaster, Scene,
-  SphereGeometry, TubeGeometry, Vector2, Vector3, WebGLRenderer,
+  AdditiveBlending, BufferAttribute, BufferGeometry, Color, ConeGeometry, DataTexture, LinearFilter,
+  LinearMipmapLinearFilter, LineBasicMaterial, LineLoop, Mesh, MeshBasicMaterial, PerspectiveCamera, Points,
+  PointsMaterial, QuadraticBezierCurve3, Scene, Sprite, SpriteMaterial, TubeGeometry, Vector3, WebGLRenderer,
 } from 'three';
-import { STATES, spotOf, type NexusLink, type NexusMap, type NexusModule, type NexusTrip } from './nexus';
+import { projectColor, projectSpot, STATES, spotOf, WAITING_COLOR, type NexusLink, type NexusMap, type NexusTrip, type Spot } from './nexus';
 
-const FRAME_MS = 1000 / 30; // enough for a trip to glide, at half the work of 60
-const TRIP_MS = 1600;
+const FRAME_MS = 1000 / 30; // enough for a dot to glide, at half the work of 60
+const MAX_PIXELS = 2560 * 1440; // a bigger screen gets a slightly softer map instead of a busier card
+const TRIP_MS = 1500; // one line
 const GAP_MS = 180; // between trips that came together
 const MAX_TRIPS = 30;
-const LIT_MS = 5000; // how long a link stays lit when nothing may travel
-const LINK_COLOR = new Color('#5B6B86');
-const LIT_COLOR = new Color('#E5EDFB');
-const BAD_COLOR = new Color('#EF4444');
+const LIT_MS = 5000; // how long a line stays lit when nothing may travel
+const MAX_DOTS = 24; // on one line
+const RUNNING_DOTS = 10; // more of them, and twice as fast, while work runs there
+const LAP = 9; // seconds a dot takes along its line
+const TAIL = 4; // pictures a dot is drawn with, each fainter than the one before it
+const MAX_SPECKS = 600; // in the ball
+const DRIFT = 0.025; // radians a second: once round in four minutes
+const REST_MS = 8000; // after you turned it yourself
+
+const BACK = new Color('#05080F');
+const ICE = new Color('#8FC2FF');
+const LINK = new Color('#5E84B8');
+const WHITE = new Color('#FFFFFF');
+const BAD = new Color('#EF4444');
+const WAITS = new Color(WAITING_COLOR);
+
 // Where the camera starts, and how far it may be tilted
 export const START = { turn: 0.1, tilt: 0.37 };
 const TILT = { min: -0.2, max: 1.1 };
-const NARROW = 480; // pixels: below this, only names fit beside each other; the color still says the state
+const FOV = 42;
+const HALF = Math.tan((FOV * Math.PI) / 360);
+const NARROW = 480; // pixels: below this, only names fit beside each other
 const TINY = 280; // below this not even names fit: they are in the list
+// What the camera looks at while nothing is picked: a little under Core, as the front of the map hangs lower
+export const HOME = new Vector3(0, -0.7, 0);
+export const CORE_SIZE = 1.75;
+// How near the camera comes to what you picked
+const NEAR = { core: 9, module: 7.5, project: 7.5 };
+// Where lines end, so that they don't run into what they join
+const GAP = { core: CORE_SIZE + 0.05, module: 0.62, project: 0.72 };
 
-type Node = { mesh: Mesh<IcosahedronGeometry, MeshStandardMaterial>; label: HTMLDivElement; line: HTMLDivElement; dot: HTMLSpanElement; word: HTMLSpanElement; at: Vector3; size: number };
-type Line = { link: NexusLink; curve: QuadraticBezierCurve3; tube: Mesh<TubeGeometry, MeshBasicMaterial>; head: Mesh<ConeGeometry, MeshBasicMaterial>; litUntil: number; bad: boolean };
-type Trip = { ball: Mesh<SphereGeometry, MeshBasicMaterial>; line: Line; startsAt: number };
+type Kind = 'core' | 'module' | 'project';
+type Thing = { id: string; kind: Kind; name: string; at: Vector3; size: number; color: Color; bright: number; working: boolean; waiting: number; word: string; dot: string };
+type Node = Thing & {
+  glass: Sprite; glow: Sprite; heart: Sprite; halo: Sprite; orbit: LineLoop<BufferGeometry, LineBasicMaterial> | null;
+  label: HTMLDivElement; nameLine: HTMLDivElement; stateLine: HTMLDivElement; dotMark: HTMLSpanElement; wordMark: HTMLSpanElement; waitLine: HTMLDivElement;
+  box: { x: number; y: number; w: number; h: number; shown: boolean }; measured: boolean; flashAt: number; dim: number;
+};
+type Dot = { offset: number; side: number; up: number; color: Color };
+type Line = {
+  link: NexusLink; curve: QuadraticBezierCurve3; side: Vector3; color: Color; tube: Mesh<TubeGeometry, MeshBasicMaterial>; head: Mesh<ConeGeometry, MeshBasicMaterial>;
+  dots: Dot[]; litUntil: number; bad: boolean; dim: number;
+};
+type Trip = { ball: Sprite; tail: Sprite; legs: Line[]; startsAt: number };
 
 const key = (sender: string, receiver: string) => `${sender}>${receiver}`;
+// The same number between 0 and 1 for the same n every time, so that nothing jumps when the map is set again
+const scatter = (n: number) => {
+  const s = Math.sin(n * 127.1 + 11.7) * 43758.5453;
+  return s - Math.floor(s);
+};
 
-// How far back the camera stands so that the whole map fits the width too
-export function cameraDistance(aspect: number): number {
-  return 15 * Math.max(1, 1.6 / Math.max(aspect, 0.1));
+// ── Places ──
+
+// How far back the camera stands so that everything stays in the picture however the map is turned, with
+// room for the names. width: what the numbers at the sides leave free
+export function cameraDistance(spots: readonly Spot[], width: number, height: number): number {
+  const wide = Math.max(0.2, width / 2 - Math.min(52, width * 0.12)) / (height / 2);
+  const above = 1 - Math.min(0.12, 30 / height);
+  const below = 1 - Math.min(0.3, 62 / height);
+  const fits = (far: number) => spots.every(([x, fromZero, z]) => {
+    const y = fromZero - HOME.y;
+    for (let a = 0; a < Math.PI * 2; a += Math.PI / 12) {
+      const near = x * Math.sin(a) + z * Math.cos(a);
+      const depth = (far - near * Math.cos(START.tilt) - y * Math.sin(START.tilt)) * HALF;
+      const up = y * Math.cos(START.tilt) - near * Math.sin(START.tilt);
+      if (depth <= 0.5 || Math.abs(x * Math.cos(a) - z * Math.sin(a)) > depth * wide || up + 0.6 > depth * above || up - 0.6 < -depth * below) return false;
+    }
+    return true;
+  });
+  let [low, high] = [CORE_SIZE * 4, 400];
+  for (let i = 0; i < 24; i++) {
+    const middle = (low + high) / 2;
+    if (fits(middle)) high = middle;
+    else low = middle;
+  }
+  return high;
 }
 
-export function placeCamera(camera: PerspectiveCamera, aspect: number, turn: number, tilt: number): void {
-  // A little farther back the more it is turned: seen from behind, the modules reach wider
-  const far = cameraDistance(aspect) * (1 + 0.3 * (1 - Math.cos(turn - START.turn)));
+export function placeCamera(camera: PerspectiveCamera, aspect: number, view: { turn: number; tilt: number; far: number; to: Vector3 }): void {
+  const { turn, tilt, far, to } = view;
+  camera.fov = FOV;
   camera.aspect = aspect;
-  camera.position.set(Math.sin(turn) * Math.cos(tilt) * far, Math.sin(tilt) * far, Math.cos(turn) * Math.cos(tilt) * far);
-  camera.lookAt(0, 0, 0);
+  camera.position.set(to.x + Math.sin(turn) * Math.cos(tilt) * far, to.y + Math.sin(tilt) * far, to.z + Math.cos(turn) * Math.cos(tilt) * far);
+  camera.lookAt(to);
   camera.updateProjectionMatrix();
   camera.updateMatrixWorld();
 }
 
 // Bowed upward and a little to the sender's right, so that the way back is a line of its own
-export function linkCurve(from: Vector3, to: Vector3): QuadraticBezierCurve3 {
+export function linkCurve(from: Vector3, to: Vector3, leave = 0, arrive = 0): QuadraticBezierCurve3 {
   const way = to.clone().sub(from);
+  const a = from.clone().addScaledVector(way, leave / way.length());
+  const b = to.clone().addScaledVector(way, -arrive / way.length());
   const side = new Vector3(-way.z, 0, way.x).normalize().multiplyScalar(0.12 * way.length());
-  const middle = from.clone().add(to).multiplyScalar(0.5).add(side);
+  const middle = a.clone().add(b).multiplyScalar(0.5).add(side);
   middle.y += 0.1 * way.length();
-  return new QuadraticBezierCurve3(from.clone(), middle, to.clone());
+  return new QuadraticBezierCurve3(a, middle, b);
 }
+
+// ── Soft pictures ──
+
+// A white round picture whose strength at r (0 in the middle, 1 at the edge) is strength(r)
+function round(strength: (r: number) => number): DataTexture {
+  const size = 128;
+  const data = new Uint8Array(size * size * 4);
+  for (let i = 0; i < size * size; i++) {
+    const r = Math.hypot((i % size) + 0.5 - size / 2, Math.floor(i / size) + 0.5 - size / 2) / (size / 2);
+    data.set([255, 255, 255, r >= 1 ? 0 : Math.round(255 * Math.min(1, Math.max(0, strength(r))))], i * 4);
+  }
+  const picture = new DataTexture(data, size, size);
+  picture.magFilter = LinearFilter;
+  picture.minFilter = LinearMipmapLinearFilter;
+  picture.generateMipmaps = true;
+  picture.needsUpdate = true;
+  return picture;
+}
+const RIM = 0.8; // where a ball's edge is in its picture: the rest is the light around it
+export const STRENGTH = {
+  glow: (r: number) => (1 - r) ** 2.4,
+  dot: (r: number) => (r < 0.22 ? 1 : ((1 - r) / 0.78) ** 2.2),
+  // Glass is clear in the middle and bright at its edge
+  glass: (r: number) => (r < RIM ? 0.05 + 0.8 * (r / RIM) ** 8 : 0.85 * Math.exp(-(r - RIM) * 24) * (1 - r) / (1 - RIM)),
+  ring: (r: number) => Math.exp(-(((r - RIM) / 0.035) ** 2)) + 0.25 * Math.exp(-(((r - RIM) / 0.11) ** 2)),
+};
 
 export class NexusScene {
   private renderer: WebGLRenderer;
   private scene = new Scene();
-  private camera = new PerspectiveCamera(42, 1, 0.1, 400);
-  private solid = new IcosahedronGeometry(1, 1);
-  private ballShape = new SphereGeometry(0.13, 12, 8);
-  private headShape = new ConeGeometry(0.1, 0.3, 8);
+  private camera = new PerspectiveCamera(FOV, 1, 0.1, 800);
+  private pictures = { glow: round(STRENGTH.glow), dot: round(STRENGTH.dot), glass: round(STRENGTH.glass), ring: round(STRENGTH.ring) };
+  private headShape = new ConeGeometry(0.09, 0.28, 8);
+  private circle = new BufferGeometry().setFromPoints(Array.from({ length: 96 }, (_, i) => new Vector3(Math.cos((i / 48) * Math.PI), 0, Math.sin((i / 48) * Math.PI))));
   private rings: LineLoop<BufferGeometry, LineBasicMaterial>[] = [];
   private nodes = new Map<string, Node>();
   private lines = new Map<string, Line>();
-  private linksGroup = new Group();
   private trips: Trip[] = [];
+  private stream: Points<BufferGeometry, PointsMaterial>;
+  private specks: Points<BufferGeometry, PointsMaterial>;
   private labels: HTMLDivElement;
   private moving = true;
   private selected: string | null = null;
-  private turn = START.turn;
-  private tilt = START.tilt;
+  private aside = 0;
+  // Where the camera is, and where it is going
+  private view = { turn: START.turn, tilt: START.tilt, far: 0, to: HOME.clone() };
+  private goal = { turn: null as number | null, tilt: null as number | null, far: 0, to: HOME.clone() };
+  private clock = 0; // seconds that things have moved
+  private turnedAt = -Infinity;
+  private held = false; // a finger is on it
   private frame: number | null = null;
   private drawnAt = 0;
   private dimTimer: ReturnType<typeof setTimeout> | null = null;
@@ -81,18 +178,17 @@ export class NexusScene {
   constructor(private box: HTMLElement, private on: { select: (id: string | null) => void; lost: () => void }) {
     // A device that would draw this on its processor gets the list instead: that is slower for everything
     // else on it. Throws where there is no WebGL at all
-    this.renderer = new WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'low-power', failIfMajorPerformanceCaveat: true });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.renderer = new WebGLRenderer({ antialias: true, powerPreference: 'low-power', failIfMajorPerformanceCaveat: true });
+    this.scene.background = BACK;
     const canvas = this.renderer.domElement;
     Object.assign(canvas.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', display: 'block', cursor: 'grab', touchAction: 'pan-y' });
     this.labels = document.createElement('div');
     Object.assign(this.labels.style, { position: 'absolute', inset: '0', overflow: 'hidden', pointerEvents: 'none' });
     box.append(canvas, this.labels);
 
-    const sun = new DirectionalLight('#ffffff', 2.2);
-    sun.position.set(4, 9, 7);
-    this.scene.add(new HemisphereLight('#cfe0ff', '#1a2235', 1.5), sun, this.linksGroup);
-    for (const [height, radius] of [[3.6, 4.1], [0, 6.2], [-3.4, 4.2]]) this.addRing(height, radius);
+    for (const [height, radius] of [[4.4, 4.4], [0, 5.4], [-4.3, 4.4]]) this.addRing(height, radius, 0.3);
+    this.stream = this.points(0.62, 1);
+    this.specks = this.points(0.3, 0.9);
 
     this.listen(canvas, 'webglcontextlost', e => {
       e.preventDefault();
@@ -102,6 +198,7 @@ export class NexusScene {
     // A hidden tab: what was on its way or lit would otherwise go on when it is looked at again
     this.listen(document, 'visibilitychange', () => {
       if (document.hidden) this.calm();
+      else this.ask();
     });
     const sizes = new ResizeObserver(() => this.resize());
     sizes.observe(box);
@@ -118,17 +215,34 @@ export class NexusScene {
   // ── What the page tells it ──
 
   setMap(map: NexusMap): void {
-    map.modules.forEach((module, index) => this.setNode(module, index));
-    for (const [id, node] of this.nodes) {
-      if (map.modules.some(m => m.id === id)) continue;
-      this.scene.remove(node.mesh);
-      node.mesh.material.dispose();
-      node.label.remove();
-      this.nodes.delete(id);
-    }
+    const things = [
+      ...map.modules.map((m, i): Thing => ({
+        id: m.id, kind: m.id === 'core' ? 'core' : 'module', name: m.name, at: new Vector3(...spotOf(m.id, i)),
+        // Bigger with more events, and never so big that it hides what is behind it
+        size: m.id === 'core' ? CORE_SIZE : 0.34 + Math.min(0.2, Math.log10(1 + m.events) * 0.07),
+        // A module's own color is the glass's: a color means a project, orange your OK, red trouble
+        color: m.state === 'trouble' ? BAD : ICE,
+        bright: { trouble: 1, working: 1, fine: 0.75, paused: 0.45, quiet: 0.35 }[m.state] ?? 0.5,
+        working: m.state === 'working', waiting: m.waiting,
+        word: (STATES[m.state] ?? STATES.quiet).label, dot: (STATES[m.state] ?? STATES.quiet).color,
+      })),
+      ...map.projects.map((p, i): Thing => ({
+        id: p.id, kind: 'project', name: p.name, at: new Vector3(...projectSpot(i, map.projects.length)),
+        size: 0.36 + Math.min(0.24, Math.log10(1 + p.events) * 0.08), color: new Color(projectColor(p.color)),
+        bright: { waiting: 1, working: 1, fine: 0.85, quiet: 0.5 }[p.state] ?? 0.5,
+        working: p.state === 'working', waiting: p.waiting,
+        word: p.state === 'working' ? 'Work under way' : p.state === 'quiet' ? 'Quiet' : `${p.events} ${p.events === 1 ? 'event' : 'events'} in 24 h`,
+        dot: projectColor(p.color),
+      })),
+    ];
+    for (const thing of things) this.setNode(thing);
+    for (const [id, node] of this.nodes) if (!things.some(t => t.id === id)) this.removeNode(id, node);
     const wanted = new Set(map.links.map(l => key(l.sender, l.receiver)));
     for (const [id, line] of this.lines) if (!wanted.has(id)) this.removeLine(id, line);
-    for (const link of map.links) this.setLine(link);
+    for (const link of map.links) this.setLine(link, map);
+    this.setSpecks(map);
+    this.fit();
+    if (this.selected && !this.nodes.has(this.selected)) this.select(null); // a project that is gone
     this.paint();
     this.ask();
   }
@@ -137,11 +251,22 @@ export class NexusScene {
     if (this.moving === moving) return;
     this.moving = moving;
     if (!moving) this.dropTrips();
+    this.ask();
   }
 
+  // What the numbers at each side cover, in pixels: the map keeps clear of it
+  setAside(pixels: number): void {
+    if (this.aside === pixels) return;
+    this.aside = pixels;
+    this.fit();
+    this.ask();
+  }
+
+  // Flies to it, or back out with null
   select(id: string | null): void {
     if (this.selected === id) return;
     this.selected = id;
+    this.aim();
     this.paint();
     this.ask();
   }
@@ -151,19 +276,24 @@ export class NexusScene {
     const now = performance.now();
     let delay = 0;
     for (const trip of trips) {
-      const line = trip.sender ? this.lines.get(key(trip.sender, trip.receiver)) : undefined;
-      if (!line) continue;
+      // To the module it belongs to, and from there to its project
+      const legs = [trip.sender && key(trip.sender, trip.receiver), trip.project && key(trip.receiver, trip.project)]
+        .map(id => (id ? this.lines.get(id) : undefined)).filter(line => line !== undefined);
+      if (!legs.length) continue;
       if (!this.moving) {
-        // Red while it is lit if any of them went wrong, also when a good one comes after
-        line.bad = !trip.ok || (line.bad && line.litUntil > now);
-        line.litUntil = now + LIT_MS;
+        for (const line of legs) {
+          // Red while it is lit if any of them went wrong, also when a good one comes after
+          line.bad = !trip.ok || (line.bad && line.litUntil > now);
+          line.litUntil = now + LIT_MS;
+        }
         continue;
       }
       if (this.trips.length >= MAX_TRIPS) break;
-      const ball = new Mesh(this.ballShape, new MeshBasicMaterial({ color: trip.ok ? LIT_COLOR : BAD_COLOR }));
-      ball.visible = false;
-      this.scene.add(ball);
-      this.trips.push({ ball, line, startsAt: now + delay });
+      const color = !trip.ok ? BAD : trip.project ? (this.nodes.get(trip.project)?.color ?? WHITE) : WHITE;
+      const [ball, tail] = [this.sprite('dot', WHITE, 0.55), this.sprite('glow', color, 1.9)];
+      ball.visible = tail.visible = false;
+      this.scene.add(ball, tail);
+      this.trips.push({ ball, tail, legs, startsAt: now + delay });
       delay += GAP_MS;
     }
     this.dimLater();
@@ -178,12 +308,13 @@ export class NexusScene {
     for (const clean of this.cleanups) clean();
     this.dropTrips();
     for (const [id, line] of this.lines) this.removeLine(id, line);
-    for (const node of this.nodes.values()) node.mesh.material.dispose();
-    for (const ring of this.rings) {
-      ring.geometry.dispose();
-      ring.material.dispose();
+    for (const [id, node] of this.nodes) this.removeNode(id, node);
+    for (const ring of this.rings) ring.material.dispose();
+    for (const points of [this.stream, this.specks]) {
+      points.geometry.dispose();
+      points.material.dispose();
     }
-    for (const shape of [this.solid, this.ballShape, this.headShape]) shape.dispose();
+    for (const thing of [this.headShape, this.circle, ...Object.values(this.pictures)]) thing.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss(); // gives the card's memory back now, not when the browser gets to it
     this.renderer.domElement.remove();
@@ -192,89 +323,157 @@ export class NexusScene {
 
   // ── Building ──
 
-  private addRing(height: number, radius: number): void {
-    const points = Array.from({ length: 96 }, (_, i) => {
-      const a = (i / 96) * Math.PI * 2;
-      return new Vector3(Math.cos(a) * radius, height, Math.sin(a) * radius);
-    });
-    const ring = new LineLoop(new BufferGeometry().setFromPoints(points), new LineBasicMaterial({ color: '#374151', transparent: true, opacity: 0.55 }));
+  private sprite(picture: keyof NexusScene['pictures'], color: Color, size: number, opacity = 1): Sprite {
+    const sprite = new Sprite(new SpriteMaterial({ map: this.pictures[picture], color, opacity, blending: AdditiveBlending, depthTest: false, depthWrite: false }));
+    sprite.scale.setScalar(size);
+    return sprite;
+  }
+
+  private points(size: number, opacity: number): Points<BufferGeometry, PointsMaterial> {
+    const points = new Points(new BufferGeometry(), new PointsMaterial({
+      map: this.pictures.dot, size, opacity, vertexColors: true, blending: AdditiveBlending, depthTest: false, depthWrite: false, transparent: true,
+    }));
+    points.frustumCulled = false; // its places change without its bounds being worked out again
+    this.scene.add(points);
+    return points;
+  }
+
+  // Room for this many points. The places and colors are then written into it
+  private room(points: Points<BufferGeometry, PointsMaterial>, count: number): void {
+    if (points.geometry.getAttribute('position')?.count === count) return;
+    points.geometry.dispose();
+    points.geometry = new BufferGeometry();
+    points.geometry.setAttribute('position', new BufferAttribute(new Float32Array(count * 3), 3));
+    points.geometry.setAttribute('color', new BufferAttribute(new Float32Array(count * 3), 3));
+  }
+
+  private loop(color: Color, opacity: number): LineLoop<BufferGeometry, LineBasicMaterial> {
+    return new LineLoop(this.circle, new LineBasicMaterial({ color, opacity, transparent: true, blending: AdditiveBlending, depthTest: false, depthWrite: false }));
+  }
+
+  private addRing(height: number, radius: number, opacity: number): void {
+    const ring = this.loop(LINK, opacity);
+    ring.position.y = height;
+    ring.scale.setScalar(radius);
     this.rings.push(ring);
     this.scene.add(ring);
   }
 
-  private setNode(module: NexusModule, index: number): void {
-    let node = this.nodes.get(module.id);
+  private setNode(thing: Thing): void {
+    let node = this.nodes.get(thing.id);
     if (!node) {
-      const at = new Vector3(...spotOf(module.id, index));
-      const mesh = new Mesh(this.solid, new MeshStandardMaterial({ roughness: 0.45, metalness: 0.15, flatShading: true }));
-      mesh.position.copy(at);
-      mesh.userData.id = module.id;
       const label = document.createElement('div');
-      Object.assign(label.style, { position: 'absolute', left: '0', top: '0', textAlign: 'center', whiteSpace: 'nowrap', fontSize: '12px', lineHeight: '1.35', color: 'var(--text-primary)', textShadow: '0 0 4px var(--bg-base), 0 0 8px var(--bg-base)' });
-      const name = document.createElement('div');
-      name.textContent = module.name;
-      name.style.fontWeight = '600';
-      const line = document.createElement('div');
-      line.style.fontSize = '11px';
-      line.style.color = 'var(--text-secondary)';
-      const dot = document.createElement('span');
-      Object.assign(dot.style, { display: 'inline-block', width: '7px', height: '7px', borderRadius: '50%', marginRight: '5px' });
-      const word = document.createElement('span');
-      line.append(dot, word);
-      label.append(name, line);
+      Object.assign(label.style, { position: 'absolute', left: '0', top: '0', textAlign: 'center', whiteSpace: 'nowrap', lineHeight: '1.35', color: 'var(--text-primary)', textShadow: '0 0 4px #05080F, 0 0 9px #05080F', transition: 'opacity 0.35s' });
+      const [nameLine, stateLine, waitLine] = ['div', 'div', 'div'].map(() => document.createElement('div'));
+      nameLine.style.fontWeight = '600';
+      Object.assign(stateLine.style, { fontSize: '0.9em', color: 'var(--text-secondary)' });
+      Object.assign(waitLine.style, { fontSize: '0.9em', fontWeight: '600', color: WAITING_COLOR });
+      const [dotMark, wordMark] = [document.createElement('span'), document.createElement('span')];
+      Object.assign(dotMark.style, { display: 'inline-block', width: '0.55em', height: '0.55em', borderRadius: '50%', marginRight: '0.4em' });
+      stateLine.append(dotMark, wordMark);
+      label.append(nameLine, stateLine, waitLine);
       this.labels.append(label);
-      node = { mesh, label, line, dot, word, at, size: 0 };
-      this.nodes.set(module.id, node);
-      this.scene.add(mesh);
-    }
-    // Bigger with more events, and never so big that it hides what is behind it
-    node.size = (module.id === 'core' ? 0.75 : 0.42) + Math.min(0.3, Math.log10(1 + module.events) * 0.1);
-    const state = STATES[module.state] ?? STATES.quiet;
-    node.mesh.material.color.set(state.color);
-    node.mesh.scale.setScalar(node.size);
-    node.dot.style.background = state.color;
-    node.word.textContent = state.label;
-  }
-
-  private setLine(link: NexusLink): void {
-    const id = key(link.sender, link.receiver);
-    const from = this.nodes.get(link.sender);
-    const to = this.nodes.get(link.receiver);
-    if (!from || !to) return;
-    const old = this.lines.get(id);
-    if (old) {
-      if (old.link.count !== link.count) {
-        old.tube.geometry.dispose();
-        old.tube.geometry = this.tubeOf(old.curve, link.count);
+      const [glow, glass, heart, halo] = [this.sprite('glow', thing.color, 1), this.sprite('glass', thing.color, 1), this.sprite('dot', WHITE, 1), this.sprite('ring', WAITS, 1)];
+      const orbit = thing.kind === 'project' ? this.loop(thing.color, 0.8) : null;
+      if (orbit) {
+        orbit.rotation.set(0.5 + scatter(this.nodes.size) * 0.5, 0, scatter(this.nodes.size + 50) - 0.5);
+        this.scene.add(orbit);
       }
-      old.link = link;
-      this.placeHead(old, to.size);
-      return;
+      this.scene.add(glow, glass, heart, halo);
+      node = {
+        ...thing, glow, glass, heart, halo, orbit, label, nameLine, stateLine, waitLine, dotMark, wordMark,
+        box: { x: 0, y: 0, w: 0, h: 0, shown: false }, measured: false, flashAt: -Infinity, dim: 1,
+      };
+      this.nodes.set(thing.id, node);
     }
-    const curve = linkCurve(from.at, to.at);
-    const look = () => new MeshBasicMaterial({ transparent: true, depthWrite: false });
-    const tube = new Mesh(this.tubeOf(curve, link.count), look());
-    const head = new Mesh(this.headShape, look());
-    const line: Line = { link, curve, tube, head, litUntil: 0, bad: false };
-    this.placeHead(line, to.size);
-    this.linksGroup.add(tube, head);
-    this.lines.set(id, line);
+    Object.assign(node, thing, { measured: false });
+    for (const part of [node.glow, node.glass, node.heart, node.halo, node.orbit]) part?.position.copy(thing.at);
+    node.glow.material.color.copy(thing.color);
+    node.glass.material.color.copy(thing.color);
+    node.orbit?.material.color.copy(thing.color);
+    node.nameLine.textContent = thing.name;
+    node.wordMark.textContent = thing.word;
+    node.dotMark.style.background = thing.dot;
+    node.waitLine.textContent = thing.waiting ? `${thing.waiting} ${thing.waiting === 1 ? 'waits' : 'wait'} for your OK` : '';
   }
 
-  // Just before the receiver, which grows with its events
-  private placeHead({ curve, head }: Line, size: number): void {
-    const end = Math.max(0.5, 1 - (size + 0.3) / curve.getLength());
-    head.position.copy(curve.getPointAt(end));
-    head.quaternion.setFromUnitVectors(new Vector3(0, 1, 0), curve.getTangentAt(end));
+  private removeNode(id: string, node: Node): void {
+    for (const part of [node.glow, node.glass, node.heart, node.halo, node.orbit]) {
+      if (!part) continue;
+      this.scene.remove(part);
+      part.material.dispose();
+    }
+    node.label.remove();
+    this.nodes.delete(id);
+  }
+
+  private setLine(link: NexusLink, map: NexusMap): void {
+    const id = key(link.sender, link.receiver);
+    const [from, to] = [this.nodes.get(link.sender), this.nodes.get(link.receiver)];
+    if (!from || !to) return;
+    const curve = linkCurve(from.at, to.at, GAP[from.kind], GAP[to.kind]);
+    let line = this.lines.get(id);
+    // A project finds another place when one comes or goes
+    if (line && line.curve.v2.distanceTo(curve.v2) > 1e-6) {
+      this.removeLine(id, line);
+      line = undefined;
+    }
+    if (!line) {
+      const look = () => new MeshBasicMaterial({ transparent: true, blending: AdditiveBlending, depthTest: false, depthWrite: false });
+      const tube = new Mesh(this.tubeOf(curve, link.count), look());
+      const head = new Mesh(this.headShape, look());
+      head.position.copy(curve.getPointAt(0.98));
+      head.quaternion.setFromUnitVectors(new Vector3(0, 1, 0), curve.getTangentAt(0.98));
+      const side = new Vector3().subVectors(curve.v2, curve.v0).cross(new Vector3(0, 1, 0)).normalize();
+      line = { link, curve, side, color: LINK, tube, head, dots: [], litUntil: 0, bad: false, dim: 1 };
+      this.scene.add(tube, head);
+      this.lines.set(id, line);
+    } else if (line.link.count !== link.count) {
+      line.tube.geometry.dispose();
+      line.tube.geometry = this.tubeOf(line.curve, link.count);
+    }
+    line.link = link;
+    line.color = to.kind === 'project' ? to.color : LINK;
+    line.dots = this.dotsOf(link, map, to);
+  }
+
+  // One for each event of the last 15 minutes, in its project's color, and more while work runs there
+  private dotsOf(link: NexusLink, map: NexusMap, to: Node): Dot[] {
+    const colors: Color[] = [];
+    for (const [project, count] of Object.entries(link.lately)) {
+      const color = this.nodes.get(project)?.color ?? WHITE;
+      for (let i = 0; i < count && colors.length < MAX_DOTS; i++) colors.push(color);
+    }
+    if (link.running) for (let i = 0; i < RUNNING_DOTS; i++) colors.push(to.kind === 'project' ? to.color : WHITE);
+    return colors.map((color, i) => ({
+      color, offset: (i + 0.6 * scatter(i + link.sender.length)) / colors.length,
+      side: (scatter(i + 100) - 0.5) * 0.34, up: (scatter(i + 200) - 0.5) * 0.34,
+    }));
+  }
+
+  // The day's events in the ball, as many of each project's color as it had
+  private setSpecks(map: NexusMap): void {
+    const shown = Math.min(MAX_SPECKS, map.numbers.day);
+    const colors = map.projects.flatMap(p => Array<Color>(Math.floor((p.events / Math.max(1, map.numbers.day)) * shown)).fill(new Color(projectColor(p.color))));
+    this.room(this.specks, shown);
+    const [places, tints] = [this.specks.geometry.getAttribute('position'), this.specks.geometry.getAttribute('color')];
+    for (let i = 0; i < shown; i++) {
+      const [high, round, out] = [scatter(i) * 2 - 1, scatter(i + 1000) * Math.PI * 2, CORE_SIZE * (0.3 + 0.6 * Math.cbrt(scatter(i + 2000)))];
+      const flat = Math.sqrt(1 - high * high);
+      places.setXYZ(i, Math.cos(round) * flat * out, high * out, Math.sin(round) * flat * out);
+      const color = colors[i] ?? ICE;
+      tints.setXYZ(i, color.r, color.g, color.b);
+    }
+    places.needsUpdate = tints.needsUpdate = true;
   }
 
   private tubeOf(curve: QuadraticBezierCurve3, count: number): TubeGeometry {
-    return new TubeGeometry(curve, 24, 0.018 + Math.min(0.05, Math.log10(1 + count) * 0.016), 6);
+    return new TubeGeometry(curve, 24, 0.012 + Math.min(0.03, Math.log10(1 + count) * 0.01), 5);
   }
 
   private removeLine(id: string, line: Line): void {
-    for (const trip of this.trips.filter(t => t.line === line)) this.removeTrip(trip);
-    this.linksGroup.remove(line.tube, line.head);
+    for (const trip of this.trips.filter(t => t.legs.includes(line))) this.removeTrip(trip);
+    this.scene.remove(line.tube, line.head);
     line.tube.geometry.dispose();
     line.tube.material.dispose();
     line.head.material.dispose();
@@ -282,8 +481,9 @@ export class NexusScene {
   }
 
   private removeTrip(trip: Trip): void {
-    this.scene.remove(trip.ball);
+    this.scene.remove(trip.ball, trip.tail);
     trip.ball.material.dispose();
+    trip.tail.material.dispose();
     this.trips = this.trips.filter(t => t !== trip);
   }
 
@@ -305,16 +505,18 @@ export class NexusScene {
     const now = performance.now();
     const mine = this.selected;
     const near = new Set<string>(mine ? [mine] : []);
-    for (const { link, tube, head, litUntil, bad } of this.lines.values()) {
+    for (const line of this.lines.values()) {
+      const { link, tube, head, litUntil, bad, color } = line;
       const picked = mine !== null && (link.sender === mine || link.receiver === mine);
       if (picked) near.add(link.sender).add(link.receiver);
       const lit = litUntil > now;
+      line.dim = mine === null || picked ? 1 : 0.12;
       for (const material of [tube.material, head.material]) {
-        material.color.copy(lit ? (bad ? BAD_COLOR : LIT_COLOR) : picked ? LIT_COLOR : LINK_COLOR);
-        material.opacity = lit ? 1 : mine === null ? 0.6 : picked ? 0.9 : 0.15;
+        material.color.copy(lit ? (bad ? BAD : WHITE) : color);
+        material.opacity = lit ? 1 : (link.running ? 0.75 : 0.42) * (picked ? 1.6 : 1) * line.dim;
       }
     }
-    for (const [id, node] of this.nodes) node.label.style.opacity = mine === null || near.has(id) ? '1' : '0.35';
+    for (const [id, node] of this.nodes) node.dim = mine === null || near.has(id) ? 1 : 0.25;
   }
 
   private dimLater(): void {
@@ -330,7 +532,7 @@ export class NexusScene {
     }, next - now + 20);
   }
 
-  // ── Turning and picking ──
+  // ── Turning, picking and flying ──
 
   private listen<K extends string>(target: EventTarget, name: K, run: (e: Event) => void): void {
     target.addEventListener(name, run);
@@ -343,27 +545,35 @@ export class NexusScene {
       const p = e as PointerEvent;
       if (from || p.button !== 0) return;
       from = { id: p.pointerId, x: p.clientX, y: p.clientY, moved: false };
+      this.held = true;
       canvas.setPointerCapture(p.pointerId);
       canvas.style.cursor = 'grabbing';
     });
     this.listen(canvas, 'pointermove', e => {
       const p = e as PointerEvent;
-      if (!from || p.pointerId !== from.id) return;
+      if (!from) {
+        canvas.style.cursor = this.at(p.clientX, p.clientY) ? 'pointer' : 'grab';
+        return;
+      }
+      if (p.pointerId !== from.id) return;
       const dx = p.clientX - from.x;
       const dy = p.clientY - from.y;
       if (!from.moved && Math.hypot(dx, dy) < 5) return; // a tap that shook
       from.moved = true;
       from.x = p.clientX;
       from.y = p.clientY;
-      this.turn -= dx * 0.006;
-      this.tilt = Math.min(TILT.max, Math.max(TILT.min, this.tilt + dy * 0.005));
+      this.goal.turn = this.goal.tilt = null; // your hand wins
+      this.view.turn -= dx * 0.006;
+      this.view.tilt = Math.min(TILT.max, Math.max(TILT.min, this.view.tilt + dy * 0.005));
       this.ask();
     });
     const end = (e: Event) => {
       const p = e as PointerEvent;
       if (!from || p.pointerId !== from.id) return;
       const tapped = !from.moved && e.type === 'pointerup';
+      if (from.moved) this.turnedAt = performance.now();
       from = null;
+      this.held = false;
       canvas.style.cursor = 'grab';
       if (tapped) this.on.select(this.at(p.clientX, p.clientY));
     };
@@ -371,36 +581,92 @@ export class NexusScene {
     this.listen(canvas, 'pointercancel', end);
   }
 
-  // The module at this place on the screen: the one under it, else the one whose name is, else the nearest
-  // within a fingertip
-  private at(x: number, y: number): string | null {
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    const place = new Vector2(((x - rect.left) / rect.width) * 2 - 1, 1 - ((y - rect.top) / rect.height) * 2);
-    const ray = new Raycaster();
-    ray.setFromCamera(place, this.camera);
-    const hit = ray.intersectObjects([...this.nodes.values()].map(n => n.mesh))[0];
-    if (hit) return hit.object.userData.id as string;
-    // A hidden name has no size. Where two names cross, the one on top counts
-    const [named] = [...this.nodes].filter(([, { label }]) => {
-      const name = label.getBoundingClientRect();
-      return name.width > 0 && x >= name.left && x <= name.left + name.width && y >= name.top && y <= name.top + name.height;
-    }).sort(([, a], [, b]) => Number(b.label.style.zIndex) - Number(a.label.style.zIndex));
-    if (named) return named[0];
-    let best: { id: string; far: number } | null = null;
+  // The module or project at this place on the screen: the nearest one under it, else the one whose name
+  // is, else the closest within a fingertip
+  private at(clientX: number, clientY: number): string | null {
+    const canvas = this.renderer.domElement.getBoundingClientRect();
+    const [x, y] = [clientX - canvas.left, clientY - canvas.top];
+    const { clientHeight: height } = this.box;
+    let under: { id: string; depth: number } | null = null;
+    let close: { id: string; away: number } | null = null;
+    let named: { id: string; depth: number } | null = null;
     for (const [id, node] of this.nodes) {
-      const spot = node.at.clone().project(this.camera);
-      const far = Math.hypot((spot.x - place.x) * rect.width, (spot.y - place.y) * rect.height) / 2;
-      if (far < 32 && (!best || far < best.far)) best = { id, far };
+      const depth = this.camera.position.distanceTo(node.at);
+      const spot = this.onScreen(node.at);
+      if (!spot) continue;
+      const away = Math.hypot(spot.x - x, spot.y - y);
+      if (away < (node.size / depth / HALF) * (height / 2) && (!under || depth < under.depth)) under = { id, depth };
+      if (away < 32 && (!close || away < close.away)) close = { id, away };
+      const { box } = node;
+      if (box.shown && x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h && (!named || depth < named.depth)) named = { id, depth };
     }
-    return best?.id ?? null;
+    return (under ?? named ?? close)?.id ?? null;
+  }
+
+  // In pixels of the box, or null behind the camera
+  private onScreen(at: Vector3): { x: number; y: number } | null {
+    const spot = at.clone().project(this.camera);
+    if (spot.z > 1) return null;
+    return { x: ((spot.x + 1) / 2) * this.box.clientWidth, y: ((1 - spot.y) / 2) * this.box.clientHeight };
+  }
+
+  private aim(): void {
+    const node = this.selected ? this.nodes.get(this.selected) : undefined;
+    const { goal } = this;
+    if (!node) {
+      goal.to.copy(HOME);
+      goal.far = this.allFar;
+      goal.turn = null;
+      goal.tilt = START.tilt;
+      return;
+    }
+    goal.to.copy(node.at);
+    goal.far = NEAR[node.kind];
+    goal.tilt = 0.25;
+    // From outside, with the rest of the map behind it, by the shorter way round
+    goal.turn = null;
+    if (node.kind !== 'core') {
+      const way = Math.atan2(node.at.x, node.at.z) + 0.35 - this.view.turn;
+      goal.turn = this.view.turn + Math.atan2(Math.sin(way), Math.cos(way));
+    }
+  }
+
+  // One step nearer to where the camera is going. Returns whether it is still on its way
+  private fly(seconds: number): boolean {
+    const { view, goal } = this;
+    const step = this.moving ? 1 - Math.exp(-seconds * 3) : 1; // where nothing may move it is there at once
+    const near = (from: number, to: number) => (Math.abs(to - from) < 0.002 ? to : from + (to - from) * step);
+    view.far = near(view.far, goal.far);
+    view.to.set(near(view.to.x, goal.to.x), near(view.to.y, goal.to.y), near(view.to.z, goal.to.z));
+    if (goal.turn !== null) view.turn = near(view.turn, goal.turn);
+    if (goal.tilt !== null) view.tilt = near(view.tilt, goal.tilt);
+    if (goal.turn === view.turn) goal.turn = null;
+    if (goal.tilt === view.tilt) goal.tilt = null;
+    return goal.turn !== null || goal.tilt !== null || view.far !== goal.far || !view.to.equals(goal.to);
   }
 
   // ── Drawing ──
 
+  private allFar = 20;
+
+  private fit(): void {
+    const { clientWidth: width, clientHeight: height } = this.box;
+    if (!width || !height) return;
+    const spots = [...this.nodes.values()].map(({ at }): Spot => [at.x, at.y, at.z]);
+    const first = this.view.far === 0;
+    this.allFar = cameraDistance(spots, Math.max(width * 0.3, width - 2 * this.aside), height);
+    if (!this.selected || first) this.goal.far = this.allFar;
+    if (first) this.view.far = this.allFar;
+  }
+
   private resize(): void {
     const { clientWidth: width, clientHeight: height } = this.box;
     if (!width || !height) return;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5, Math.sqrt(MAX_PIXELS / (width * height))));
     this.renderer.setSize(width, height, false);
+    this.labels.style.fontSize = `${Math.round(Math.min(24, Math.max(12, height / 62)))}px`; // read from a sofa on a TV
+    for (const node of this.nodes.values()) node.measured = false;
+    if (this.nodes.size) this.fit();
     this.ask();
   }
 
@@ -416,28 +682,128 @@ export class NexusScene {
       this.ask();
       return;
     }
+    const seconds = Math.min(0.1, (now - this.drawnAt) / 1000);
     this.drawnAt = now;
-    for (const trip of [...this.trips]) {
-      const along = (now - trip.startsAt) / TRIP_MS;
-      if (along >= 1) this.removeTrip(trip);
-      else if (along >= 0) {
-        trip.ball.visible = true;
-        trip.ball.position.copy(trip.line.curve.getPoint(along * along * (3 - 2 * along)));
-      }
-    }
     const { clientWidth: width, clientHeight: height } = this.box;
     if (!width || !height) return;
-    placeCamera(this.camera, width / height, this.turn, this.tilt);
-    this.renderer.render(this.scene, this.camera);
-    for (const node of this.nodes.values()) {
-      const below = node.at.clone();
-      below.y -= node.size + 0.12;
-      const spot = below.project(this.camera);
-      node.label.style.transform = `translate(-50%, 0) translate(${((spot.x + 1) / 2) * width}px, ${((1 - spot.y) / 2) * height}px)`;
-      node.line.style.display = width < NARROW ? 'none' : '';
-      node.label.style.display = width < TINY ? 'none' : '';
-      node.label.style.zIndex = String(Math.round((1 - spot.z) * 10_000)); // the nearer one on top
+    const flying = this.fly(seconds);
+    if (this.moving) {
+      this.clock += seconds;
+      if (!this.held && !this.selected && this.goal.turn === null && now - this.turnedAt > REST_MS) this.view.turn += DRIFT * seconds;
     }
-    if (this.trips.length) this.ask();
+    this.moveTrips(now);
+    this.placeDots();
+    this.specks.rotation.y = this.clock * 0.06;
+    for (const node of this.nodes.values()) this.light(node, now);
+    placeCamera(this.camera, width / height, this.view);
+    this.renderer.render(this.scene, this.camera);
+    this.placeLabels(width);
+    if (this.moving || flying) this.ask();
   };
+
+  private moveTrips(now: number): void {
+    for (const trip of [...this.trips]) {
+      const along = (now - trip.startsAt) / TRIP_MS;
+      if (along < 0) continue;
+      const leg = Math.floor(along);
+      if (leg > 0) this.arrive(trip.legs[Math.min(leg, trip.legs.length) - 1], now, trip);
+      if (leg >= trip.legs.length) {
+        this.removeTrip(trip);
+        continue;
+      }
+      const part = along - leg;
+      const at = trip.legs[leg].curve.getPoint(part * part * (3 - 2 * part));
+      trip.ball.visible = trip.tail.visible = true;
+      trip.ball.position.copy(at);
+      trip.tail.position.copy(at);
+    }
+  }
+
+  // What an event reaches flares up for a moment
+  private arrive(line: Line, now: number, trip: Trip): void {
+    const node = this.nodes.get(line.link.receiver);
+    const at = trip.startsAt + (trip.legs.indexOf(line) + 1) * TRIP_MS;
+    if (node && at > node.flashAt && at <= now) node.flashAt = at;
+  }
+
+  private placeDots(): void {
+    const count = [...this.lines.values()].reduce((sum, line) => sum + line.dots.length, 0) * TAIL;
+    this.room(this.stream, count);
+    const [places, tints] = [this.stream.geometry.getAttribute('position'), this.stream.geometry.getAttribute('color')];
+    let i = 0;
+    for (const { dots, curve, side, link, dim } of this.lines.values()) {
+      const { v0, v1, v2 } = curve;
+      const lap = link.running ? LAP / 2 : LAP;
+      for (const dot of dots) {
+        const head = (dot.offset + this.clock / lap) % 1;
+        for (let t = 0; t < TAIL; t++, i++) {
+          const u = Math.max(0, head - t * 0.014);
+          const [a, b, c] = [(1 - u) * (1 - u), 2 * u * (1 - u), u * u];
+          const wide = 4 * u * (1 - u); // together at the ends, apart on the way
+          places.setXYZ(i,
+            a * v0.x + b * v1.x + c * v2.x + side.x * dot.side * wide,
+            a * v0.y + b * v1.y + c * v2.y + dot.up * wide,
+            a * v0.z + b * v1.z + c * v2.z + side.z * dot.side * wide);
+          const strong = dim * 0.55 ** t * Math.min(1, head * 10, (1 - head) * 10);
+          tints.setXYZ(i, dot.color.r * strong, dot.color.g * strong, dot.color.b * strong);
+        }
+      }
+    }
+    places.needsUpdate = tints.needsUpdate = true;
+  }
+
+  private light(node: Node, now: number): void {
+    const { glow, glass, heart, halo, orbit, size, dim } = node;
+    const breath = node.working && this.moving ? 0.5 + 0.5 * Math.sin(this.clock * 2.4) : 0;
+    const flash = Math.exp(-Math.max(0, now - node.flashAt) / 350);
+    const bright = (node.bright + 0.35 * breath + 0.9 * flash) * dim;
+    const core = node.kind === 'core';
+    glass.scale.setScalar((size * 2) / RIM);
+    glass.material.opacity = Math.min(1, core ? 0.55 + 0.45 * bright : bright) * (core ? dim : 1);
+    glow.scale.setScalar(size * (core ? 4.2 : 6) * (1 + 0.12 * breath + 0.4 * flash));
+    glow.material.opacity = Math.min(1, (core ? 0.5 : 0.6) * bright);
+    heart.scale.setScalar(size * (core ? 1.5 : node.kind === 'project' ? 1.5 : 1.1) * (1 + 0.3 * flash));
+    heart.material.opacity = Math.min(1, bright);
+    if (orbit) {
+      orbit.scale.setScalar(size * 1.9);
+      orbit.material.opacity = Math.min(1, 0.7 * bright);
+    }
+    // Orange, and nothing else is: it waits for you
+    halo.visible = node.waiting > 0;
+    halo.scale.setScalar(((size * 2) / RIM) * (core ? 1.14 : 1.75) * (this.moving ? 1 + 0.06 * Math.sin(this.clock * 3) : 1));
+    halo.material.opacity = Math.max(0.35, dim);
+  }
+
+  // Under what they name. Where two cross, the nearer one is read and the other steps back; what you picked
+  // and what waits for you come first
+  private placeLabels(width: number): void {
+    const shown: Node['box'][] = [];
+    const nodes = [...this.nodes.values()].map(node => ({ node, depth: this.camera.position.distanceTo(node.at) }));
+    const first = ({ node }: { node: Node }) => (node.id === this.selected ? 2 : node.waiting ? 1 : 0);
+    nodes.sort((a, b) => first(b) - first(a) || a.depth - b.depth);
+    for (const { node } of nodes) {
+      const { label, box } = node;
+      const below = node.at.clone();
+      below.y -= node.size * (node.waiting ? 1.5 : 1.1) + 0.1;
+      const spot = this.onScreen(below);
+      box.shown = false;
+      label.style.display = spot && width >= TINY ? '' : 'none';
+      if (!spot || width < TINY) continue;
+      if (!node.measured) {
+        node.stateLine.style.display = width < NARROW || node.waiting ? 'none' : '';
+        node.waitLine.style.display = width < NARROW || !node.waiting ? 'none' : '';
+        node.nameLine.style.color = width < NARROW && node.waiting ? WAITING_COLOR : '';
+        box.w = label.offsetWidth || 0;
+        box.h = label.offsetHeight || 0;
+        node.measured = true;
+      }
+      box.x = spot.x - box.w / 2;
+      box.y = spot.y;
+      label.style.transform = `translate(${box.x.toFixed(1)}px, ${box.y.toFixed(1)}px)`;
+      const free = !shown.some(o => box.x < o.x + o.w && o.x < box.x + box.w && box.y < o.y + o.h && o.y < box.y + box.h);
+      if (free) shown.push(box);
+      box.shown = free && box.w > 0;
+      label.style.opacity = String(free ? (node.dim < 1 ? 0.35 : 1) : 0.08);
+    }
+  }
 }
