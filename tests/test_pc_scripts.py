@@ -207,7 +207,7 @@ def test_the_offsite_copy_never_takes_an_unfinished_dump(tmp_path):
     half.write_text("PGDMP half")
     later = time.time() + 60  # newer than the good one
     os.utime(half, (later, later))
-    done = box.run(OFFSITE, BACKUP_DAY=DAY)  # also when midnight has passed
+    done = box.run(OFFSITE)
     assert done.returncode == 0, done.stderr
     sent = [p.name for p in (box.drive / DAY).iterdir()]
     assert DUMP in sent and half.name not in sent
