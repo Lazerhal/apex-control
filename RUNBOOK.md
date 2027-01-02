@@ -116,13 +116,14 @@ dashboard halfway through:
 
 ```sh
 sudo systemctl stop apex-supervisor.timer apex-supervisor.service
-cd ~/repos/apex-control/src/dashboard && npm ci && npm run build && sudo systemctl restart apex-dashboard && echo BUILT
-sudo systemctl start apex-supervisor.timer
+cd ~/repos/apex-control/src/dashboard && npm ci && npm run build && sudo systemctl restart apex-dashboard && sudo systemctl start apex-supervisor.timer && echo BUILT
 ```
 
 **It worked** when the login page opens on your phone.
 
-**Ask Claude** when the build fails, or pages open but stay empty. Paste the last 40 log lines.
+**Ask Claude** when the build fails (no `BUILT`), or pages open but stay empty. Paste the last 40 log
+lines. Without `BUILT` the supervisor is still off: once the dashboard works, start it again with
+`sudo systemctl start apex-supervisor.timer`.
 
 **From the phone:** wait for Sentinel, or ask the PC session to look.
 
@@ -205,7 +206,7 @@ image: the data could go with it. The way back is a [restore](#restores).
 **First, find the version from before.** This only reads:
 
 ```sh
-cd ~/repos/apex-control && git reflog --date=format:'%b %d %H:%M' -8
+cd ~/repos/apex-control && git reflog --date=format:'%b %d %H:%M' -30
 ```
 
 The newest line that says `pull` (or `merge`) is this deploy, with its time. The line **under** it starts
@@ -229,7 +230,7 @@ the day, so another deploy or backup that day overwrites it. In the list, take t
 ```sh
 ls -lt --time-style='+%b %d %H:%M' /mnt/f/APEX-backups/apex-*.dump | head -14
 export GOOD=/mnt/f/APEX-backups/apex-put-the-day-here.dump
-mkdir -p /mnt/f/APEX-backups/keep && cp -n "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M).dump; ls -lh /mnt/f/APEX-backups/keep
+mkdir -p /mnt/f/APEX-backups/keep && cp -n "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M).dump && echo KEPT
 ```
 
 **The deploy itself stopped with an error?** Leave it, don't restart anything, and give Claude the last
@@ -255,14 +256,15 @@ date" and restarts nothing.
 sudo systemctl stop apex-supervisor.timer apex-supervisor.service
 cd ~/repos/apex-control && git switch --detach ${OLD:?} && .venv/bin/python -m pip install -q -r requirements.txt \
   && cd src/dashboard && npm ci && npm run build \
-  && sudo systemctl restart apex-api apex-bot apex-dashboard apex-forge-worker && echo WENT BACK
-sudo systemctl start apex-supervisor.timer
+  && sudo systemctl restart apex-api apex-bot apex-dashboard apex-forge-worker \
+  && sudo systemctl start apex-supervisor.timer && echo WENT BACK
 ```
 
 The supervisor is off during the build, or Sentinel restarts the dashboard halfway through. Without
 `WENT BACK`, a step failed and nothing was restarted: stop and ask Claude. That is also so when it says
 that local changes would be overwritten. Don't restart the PC or a service meanwhile: the folder may
-already be on the older version, and a restart would start that one half prepared.
+already be on the older version, and a restart would start that one half prepared. The supervisor stays
+off for the same reason. Once all works, `sudo systemctl start apex-supervisor.timer`.
 
 **It worked** when the [check of everything](#one-command-that-checks-everything) says all is well.
 
@@ -277,9 +279,12 @@ touches, and the rest would stay on the older version:
 
 ```sh
 sudo systemctl stop apex-supervisor.timer apex-supervisor.service
-cd ~/repos/apex-control/src/dashboard && npm ci && npm run build && sudo systemctl restart apex-api apex-bot apex-dashboard apex-forge-worker && echo ALL NEW
-sudo systemctl start apex-supervisor.timer
+cd ~/repos/apex-control/src/dashboard && npm ci && npm run build \
+  && sudo systemctl restart apex-api apex-bot apex-dashboard apex-forge-worker \
+  && sudo systemctl start apex-supervisor.timer && echo ALL NEW
 ```
+
+Without `ALL NEW`, ask Claude. The supervisor is then still off, as above.
 
 ### Back to the version before, when a migration already ran
 
@@ -681,7 +686,7 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 
    Not right? Nothing has changed yet. **Warning:** this deletes the new copy, so you can try another
    day: `docker exec "$DB" sh -c 'dropdb -U "$POSTGRES_USER" apex_restored'`. Or start APEX again
-   (step 6) as it was.
+   as it was: steps 6 and 7.
 
 5. **Warning: from here on APEX works with the backup.** What happened after it is only in the old
    database, which stays as `apex_before_restore`. Both names change together, or neither:
@@ -800,7 +805,8 @@ In this order, with Claude.
 
 1. Windows, WSL with Ubuntu and systemd, mirrored networking, the NVIDIA driver, Docker, Ollama, rclone,
    and Node with nvm.
-2. The backup key from Bitwarden into `/etc/apex-backup/rclone.conf`, then
+2. The backup key from Bitwarden into `/etc/apex-backup/rclone.conf`, and
+   `sudo chmod 600 /etc/apex-backup/rclone.conf`, so that only root can read it. Then
    [get the files](#get-the-files) from Google Drive
    ([details](infra/backup/README.md#if-the-pc-is-lost)).
 3. The repos from GitHub into `~/repos`. In `apex-control`: the `.env` from the backup, and
