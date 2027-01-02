@@ -33,7 +33,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
 - `src/daily_findings.py` — Oracle's daily findings: a look each morning across everything APEX stores
 - `src/ventures/` — Ventures: the business roles, and the drafts they prepare for your OK
-- `src/connector/` — The Claude connector: Claude sessions on this PC read APEX and propose changes
+- `src/connector/` — The Claude connector: Claude sessions read APEX and, on this PC, propose changes
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
   project's costs, dependencies and status
 
@@ -1185,8 +1185,9 @@ role's `after`, the line that says what an approval does. Nothing does this yet.
 ## Claude connector
 
 Claude sessions on this PC can read APEX and propose changes to it, over MCP (Model Context Protocol).
-It is off until its keys are set, and it has two, so that each half can be given, switched off and
-replaced by itself:
+Claude on the web can read it too, through a door of its own (below). It is off until its keys are set,
+and it has two, so that each half can be given, switched off and replaced by itself. The door for the web
+takes neither of them and has a switch of its own:
 
 | Key | Tools | What they do |
 | --- | --- | --- |
@@ -1194,7 +1195,7 @@ replaced by itself:
 | `APEX_CONNECTOR_PROPOSE_KEY` | `propose_note`, `propose_task`, `propose_change`, `my_proposals` | file an approval request, and say what came of it |
 
 No tool approves, confirms, rejects, deploys, merges, changes a setting or touches the PC. Neither key
-opens the other half or anything else in APEX, and no other key or sign-in opens the connector.
+opens the other half or anything else in APEX, and no other key or sign-in opens the connector here.
 
 ### Setting it up (once)
 
@@ -1273,11 +1274,67 @@ read key can't write and the propose key can only ask you.
 Each call is an event, `connector.call`, with the tool, the project, how it went and how long it took,
 never what was asked, found or proposed. A key may make 120 requests a minute (30 for proposing).
 
-### Not from the web yet
+### Claude on the web
 
-It answers this PC only. Whatever comes through the Cloudflare tunnel, or from a web page, gets a 404,
-with the right key too. Claude on the web and cloud tasks connect from Anthropic's servers, so for them
-it needs an address of its own on the tunnel and a sign-in there: a second step, with its own PR.
+The keys work on this PC only: whatever comes through the Cloudflare tunnel, or from a web page, gets a
+404 at `/api/connector/mcp`, with the right key too. Claude on the web, on your phone and in cloud tasks
+connects from Anthropic's servers, so it has a door of its own (`src/connector/web.py`):
+
+- **Reading only.** The same nine tools, with the same things left out. It has no way to propose.
+- **One address.** `https://claude.lazerhal.dev` leads to a second listener, `127.0.0.1:8160`, that holds
+  nothing but those tools. It is not a route of APEX's API, so a mistake in the tunnel's settings can't
+  make the rest of APEX reachable there.
+- **You only.** Cloudflare Access asks for your sign-in, as at `apex.lazerhal.dev`, and hands Claude a pass
+  for it (Managed OAuth). Access signs a statement of who it let in, and APEX checks it on every request:
+  from your team, for this one application, still valid, with your address. Without Access in front, or
+  with any other sign-in or key, the answer is 403.
+- **Off by default.** Nothing listens until all four settings are in `.env`. A missing or misspelt one
+  keeps it closed, and APEX says which one when it starts.
+
+Setting it up, once. Access comes first, so the address is never on the internet without it:
+
+1. In the Cloudflare dashboard: Zero Trust, Access controls, Applications, **Create new application**,
+   **Self-hosted and private**. Public hostname: `claude` and `lazerhal.dev`, path empty. Policy: the one
+   `apex.lazerhal.dev` has (look that it allows only you). Create it.
+2. Open it again (Edit) and, under **Advanced settings**, turn on **Managed OAuth**. Allowed redirect URIs:
+   `https://claude.ai/api/mcp/auth_callback`. Leave "Allow localhost clients" and "Allow loopback clients"
+   off. Save.
+3. On the same page, **Additional settings**, copy the **Application Audience (AUD) Tag**. The team's name is
+   the first part of the address where you sign in, `<team>.cloudflareaccess.com`. Then, on this PC. It asks
+   for the three values (none is a secret):
+
+       cd ~/repos/apex-control && {
+         read -rp 'Team, the part before .cloudflareaccess.com: ' TEAM
+         read -rp 'AUD tag: ' AUD
+         read -rp 'The email address you sign in to Cloudflare Access with: ' EMAIL
+         sed -i '/^APEX_CONNECTOR_WEB_/d' .env
+         echo >> .env
+         printf 'APEX_CONNECTOR_WEB_%s\n' "HOST=claude.lazerhal.dev" \
+           "TEAM=$TEAM.cloudflareaccess.com" "AUD=$AUD" "EMAIL=$EMAIL" >> .env
+         sudo systemctl restart apex-api
+       }
+
+4. Zero Trust, Networks, Tunnels, `apex-build-node`, **Published application routes**, add one: subdomain
+   `claude`, domain `lazerhal.dev`, path empty, service `HTTP`, URL `127.0.0.1:8160`.
+5. Check it. Four lines should say `ok`:
+
+       cd ~/repos/apex-control && .venv/bin/python -m src.connector.web
+
+6. In Claude (claude.ai): Customize, Connectors, **Add**, **Add custom connector**. Name `APEX`, address
+   `https://claude.lazerhal.dev`. Connect, and sign in on the Cloudflare page. In a new chat, turn it on and ask
+   "What is open on APX in APEX?".
+
+If Claude doesn't connect, APEX's log says why it refused a sign-in: `sudo journalctl -u apex-api --since
+'10 min ago' | grep 'Claude connector'`. Only a GET is refused without a line, since Claude tries one by
+itself. With no line there, the request most likely never came: look at the tunnel's route, and at Security,
+Settings, AI bots for `lazerhal.dev`, since blocking AI bots also blocks Claude's connector.
+If Claude finds no sign-in, try `https://claude.lazerhal.dev/mcp`, which is the same door.
+
+**To switch it off:** take the tunnel's route away in Cloudflare, or take the four `APEX_CONNECTOR_WEB_`
+lines out of `.env` and restart `apex-api`. Either one closes it. Then remove the connector in Claude.
+
+What it gives goes to Anthropic's servers, as what Claude Code reads does. A call is the same
+`connector.call` event, by `claude:web`, and it may make 120 requests a minute.
 
 ## Model router
 
