@@ -22,27 +22,33 @@ dump as it was. A good second run on a day still replaces the first. It deletes 
 `F:\APEX-backups` itself only: a copy in a folder inside it, such as `keep`, stays until you delete it.
 
 **`apex-deploy`** keeps the version from before in `.git/apex-deploy-unfinished` from just before Pull until
-the API answers and all four services run again. When it stopped in between, run it again once the cause is fixed. It says that the
-last deploy stopped, and does every step after Pull again for all that changed since that version, with
-what was merged since. That includes the restarts, so a build that the Forge worker is doing can be cut
-off. It makes a new backup too, and first renames that day's earlier one to `apex-DAY-earlier-1.dump` (then
-`-2` and so on), since that may be the only one from before a migration. Those go after 14 days as well. A
-service that you stopped on purpose also counts as not running. So does one that
-crashes and starts again every few seconds. All four have to run for 20 seconds without a restart, in one
-of three tries. Else it says "active, but it restarted in the last 20 seconds". Only one deploy runs at a
-time. Two deploys that both finish on one day still leave only the second one's backup: copy the first to
-`keep` if you want both.
+the API answers and all four services run again. When it stopped in between, run it again once the cause is
+fixed. It says that the last deploy stopped, and does every step after Pull again for all that changed since
+that version, with what was merged since. That includes the restarts, so a build that the Forge worker is
+doing can be cut off. It makes a new backup too, and first renames that day's earlier one to
+`apex-DAY-earlier-1.dump` (then `-2` and so on), since that may be the only one from before a migration. Those
+go after 14 days as well. A service that you stopped on purpose also counts as not running. So does one that
+crashes and starts again every few seconds. All four have to run for 20 seconds without a restart, in one of
+three tries. Else it says "active, but it restarted in the last 20 seconds". The API has to answer at the end
+of them too. One that runs longer than that before each crash can still pass. Only one deploy runs at a time.
+Two deploys that both finish on one day still leave only the second one's backup: copy the first to `keep` if
+you want both.
 
-Each deploy that finishes writes its version to `.git/apex-deploy-done`. When the folder holds another
-version the next time, someone changed it by hand (`git pull`, or going back a version), and the services
-may still run the old code. So `apex-deploy` says so, makes a backup, keeps that day's earlier one as
-above, and does every step for what changed since that note. Also when GitHub has nothing newer. With
-nothing to do, it only looks at the database's version. When a database change is waiting there, it makes
-a backup before it does that one too, and then every step, so the services start again on it.
+Each deploy that finishes writes its version to `.git/apex-deploy-done`. When the folder holds another version
+the next time, someone changed it by hand (`git pull`, or going back a version), and the services may still
+run the old code. So `apex-deploy` says so, makes a backup, keeps that day's earlier one as above, and does
+every step for what changed since that note. Also when GitHub has nothing newer. Code changed by hand while a
+deploy runs leaves no note: the deploy says so at the end, and the next one does every step.
 
-Without that note, every step runs, once. That is so for the first deploy with this script. And it is the
-way to have the next deploy do everything: `rm ~/repos/apex-control/.git/apex-deploy-done`. Do that after
-going back a version and forward again to the same one, which `apex-deploy` can't see.
+Each deploy looks at the database's version first. When that isn't the one of the code here (a change is
+waiting, or an older backup was restored) or can't be read, every step runs, after a backup, so the services
+start again on the changed database. With nothing to do, that look is all it does.
+
+Without that note, or when its version is no longer part of the code, every step runs, once. That is so for
+the first deploy with this script. And it is the way to have the next deploy do everything, for instance after
+going back a version and forward again to the same one, which `apex-deploy` can't see:
+
+    rm ~/repos/apex-control/.git/apex-deploy-done
 
 ## Putting a changed script in place
 
