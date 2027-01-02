@@ -200,6 +200,9 @@ def test_a_skipped_run_is_not_called_a_good_one():
     jobs = {HEARTBEAT: ran(), "site-look": ran("skipped"), "daily-findings": ran(), "ledger-income": ran("skipped")}
     found = states(facts(jobs=jobs), {})
     assert found["oracle"] == ("fine", "The last run of 1 of its 2 jobs went well, the others had nothing to do")
+    jobs["site-look"] = ran(None)  # a new job that hasn't had its turn
+    assert states(facts(jobs=jobs), {})["oracle"] == (
+        "fine", "The last run of 1 of its 2 jobs went well, the others haven't run yet")
     assert found["ledger"] == ("quiet", "Nothing logged in the last 24 hours")
 
 
@@ -259,6 +262,8 @@ async def test_links_are_counted_from_events(client, db):
     await emit("note.created", "api", payload={"text": "private words"})
     await emit("job.completed", "scheduler", module="ledger", target="ledger-totals")
     await db.execute("update events set created_at = now() - interval '25 hours' where module = 'ledger'")
+    # The clock stepped back: the failure is still the newest of its link
+    await db.execute("update events set created_at = now() - interval '1 minute' where kind = 'job.failed'")
     res = await client.get("/api/nexus")
     found = res.json()
     links = {(link["sender"], link["receiver"]): link for link in found["links"]}

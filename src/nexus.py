@@ -179,6 +179,7 @@ class Link:
     last_what: str = ""
     lately: dict[str, int] = field(default_factory=dict)  # project's id, or "" -> events within LATELY
     running: bool = False  # the sender has the receiver at work now
+    seq: int = 0  # of the event in last_what
 
 
 @dataclass
@@ -222,7 +223,7 @@ async def traffic(db: AsyncSession, now: datetime, projects: dict[Any, str]) -> 
                func.count().filter(Event.status == "error").label("errors"),
                func.count().filter(Event.created_at >= now - LATELY).label("lately"),
                func.count().filter(Event.created_at >= now - timedelta(hours=1)).label("hour"),
-               func.max(Event.created_at).label("last_at"))
+               func.max(Event.created_at).label("last_at"), func.max(Event.seq).label("seq"))
         .where(Event.created_at >= since).group_by(*columns))
     for row in groups:
         trip = travel(row.kind, row.source, row.module, row.target, row.actor, user)
@@ -237,8 +238,9 @@ async def traffic(db: AsyncSession, now: datetime, projects: dict[Any, str]) -> 
             link.errors += row.errors
             if row.lately:
                 link.lately[project or ""] = link.lately.get(project or "", 0) + row.lately
-            if link.last_at is None or row.last_at > link.last_at:
-                link.last_at, link.last_what = row.last_at, words(row.kind)
+            link.last_at = max(row.last_at, link.last_at or row.last_at)
+            if row.seq > link.seq:  # the clock can step back, the numbers don't
+                link.seq, link.last_what = row.seq, words(row.kind)
     return out
 
 
@@ -346,6 +348,7 @@ def states(facts: Facts, events: dict[str, int]) -> dict[str, tuple[str, str]]:
         running = [name for name, row in mine if row.last_result == "running"]
         # A skipped run found nothing to do. It says nothing about the run before it
         well = sum(1 for _, row in mine if row.last_result == "ok")
+        new = sum(1 for _, row in mine if row.last_result is None)
         own = _own_state(module.id, facts)
         count = events.get(module.id, 0)
         if bad:
@@ -357,9 +360,11 @@ def states(facts: Facts, events: dict[str, int]) -> dict[str, tuple[str, str]]:
         elif running:
             state = WORKING, f"Running: {_names(running)}"
         elif well:
+            others = ("had nothing to do" if not new else "haven't run yet" if well + new == len(mine) else
+                      "had nothing to do or haven't run yet")
             state = FINE, ("The last run of its job went well" if len(mine) == 1 else
                            f"The last run of its {well} jobs went well" if well == len(mine) else
-                           f"The last run of {well} of its {len(mine)} jobs went well, the others had nothing to do")
+                           f"The last run of {well} of its {len(mine)} jobs went well, the others {others}")
         elif count:
             state = FINE, f"{_count(count, 'event')} in the last {HOURS} hours"
         else:

@@ -119,7 +119,8 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
         # The scheduler's record says only "running" now. last_run is when the last run that did
         # its work ended; a run after it that failed, was missed or was cut off sent an event,
         # and the newest one says how the run before this one ended. A failed run's error kind
-        # also stays in the record, so a lost job.failed event alone doesn't hide a failure.
+        # also stays in the record, or "missed" or "interrupted", so a lost event alone doesn't
+        # hide the trouble.
         # (Both times are the database's: the event is written after last_run is.) With no
         # last_run yet, any such event counts: no run has done its work so far.
         trouble = select(Event.kind).where(Event.kind.in_(PREVIOUS_TROUBLE),
@@ -130,7 +131,8 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
         if kind:
             previous = PREVIOUS_TROUBLE[kind]
         elif job.last_run:
-            previous = "failed" if job.last_error else "ok"
+            previous = (job.last_error if job.last_error in ("missed", "interrupted") else
+                        "failed" if job.last_error else "ok")
     next_run = None
     if isinstance(next_at, (int, float)):
         try:
