@@ -19,25 +19,32 @@ elif git diff --quiet HEAD "$TARGET"; then
 else
   FROM=$(git rev-parse HEAD)
 fi
-# A second backup on a day replaces the first. So when the stopped deploy already changed the database
-# and nothing here changes it further, its backup stays: it is the one from before that change
-if [ -e "$UNFINISHED" ] && git diff --quiet HEAD "$TARGET" -- src/db/migrations \
-    && grep -q '(head)' <<< "$(.venv/bin/alembic current 2> /dev/null)"; then
-  echo "== Backup: kept the last one, the database needs no more changes"
-else
-  echo "== Backup"
-  sudo /usr/bin/systemctl start apex-backup.service
-  [ "$(systemctl show apex-backup.service -p Result --value)" = success ] || { echo "STOP: backup failed"; exit 1; }
+echo "== Backup"
+# A second backup on a day replaces the first, and after a deploy that stopped, the first may be the only
+# one from before its migration. So it gets a name of its own, which the 14-day clean-up finds too
+if [ -e "$UNFINISHED" ]; then
+  # From a list, because a look at one file that F: fails would read as "there is none"
+  BACKUPS=$(ls /mnt/f/APEX-backups) || { echo "STOP: F: can't be read; run this again"; exit 1; }
+  TODAY="apex-$(date +%F)"
+  if grep -qxF "$TODAY.dump" <<< "$BACKUPS"; then
+    n=1; while grep -qxF "$TODAY-earlier-$n.dump" <<< "$BACKUPS"; do n=$((n + 1)); done
+    mv -nT "/mnt/f/APEX-backups/$TODAY.dump" "/mnt/f/APEX-backups/$TODAY-earlier-$n.dump" \
+      || { echo "STOP: could not set today's earlier backup aside; run this again"; exit 1; }
+    echo "Today's earlier backup is now $TODAY-earlier-$n.dump"
+  fi
 fi
+sudo /usr/bin/systemctl start apex-backup.service
+[ "$(systemctl show apex-backup.service -p Result --value)" = success ] || { echo "STOP: backup failed"; exit 1; }
 echo "== Save .env copy"
 mkdir -p /mnt/f/APEX-backups/env
 cp .env "/mnt/f/APEX-backups/env/apex-env-$(date +%F-%H%M)"
-find /mnt/f/APEX-backups/env -type f -mtime +30 -delete
+find /mnt/f/APEX-backups/env -type f -mtime +30 -delete \
+  || echo "Warning: old .env copies were not deleted (F: drive error)" >&2
 echo "$FROM" > "$UNFINISHED"
 echo "== Pull"; git merge -q --ff-only "$TARGET"
 # Every file touched since then, also one that was changed and changed back: a stopped deploy may have
 # restarted something with it. All files when the note was damaged
-if [ -n "$FROM" ]; then CHANGED=$(git log -m --first-parent --name-only --format= "$FROM..HEAD")
+if [ -n "$FROM" ]; then CHANGED=$(git log -m --first-parent --no-renames --name-only --format= "$FROM..HEAD")
 else CHANGED=$(git ls-files); fi
 if grep -q '^requirements' <<< "$CHANGED"; then echo "== pip"; .venv/bin/pip install -q -r requirements.txt; fi
 echo "== Migrate"; .venv/bin/alembic upgrade head
@@ -57,8 +64,17 @@ if grep -q '^src/dashboard/' <<< "$CHANGED"; then
   sudo /usr/bin/systemctl restart apex-dashboard
 fi
 sleep 6
-echo "== Status"; systemctl is-active apex-api apex-bot apex-dashboard apex-forge-worker \
-  || { echo "STOP: not all of these run (API, bot, dashboard, worker). Once that is fixed, deploy again"; exit 1; }
+echo "== Status"
+RUNS=yes
+# The API gets a minute or two to answer. After that, one by one: is-active is content with any one of several
+for i in $(seq 1 12); do
+  if curl -sf -m 5 http://127.0.0.1:8001/health; then echo; break; fi
+  if [ "$i" = 12 ]; then echo "The API doesn't answer"; RUNS=no; else sleep 5; fi
+done
+for unit in apex-api apex-bot apex-dashboard apex-forge-worker; do
+  NOW=$(systemctl is-active "$unit") || RUNS=no
+  echo "$unit: $NOW"
+done
+[ "$RUNS" = yes ] || { echo "STOP: not everything runs. Once that is fixed, deploy again: it does these steps again"; exit 1; }
 rm -f "$UNFINISHED"
-curl -sf http://127.0.0.1:8001/health && echo
 git log -1 --oneline

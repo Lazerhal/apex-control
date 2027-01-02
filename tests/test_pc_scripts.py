@@ -31,6 +31,10 @@ def copy_script(name: str, target: Path, changes: dict[str, str]) -> Path:
     return target
 
 
+# The day these tests started on, also when they run past midnight
+FAKE_DATE = f'exec /bin/date "${{1//%F/{DAY}}}"'
+
+
 # ── apex-backup.sh ────────────────────────────────────────────────
 
 FAKE_BACKUP_DOCKER = r'''
@@ -83,8 +87,7 @@ class Backup:
         self.log = tmp / "calls.log"
         self.bin = tmp / "bin"
         for name, text in {"docker": FAKE_BACKUP_DOCKER, "mv": FAKE_MV, "dd": FAKE_DD, "find": FAKE_FIND,
-                           # The day these tests started on: they may run past midnight
-                           "date": f"echo {DAY}", "sleep": ":"}.items():
+                           "date": FAKE_DATE, "sleep": ":"}.items():
             stand_in(self.bin / name, text)
         self.script = copy_script("apex-backup.sh", tmp / "apex-backup.sh",
                                   {"/mnt/f/APEX-backups": str(self.dest)})
@@ -224,14 +227,25 @@ echo "$line" >> "$LOG"
 '''
 DEPLOY_STAND_INS = {
     # The backup holds the database's version at that moment
-    "sudo": NOTE + '[[ "$*" != *"start apex-backup"* ]] || cp "$STATE/database" "$STATE/backup"',
-    "systemctl": NOTE + 'case "$1" in show) echo success ;; *) echo active ;; esac',
-    "npm": NOTE, "curl": NOTE, "sleep": ":",
+    "sudo": NOTE + '[[ "$*" != *"start apex-backup"* ]] || cp "$STATE/database" "$F/' + DUMP + '"',
+    # Like the real one, is-active is content when any one of the units it is asked about runs
+    "systemctl": NOTE + r'''
+[ "$1" != show ] || { echo success; exit; }
+shift; code=3
+for unit in "$@"; do
+  if [[ " $DOWN " == *" $unit "* ]]; then now=activating; else now=active; code=0; fi
+  echo "$now"
+done
+exit $code''',
+    # The API answers after API_TRIES failed tries
+    "curl": NOTE + '[ "$(grep -c "^curl" "$LOG")" -gt "$API_TRIES" ] && echo \'{"status":"ok"}\'',
+    "npm": NOTE, "date": FAKE_DATE, "sleep": ":",
+    "ls": '[ -z "$F_ERROR" ] || { echo "ls: Cannot allocate memory" >&2; exit 2; }; exec /bin/ls "$@"',
+    "find": '[ -z "$F_ERROR" ] || { echo "find: Cannot allocate memory" >&2; exit 1; }; exec /usr/bin/find "$@"',
 }
 FAKE_ALEMBIC = NOTE + r'''
 newest=$(cat src/db/migrations/newest)
 case "$1" in
-  current) now=$(cat "$STATE/database"); [ "$now" = "$newest" ] && echo "$now (head)" || echo "$now" ;;
   upgrade) echo "$newest" > "$STATE/database" ;;
 esac
 '''
@@ -255,6 +269,8 @@ class Deploy:
         self.log = tmp / "calls.log"
         self.bin = tmp / "bin"
         self.state.mkdir()
+        self.f = tmp / "F"
+        self.f.mkdir()
         for name, text in DEPLOY_STAND_INS.items():
             stand_in(self.bin / name, text)
         self.git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git")
@@ -268,19 +284,20 @@ class Deploy:
         stand_in(self.live / ".venv/bin/pip", NOTE)
         stand_in(self.live / ".venv/bin/python", NOTE)
         self.database = "rev1"
-        self.env_copies = tmp / "F" / "env"
+        self.env_copies = self.f / "env"
         script = (FOLDER / "apex-deploy").read_text()
         self.script = copy_script("apex-deploy", tmp / "apex-deploy", {
             next(line for line in script.splitlines() if line.startswith("export PATH=")): "",
             "/home/lazerhal/repos/apex-control": str(self.live),
-            "/mnt/f/APEX-backups": str(tmp / "F")})
+            "/mnt/f/APEX-backups": str(self.f)})
 
-    def env(self, stop_at="") -> dict:
+    def env(self, stop_at="", down="", api_tries=0, f_error="") -> dict:
         who = {f"GIT_{role}_{part}": "t@example.com" for role in ("AUTHOR", "COMMITTER")
                for part in ("NAME", "EMAIL")}
         return {**os.environ, **who, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-                "LOG": str(self.log), "STATE": str(self.state), "STOP_AT": stop_at}
+                "LOG": str(self.log), "STATE": str(self.state), "STOP_AT": stop_at,
+                "F": str(self.f), "DOWN": down, "API_TRIES": str(api_tries), "F_ERROR": f_error}
 
     def git(self, folder: Path, *args) -> str:
         return subprocess.run(["git", *args], cwd=folder, env=self.env(), check=True,
@@ -296,10 +313,10 @@ class Deploy:
         self.git(self.work, "commit", "-q", "-m", "a PR")
         self.git(self.work, "push", "-q", "origin", "main")
 
-    def run(self, stop_at="") -> tuple[subprocess.CompletedProcess, list[str]]:
+    def run(self, stop_at="", **how) -> tuple[subprocess.CompletedProcess, list[str]]:
         """The deploy, and what it asked of the stand-ins."""
         self.log.write_text("")
-        done = subprocess.run(["bash", str(self.script)], env=self.env(stop_at),
+        done = subprocess.run(["bash", str(self.script)], env=self.env(stop_at, **how),
                               capture_output=True, text=True, timeout=60)
         calls = self.log.read_text().splitlines()
         assert {c for c in calls if c.startswith("sudo ")} <= SUDO_ALLOWED
@@ -314,8 +331,9 @@ class Deploy:
         (self.state / "database").write_text(version)
 
     @property
-    def backup(self):
-        return (self.state / "backup").read_text().strip()
+    def backups(self) -> dict[str, str]:
+        """Each dump's name after the day, with the database's version in it."""
+        return {p.name.removeprefix(f"apex-{DAY}"): p.read_text().strip() for p in self.f.glob("apex-*.dump")}
 
     def is_newest(self) -> bool:
         return self.git(self.live, "rev-parse", "HEAD") == self.git(self.work, "rev-parse", "HEAD")
@@ -343,7 +361,7 @@ def test_a_deploy_of_everything(deploy):
     assert "stopped before" not in done.stdout
     assert calls[0] == "sudo /usr/bin/systemctl start apex-backup.service"
     assert after_pull(calls) == AFTER_PULL
-    assert deploy.is_newest() and deploy.database == "rev2" and deploy.backup == "rev1"
+    assert deploy.is_newest() and deploy.database == "rev2" and deploy.backups == {".dump": "rev1"}
     assert len(list(deploy.env_copies.iterdir())) == 1
     assert_up_to_date(deploy)
 
@@ -357,6 +375,13 @@ def test_a_deploy_does_only_what_the_change_needs(deploy, files, steps):
     done, calls = deploy.run()
     assert done.returncode == 0, done.stderr
     assert set(after_pull(calls)) == steps | {"alembic upgrade head", "python -c"}
+
+
+def test_a_file_moved_out_of_a_folder_counts_for_that_folder(deploy):
+    deploy.git(deploy.work, "mv", "src/forge_worker/worker.py", "src/worker.py")
+    deploy.merge({})
+    done, calls = deploy.run()
+    assert done.returncode == 0 and "sudo /usr/bin/systemctl restart apex-forge-worker" in calls
 
 
 @pytest.mark.parametrize("step", AFTER_PULL)
@@ -376,7 +401,8 @@ def test_the_next_run_finishes_a_deploy_that_stopped(deploy, step):
     assert "Already up to date" not in done.stdout
     assert after_pull(calls) == AFTER_PULL
     assert deploy.is_newest() and deploy.database == "rev2"
-    assert deploy.backup == "rev1"  # the day's backup is still the one from before the migration
+    # Each run made a backup, and the one from before the migration is still there
+    assert deploy.backups["-earlier-1.dump"] == "rev1" and len(deploy.backups) == 3
     assert_up_to_date(deploy)
 
 
@@ -389,10 +415,16 @@ def test_a_stop_before_pull_changes_nothing(deploy):
     assert after_pull(calls) == AFTER_PULL
 
 
-def test_a_service_that_does_not_come_up_leaves_the_deploy_unfinished(deploy):
+@pytest.mark.parametrize("how", [
+    {"down": "apex-api"}, {"down": "apex-bot"}, {"down": "apex-dashboard"}, {"down": "apex-forge-worker"},
+    {"api_tries": 99}])
+def test_what_does_not_come_up_leaves_the_deploy_unfinished(deploy, how):
     deploy.merge({"src/main.py": "b"})
-    done, _ = deploy.run(stop_at="systemctl is-active")
-    assert done.returncode != 0 and "STOP: not all of these run" in done.stdout
+    done, _ = deploy.run(**how)
+    assert done.returncode == 1 and "STOP: not everything runs" in done.stdout
+    for unit in ("apex-api", "apex-bot", "apex-dashboard", "apex-forge-worker"):
+        assert f"{unit}: {'activating' if unit == how.get('down') else 'active'}\n" in done.stdout
+    assert ("The API doesn't answer" in done.stdout) == ("api_tries" in how)
     done, calls = deploy.run()
     assert done.returncode == 0, done.stderr
     assert "sudo /usr/bin/systemctl restart apex-api" in calls
@@ -408,19 +440,23 @@ def test_a_newer_pr_after_the_stop_brings_both(deploy):
     assert done.returncode == 0, done.stderr
     assert "sudo /usr/bin/systemctl start apex-backup.service" in calls  # new code, new backup
     assert after_pull(calls) == AFTER_PULL[1:]  # all but pip
-    assert deploy.is_newest() and deploy.database == "rev2" and deploy.backup == "rev1"
+    assert deploy.is_newest() and deploy.database == "rev2"
+    assert deploy.backups == {"-earlier-1.dump": "rev1", ".dump": "rev1"}
     assert_up_to_date(deploy)
 
 
-def test_a_fix_without_a_migration_keeps_the_backup_from_before(deploy):
+@pytest.mark.parametrize("went_back", [False, True])
+def test_a_fix_after_a_stop_keeps_the_backup_from_before(deploy, went_back):
+    before = deploy.git(deploy.live, "rev-parse", "HEAD")
     deploy.merge(EVERYTHING)
     assert deploy.run(stop_at="npm run build")[0].returncode != 0
+    if went_back:  # only the code: the database keeps the migration
+        deploy.git(deploy.live, "switch", "-q", "--detach", before)
     deploy.merge({"src/dashboard/page.tsx": "fixed"})
     done, calls = deploy.run()
     assert done.returncode == 0, done.stderr
-    assert "sudo /usr/bin/systemctl start apex-backup.service" not in calls
     assert after_pull(calls) == AFTER_PULL and deploy.is_newest()
-    assert deploy.database == "rev2" and deploy.backup == "rev1"
+    assert deploy.database == "rev2" and deploy.backups == {"-earlier-1.dump": "rev1", ".dump": "rev2"}
 
 
 def test_a_revert_after_a_stop_restarts_what_ran_the_bad_version(deploy):
@@ -465,6 +501,27 @@ def test_a_damaged_note_runs_every_step(deploy, text):
     assert done.returncode == 0, done.stderr
     assert after_pull(calls) == AFTER_PULL
     assert not note.exists()
+
+
+def test_a_backup_folder_that_cant_be_read_is_not_taken_for_empty(deploy):
+    deploy.merge(EVERYTHING)
+    assert deploy.run(stop_at="npm ci")[0].returncode != 0
+    done, calls = deploy.run(f_error="yes")
+    assert done.returncode == 1 and "STOP: F: can't be read" in done.stdout and calls == []
+    assert deploy.backups == {".dump": "rev1"}
+
+
+def test_an_api_that_starts_slowly_is_waited_for(deploy):
+    deploy.merge({"src/main.py": "b"})
+    done, _ = deploy.run(api_tries=5)
+    assert done.returncode == 0 and '{"status":"ok"}' in done.stdout
+    assert_up_to_date(deploy)
+
+
+def test_old_env_copies_that_cant_be_deleted_only_give_a_warning(deploy):
+    deploy.merge({"src/main.py": "b"})
+    done, _ = deploy.run(f_error="yes")
+    assert done.returncode == 0 and "old .env copies were not deleted" in done.stderr
 
 
 def test_local_changes_still_stop_it(deploy):

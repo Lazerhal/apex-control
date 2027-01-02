@@ -22,12 +22,13 @@ dump as it was. A good second run on a day still replaces the first. It deletes 
 `F:\APEX-backups` itself only: a copy in a folder inside it, such as `keep`, stays until you delete it.
 
 **`apex-deploy`** keeps the version from before in `.git/apex-deploy-unfinished` from just before Pull until
-all four services run again. When it stopped in between, run it again once the cause is fixed. It says that the
+the API answers and all four services run again. When it stopped in between, run it again once the cause is fixed. It says that the
 last deploy stopped, and does every step after Pull again for all that changed since that version, with
 what was merged since. That includes the restarts, so a build that the Forge worker is doing can be cut
-off. When the database already has its changes and nothing new has a migration, it makes no new backup,
-which would replace the one from before those changes. Two deploys with a migration on one day still
-leave only the second one's backup: copy the first to `keep` if you want both.
+off. It makes a new backup too, and first renames that day's earlier one to `apex-DAY-earlier-1.dump` (then
+`-2` and so on), since that may be the only one from before a migration. Those go after 14 days as well. A
+service that you stopped on purpose also counts as not running. Two deploys that both finish on one day
+still leave only the second one's backup: copy the first to `keep` if you want both.
 
 ## Putting a changed script in place
 

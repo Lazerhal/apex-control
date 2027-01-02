@@ -32,7 +32,8 @@ three_tries reads_back || { echo "STOP: the new dump can't be read back; earlier
 # On the same drive a rename replaces the old file in one step. Windows refuses it while a program
 # has the old file open. F: may report an error for a rename that did happen: then the other name is gone
 # and the day's file is the new one
-NEW=$(three_tries stat -c '%s %Y' -- "$PART")
+NEW=$(three_tries stat -c '%s %Y' -- "$PART") \
+  || { echo "STOP: F: can't be read; earlier backups are as they were" >&2; exit 1; }
 put_in_place() {
   mv -fT -- "$PART" "$DUMP" || { [ ! -e "$PART" ] && [ "$(stat -c '%s %Y' -- "$DUMP")" = "$NEW" ]; }
 }
