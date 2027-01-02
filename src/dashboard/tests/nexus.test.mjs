@@ -554,6 +554,11 @@ describe('the scene', () => {
     };
     assert.equal(specks(90_000), 1); // 30 of them: less than one in 600
     assert.equal(specks(70), 30);
+    // Nothing but projects that day, and the small ones come last
+    const many = [project('BIG', { events: 89_989, color: 0 }), ...Array.from({ length: 11 }, (_, i) => project(`P${i}`, { events: 1, color: i + 1 }))];
+    const tints = still(mapOf({ projects: many, numbers: { day: 90_000 } })).scene.specks.geometry.getAttribute('color');
+    assert.equal(tints.count, 600);
+    assert.equal(new Set(Array.from({ length: 600 }, (_, i) => `${tints.getX(i)} ${tints.getY(i)} ${tints.getZ(i)}`)).size, 12);
   });
   test('a dot keeps its place when another comes', () => {
     const offsets = count => still(mapOf({ links: [link('core', 'oracle', 9, 0, { lately: { '': count } })] })).scene.lines.get('core>oracle').dots.map(d => d.offset);

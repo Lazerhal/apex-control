@@ -462,7 +462,8 @@ export class NexusScene {
   // The day's events in the ball, as many of each project's color as it had, and never none
   private setSpecks(map: NexusMap): void {
     const shown = Math.min(MAX_SPECKS, map.numbers.day);
-    const colors = map.projects.flatMap(p => Array<Color>(Math.ceil((p.events * shown) / Math.max(1, map.numbers.day))).fill(new Color(projectColor(p.color))));
+    // The busiest last: rounded up they can come to more than is shown, and then it is the one to give way
+    const colors = [...map.projects].sort((a, b) => a.events - b.events).flatMap(p => Array<Color>(Math.ceil((p.events * shown) / Math.max(1, map.numbers.day))).fill(new Color(projectColor(p.color))));
     this.room(this.specks, shown);
     const [places, tints] = [this.specks.geometry.getAttribute('position'), this.specks.geometry.getAttribute('color')];
     for (let i = 0; i < shown; i++) {
