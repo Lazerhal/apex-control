@@ -38,7 +38,7 @@ version the next time, someone changed it by hand (`git pull`, or going back a v
 may still run the old code. So `apex-deploy` says so, makes a backup, keeps that day's earlier one as
 above, and does every step for what changed since that note. Also when GitHub has nothing newer. With
 nothing to do, it only looks at the database's version. When a database change is waiting there, it makes
-a backup before it does that one too.
+a backup before it does that one too, and then every step, so the services start again on it.
 
 Without that note, every step runs, once. That is so for the first deploy with this script. And it is the
 way to have the next deploy do everything: `rm ~/repos/apex-control/.git/apex-deploy-done`. Do that after

@@ -229,7 +229,7 @@ echo "$line" >> "$LOG"
 DEPLOY_STAND_INS = {
     # The backup holds the database's version at that moment
     "sudo": NOTE + '[[ "$*" != *"start apex-backup"* ]] || cp "$STATE/database" "$F/' + DUMP + '"',
-    # CRASHING gets a new ID (so it was started again) each of the first CRASHES times it is asked for;
+    # CRASHING gets a new ID (so it was started again) each of the first CRASHES times after the first look;
     # ONCE gets one a single time, the fourth time.
     # Like the real one, is-active is content when any one of the units it is asked about runs
     "systemctl": NOTE + r'''
@@ -237,7 +237,7 @@ case "$*" in
   "show apex-backup.service -p Result --value") echo success; exit ;;
   "show $CRASHING -p InvocationID --value")
     asked=$(grep -cxF "systemctl $*" "$LOG")
-    echo "run-$((asked < CRASHES ? asked : CRASHES))"; exit ;;
+    echo "run-$((asked <= CRASHES ? asked : CRASHES + 1))"; exit ;;
   "show $NO_ID -p InvocationID --value") exit 1 ;;
   "show $ONCE -p InvocationID --value")
     [ "$(grep -cxF "systemctl $*" "$LOG")" -lt 4 ] && echo run-1 || echo run-2; exit ;;
@@ -479,7 +479,7 @@ def test_a_service_that_keeps_restarting_is_noticed(deploy, unit):
     assert_up_to_date(deploy)
 
 
-@pytest.mark.parametrize("crashes, seconds", [(1, 20), (2, 40), (3, 60)])
+@pytest.mark.parametrize("crashes, seconds", [(0, 20), (1, 40), (2, 60)])
 def test_a_service_that_settles_is_fine(deploy, crashes, seconds):
     """As when Austin crashed once or twice before the API answered. A healthy deploy waits 20 seconds."""
     deploy.merge({"src/main.py": "b"})
@@ -492,7 +492,7 @@ def test_a_service_that_settles_is_fine(deploy, crashes, seconds):
 def test_a_service_that_starts_to_crash_later_is_noticed(deploy):
     """The dashboard gets through 40 seconds, and restarts while Austin is still being watched."""
     deploy.merge({"src/main.py": "b"})
-    done, _ = deploy.run(crashing="apex-bot", crashes=3, once="apex-dashboard")
+    done, _ = deploy.run(crashing="apex-bot", crashes=2, once="apex-dashboard")
     assert done.returncode == 1 and "STOP: not everything runs" in done.stdout
     assert "apex-dashboard: active, but it restarted in the last 20 seconds\n" in done.stdout
     assert "apex-bot: active\n" in done.stdout
@@ -622,16 +622,19 @@ def test_the_first_run_does_every_step_once(deploy, newer_pr):
 
 
 def test_an_older_database_under_the_same_code_gets_a_backup_first(deploy):
-    """As after a backup was restored. The services already run this code."""
+    """As after a backup was restored. The services run this code, but start again on the changed database,
+    also when the first try stops before that."""
     deploy.merge(EVERYTHING)
     assert deploy.run()[0].returncode == 0
     deploy.database = "rev1"
-    done, calls = deploy.run()
-    assert done.returncode == 0, done.stderr
+    done, calls = deploy.run(api_tries=99)
+    assert done.returncode == 1
     assert "the database isn't" in done.stdout
     assert calls[:2] == ["alembic current", "sudo /usr/bin/systemctl start apex-backup.service"]
-    assert after_pull(calls) == ["alembic upgrade head", "python -c"]
+    assert after_pull(calls) == AFTER_PULL
     assert deploy.database == "rev2" and deploy.backups == {"-earlier-1.dump": "rev1", ".dump": "rev1"}
+    done, calls = deploy.run()
+    assert done.returncode == 0 and after_pull(calls) == AFTER_PULL
     assert_up_to_date(deploy)
 
 

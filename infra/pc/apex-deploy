@@ -36,7 +36,8 @@ elif git diff --quiet HEAD "$TARGET"; then
     echo "Already up to date."
     exit 0
   fi
-  FROM=$HERE
+  # Every step, because the services that run have to start again on the changed database
+  FROM=""
   echo "The code is up to date, but the database isn't. Changing it now, after a backup."
 else
   FROM=$HERE KEEP_EARLIER=no
