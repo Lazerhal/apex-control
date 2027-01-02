@@ -372,9 +372,20 @@ async def test_apex_itself_is_live_once_its_folder_has_the_change(client, db, sh
     assert await only(client, "state", "now") == ("live", "Live: it is in the version that runs on this PC.")
     # A deploy under way: what it brings isn't live yet, what was there before still is
     note, live = tmp_path / "live" / ".git" / "apex-deploy-unfinished", tmp_path / "live"
-    for version, state in (("HEAD~1", "waiting"), ("HEAD", "live"), (None, "merged")):
-        note.write_text(git(live, "rev-parse", version) + "\n" if version else "damaged")
-        assert await only(client, "state") == (state,)
+    old, new = git(live, "rev-parse", "HEAD~1"), git(live, "rev-parse", "HEAD")
+    for versions, state in ((f"{old} {old} {new}", "waiting"), (f"{old} {new} {new}", "waiting"),
+                            (f"{new} {new} {new}", "live"), (f"unknown {old} {new}", "waiting"),
+                            (f"unknown {new} {new}", "merged"), ("damaged", "merged"), ("", "merged"),
+                            (old, "waiting"), (new, "live")):  # the last two as an older apex-deploy notes them
+        note.write_text(versions + "\n")
+        assert await only(client, "state") == (state,), versions
+    note.unlink()
+    # No deploy under way: what the last one left runs, also when more was pulled by hand
+    done = live / ".git" / "apex-deploy-done"
+    for version, state in ((new, "live"), (old, "yours"), ("damaged", "merged")):
+        done.write_text(version + "\n")
+        assert await only(client, "state") == (state,), version
+    done.write_text(new + "\n")
     # Git that doesn't say whether one is under way is no deploy under way
     async def half(folder, *arguments, timeout):
         if "--git-path" in arguments:

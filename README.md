@@ -883,10 +883,11 @@ What it can say about the last two stages is what APEX can see:
 - **Review:** whether the pull request is still open and how GitHub's checks stood at the GitHub ingestor's
   last read, up to 30 minutes ago. What Grok, CodeRabbit or Greptile said is only on the pull request.
 - **Live:** whether the pull request is in the version that runs. For APEX that is the commit in its own
-  folder, which `apex-deploy` updates: until then the card says it isn't deployed yet. For a project on
-  Railway or Render it is the commit the service names, looked up in the project's checkout (`local_path`).
-  Where that can't be read, or the merges keep no pull request number, the card says "Merged" and that APEX
-  can't tell, and a service whose last read failed or is old is never called live. A failed deploy counts against a job only if it had the job's pull request, and one that GitHub's
+  folder and in what the last finished `apex-deploy` left: until then the card says it isn't deployed yet.
+  For a project on Railway or Render it is the commit the service names, looked up in the project's
+  checkout (`local_path`). Where that can't be read, or the merges keep no pull request number, the card
+  says "Merged" and that APEX can't tell, and a service whose last read failed or is old is never called
+  live. A failed deploy counts against a job only if it had the job's pull request, and one that GitHub's
   Revert button took back is no longer called live.
 
 The page looks again when the event stream brings something about a job, and once a minute besides. During a

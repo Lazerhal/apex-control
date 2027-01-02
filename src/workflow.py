@@ -226,19 +226,19 @@ def _checkout(project: Project) -> Path | None:
         return None
 
 
-async def _left_from(repos: Repos, folder: Path) -> str | None:
-    """While a deploy is at work, or stopped halfway: the version from before it, which
-    infra/pc/apex-deploy notes until all is done. Empty: it can't be told."""
-    path = (await repos.ask(folder, "rev-parse", "--git-path", "apex-deploy-unfinished") or "").strip()
+async def _noted(repos: Repos, folder: Path, name: str) -> list[str] | None:
+    """The versions in a note that infra/pc/apex-deploy keeps in .git. Empty for one that can't be told.
+    None: there is no such note."""
+    path = (await repos.ask(folder, "rev-parse", "--git-path", name) or "").strip()
     if not path:
-        return ""
+        return [""]
     try:
-        found = (folder / path).read_text(errors="replace").strip()
+        noted = (folder / path).read_text(errors="replace").split()
     except FileNotFoundError:
         return None
     except OSError:
-        return ""
-    return found if re.fullmatch(r"[0-9a-f]{40}", found) else ""
+        return [""]
+    return [one if re.fullmatch(r"[0-9a-f]{40}", one) else "" for one in noted or [""]]
 
 
 def is_apex(project: Project) -> bool:
@@ -258,12 +258,21 @@ async def _merged(cr: ChangeRequest, project: Project, known: "Known") -> tuple[
             return back
         if there == OUT:
             return YOURS, f"Merged, not deployed yet. “deploy {project.key}” puts it live."
-        before = await _left_from(repos, ROOT)
-        was = IN if before is None else await _look_up(repos, ROOT, before, cr, project) if before else None
-        if was is None:
+        # While a deploy is at work, or stopped halfway, the services may run any version in its note, of which
+        # the last is the one that it brings (an older apex-deploy notes only the one from before). Otherwise
+        # they run what the last deploy left, whatever was pulled by hand since
+        under_way = await _noted(repos, ROOT, "apex-deploy-unfinished")
+        if under_way is not None:
+            may_run = under_way[:-1] or under_way
+        else:
+            may_run = await _noted(repos, ROOT, "apex-deploy-done") or []
+        had = {await _look_up(repos, ROOT, one, cr, project) if one else None for one in may_run}
+        if had - {IN, None}:
+            if under_way is not None:
+                return WAITING, "Merged. The deploy that brings it isn’t finished."
+            return YOURS, f"Merged and in APEX’s folder, but not deployed. “deploy {project.key}” puts it live."
+        if None in had:
             return MERGED, "Merged. APEX can’t tell whether it is deployed."
-        if was != IN:
-            return WAITING, "Merged. The deploy that brings it isn’t finished."
         return LIVE, "Live: it is in the version that runs on this PC."
     if not hosts:
         return MERGED, "Merged. APEX has no record of this project’s deploys."
@@ -462,7 +471,8 @@ async def build(db: AsyncSession) -> dict:
     # A game, or a PC that is shutting down: where the map draws nothing, this page moves nothing and asks rarely
     pace = nexus.pace(hold, 0, None, None)
     return {
-        "days": DAYS, "cut": cut, "paused": known.paused, "rest": pace.why if pace.level == "off" else None, "backlog": backlog,
+        "days": DAYS, "cut": cut, "paused": known.paused, "rest": pace.why if pace.level == "off" else None,
+        "backlog": backlog,
         "other_approvals": await _others_waiting(db, {job.request for job in jobs if job.request}, now),
         "stages": [vars(stage) for stage in STAGES], "jobs": [vars(job) for job in jobs],
     }
