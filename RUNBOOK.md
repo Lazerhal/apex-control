@@ -230,7 +230,7 @@ the day, so another deploy or backup that day overwrites it. In the list, take t
 ```sh
 ls -lt --time-style='+%b %d %H:%M' /mnt/f/APEX-backups/apex-*.dump | head -14
 export GOOD=/mnt/f/APEX-backups/apex-put-the-day-here.dump
-mkdir -p /mnt/f/APEX-backups/keep && cp -n "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M%S).dump && echo KEPT
+mkdir -p /mnt/f/APEX-backups/keep && cp "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M%S).dump && echo KEPT
 ```
 
 **The deploy itself stopped with an error?** Leave it, don't restart anything, and give Claude the last
@@ -323,8 +323,9 @@ Take these in order, and stop at the first that works:
    Then go back with the steps for the PC above. They also start the supervisor again.
 
 3. **The migration damaged what was there.** Restore the kept backup
-   ([the database](#the-database)), with the older version in place. Everything since the deploy is
-   lost.
+   ([the database](#the-database)), with the older version in place. In its step 1, set `DUMP` to the
+   `before-deploy-` file in `/mnt/f/APEX-backups/keep`, not to the day's own file: a later backup that day
+   has overwritten that one. Everything since the deploy is lost.
 
 ### A bad .env
 
@@ -567,7 +568,7 @@ the first two lines keep a copy of today's, if there is one:
 
 ```sh
 cd /mnt/f/APEX-backups && mkdir -p keep && TODAY=$(date +%F) \
-  && { test ! -s apex-$TODAY.dump || cp apex-$TODAY.dump keep/before-backup-$TODAY-$(date +%H%M).dump; } \
+  && { test ! -s apex-$TODAY.dump || cp apex-$TODAY.dump keep/before-backup-$TODAY-$(date +%H%M%S).dump; } \
   && sudo systemctl start apex-backup && sudo systemctl start apex-backup-offsite && echo BOTH RAN
 ```
 
@@ -611,11 +612,12 @@ mkdir -p ~/restore && chmod 700 ~/restore && sudo rclone --config /etc/apex-back
 
 ```sh
 sudo rclone --config /etc/apex-backup/rclone.conf lsf apex-offsite:
-mkdir -p ~/restore && chmod 700 ~/restore && sudo rclone --config /etc/apex-backup/rclone.conf copy apex-offsite:put-the-day-here ~/restore && sudo chown -R "$USER": ~/restore
-cd ~/restore && sha256sum -c SHA256SUMS
+test -z "$(ls -A ~/restore 2>/dev/null)" && mkdir -p ~/restore && chmod 700 ~/restore && sudo rclone --config /etc/apex-backup/rclone.conf copy apex-offsite:put-the-day-here ~/restore && sudo chown -R "$USER": ~/restore \
+  && cd ~/restore && sha256sum -c SHA256SUMS && echo ALL GOOD
 ```
 
-Every line has to end in `OK`. `~/restore` then holds keys and passwords, so delete
+It has to end with `ALL GOOD`. When nothing at all happens, `~/restore` still holds files from an earlier
+time: move them away or delete them first, or you could restore the wrong day. `~/restore` then holds keys and passwords, so delete
 it when you are done (**warning:** this deletes the folder): `rm -rf ~/restore`.
 
 ### The database
@@ -640,8 +642,11 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 
    ```sh
    export DUMP=/mnt/f/APEX-backups/apex-put-the-day-here.dump
-   mkdir -p /mnt/f/APEX-backups/keep && cp -n "$DUMP" /mnt/f/APEX-backups/keep/restored-$(date +%F-%H%M%S).dump && echo KEPT
+   KEEP=/mnt/f/APEX-backups/keep/restored-$(date +%F-%H%M%S).dump
+   mkdir -p /mnt/f/APEX-backups/keep && cp "$DUMP" "$KEEP" && export DUMP="$KEEP" && echo KEPT
    ```
+
+   With `KEPT`, the next steps use that copy. In a new window, set `DUMP` to it.
 
    **A dump from Google Drive** is in `~/restore` and needs no copy. Instead of the second block:
 
@@ -653,7 +658,7 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 
    ```sh
    sudo systemctl stop apex-supervisor.timer apex-supervisor.service && sudo systemctl stop apex-bot apex-forge-worker apex-api
-   mkdir -p /mnt/f/APEX-backups/keep && docker exec "$DB" sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > /mnt/f/APEX-backups/keep/before-restore-$(date +%F-%H%M).dump && echo SAVED; ls -lh /mnt/f/APEX-backups/keep
+   mkdir -p /mnt/f/APEX-backups/keep && docker exec "$DB" sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > /mnt/f/APEX-backups/keep/before-restore-$(date +%F-%H%M%S).dump && echo SAVED; ls -lh /mnt/f/APEX-backups/keep
    ```
 
    Without `SAVED`, that new file is empty or cut off, and **no backup**. Is the database itself broken?
@@ -726,7 +731,7 @@ no build runs.
 which the next restore has to delete. The first block saves it in a file. Go on once it says `SAVED`:
 
 ```sh
-mkdir -p /mnt/f/APEX-backups/keep && docker exec "$DB" sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > /mnt/f/APEX-backups/keep/since-restore-$(date +%F-%H%M).dump && echo SAVED
+mkdir -p /mnt/f/APEX-backups/keep && docker exec "$DB" sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > /mnt/f/APEX-backups/keep/since-restore-$(date +%F-%H%M%S).dump && echo SAVED
 ```
 
 ```sh
@@ -815,10 +820,19 @@ In this order, with Claude.
 4. Coolify, then start APEX's database in it. If its container has another name now, run
    `export APEX_DB_CONTAINER=` with that name first. Then [the database](#the-database), step 1
    with the dump from Google Drive, then steps 3 to 5.
-5. APEX's scripts and services: copy them from `infra/pc/` to where [its README](infra/pc/README.md) says,
-   and change what is different on this PC. Write the heartbeat's script and the sudo rules again (the same
-   README says what they do). After `sudo systemctl daemon-reload`, do step 6 of the database, then
-   `sudo systemctl enable --now` for the services and timers.
+5. APEX's scripts and services, in this order:
+   - Copy those in `infra/pc/` to where [its README](infra/pc/README.md) says, and change what is different
+     on this PC. Write the heartbeat's script and the sudo rules again (the same README says what they do).
+   - Install the ones that live elsewhere: the [supervisor](README.md#supervisor), with
+     [Sentinel](README.md#sentinel-restarts); the [Forge worker](README.md#forge-worker), without starting it;
+     [Ollama's socket](infra/litellm/README.md); and the
+     [off-site backup](infra/backup/README.md#setup-once-at-the-pc-in-wsl), without its step 3, which makes
+     a new key. The old backups need the key from Bitwarden.
+   - `sudo systemctl daemon-reload`, then step 6 of the database.
+   - `sudo systemctl enable apex-api apex-bot`, and `sudo systemctl enable --now` for `apex-dashboard`,
+     `apex-forge`, `apex-rc`, `apex-backup.timer` and `apex-heartbeat.timer`.
+   - Step 7 of the database: first cancel what was already finished. Only then
+     `sudo systemctl enable --now apex-forge-worker`.
 6. The stacks in `infra/`: LiteLLM first, then Langfuse, Hermes, SearXNG, Listmonk, Plausible, the site
    and the monitoring. Each README has its setup.
 7. The tunnel ([a new token](README.md#rotating-the-cloudflare-tunnel-token)). Its addresses are kept at
