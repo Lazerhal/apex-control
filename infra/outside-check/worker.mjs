@@ -41,15 +41,16 @@ async function telegram(env, method, body) {
 }
 
 // Error 1033 in an answer of 530 is Cloudflare's own, when the tunnel isn't connected. With another
-// 1xxx error (a DNS record gone, say) it says nothing about the tunnel. Any other answer came through it.
+// 1xxx error (a DNS record gone, say) it says nothing about the tunnel. Only the page's own words show
+// that an answer came through it: Cloudflare can send a challenge, a redirect or an error page itself.
 async function lookAtPage(env, now) {
   try {
     const url = new URL(env.PUBLIC_PAGE);
     url.searchParams.set("outside-check", String(now)); // never a stored copy
     const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(WAIT) });
     if (response.status !== 530) {
-      await response.body?.cancel();
-      return "up";
+      const copy = !["", "DYNAMIC", "MISS", "BYPASS", "EXPIRED"].includes(response.headers.get("cf-cache-status") ?? "");
+      return !copy && (await response.text()).includes(env.PUBLIC_PAGE_SAYS) ? "up" : null;
     }
     const text = await response.text();
     return !text.includes("1033") && /error\s*(code)?\s*:?\s*1\d{3}/i.test(text) ? null : "down";
@@ -93,16 +94,16 @@ export class Watch {
     const now = Date.now();
     const before = await this.storage.get("watch");
     const known = await this.storage.get("signal");
-    const page = shouldLook(known, now) ? await lookAtPage(this.env, now) : null;
+    const page = shouldLook(known, now) ? await lookAtPage(this.env, now) : undefined;
     // Read again: a signal may have come in while the page took its time
     const signal = await this.storage.get("signal");
-    const { text, told, untold } = round(signal, before, page, Date.now(), this.env.TIME_ZONE);
+    const { text, soft, told, untold } = round(signal, before, page, Date.now(), this.env.TIME_ZONE);
     let bot = before?.bot ?? {};
     let sent = true;
     if (text) {
       const problem = await telegram(this.env, "sendMessage", {
         text,
-        disable_notification: isQuiet(now, this.env.TIME_ZONE,
+        disable_notification: soft || isQuiet(now, this.env.TIME_ZONE,
           Number(this.env.QUIET_FROM), Number(this.env.QUIET_UNTIL)),
       });
       sent = problem === null;

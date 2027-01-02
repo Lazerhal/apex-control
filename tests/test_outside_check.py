@@ -234,6 +234,15 @@ def test_what_cant_be_seen_is_not_over(pc, austin):
     assert len(austin.sent) == 2
 
 
+def test_a_trouble_seen_once_doesnt_grow_old_while_the_check_is_away(pc, austin):
+    now = time.time()
+    outside_check.follow(["telegram"], now)
+    for i in range(1, 15):
+        outside_check.follow(["unreachable"], now + i * 300)
+    assert len(austin.sent) == 1
+    assert "doesn't answer" in austin.sent[0] and "can't reach Telegram" not in austin.sent[0]
+
+
 def test_an_unknown_trouble_or_a_broken_state_is_no_crash(pc, check, austin):
     check.answer = {"trouble": ["something-new", 5]}
     outside_check.STATE.write_text('{"since": 5}')
@@ -365,7 +374,7 @@ def workshop(pc, check, tmp_path, monkeypatch):
         assert token == NEW_TOKEN
         if method == "getMe":
             return shop.statuses.get("getMe", 200), {"username": "apex_watch_bot"}
-        return (200 if shop.started else 403), {}
+        return shop.statuses.get(method, 200 if shop.started else 403), {}
 
     def press_start(prompt):
         shop.entered.append(prompt)
@@ -409,7 +418,10 @@ def test_the_first_setup(workshop, pc, check, capfd):
 def test_a_second_setup_keeps_the_token_and_the_key(workshop, pc):
     workshop.typed = [""]
     assert outside_check.main(["setup", "--device"]) == 0
-    assert [call["args"][0] for call in workshop.calls()] == ["login", "deploy", "logout"]
+    assert [call["args"][0] for call in workshop.calls()] == ["login", "deploy", "secret", "logout"]
+    # A changed chat in .env reaches the check too
+    assert json.loads(workshop.calls()[2]["secrets"]) == {
+        "CHAT_ID": str(get_settings().telegram_owner_chat_id), "SIGNAL_KEY": "the-key"}
     assert "--device" in workshop.calls()[0]["args"]
     assert json.loads(outside_check.CONFIG.read_text())["key"] == "the-key"
 
@@ -424,6 +436,14 @@ def test_austins_token_and_nonsense_are_turned_down(workshop, pc, capsys, monkey
     shown = capsys.readouterr().out
     assert "That is Austin's token" in shown and austins not in shown
     assert austins not in workshop.log.read_text()
+
+
+@pytest.mark.parametrize("status,says", [(0, "can't be reached"), (429, "answered 429"), (500, "answered 500")])
+def test_only_a_bot_that_wasnt_started_asks_for_start(workshop, pc, status, says, capsys):
+    workshop.statuses["sendChatAction"] = status
+    assert outside_check.main(["setup"]) == 1
+    assert says in capsys.readouterr().out
+    assert workshop.entered == [] and workshop.calls() == []
 
 
 @pytest.mark.parametrize("fails", ["login", "deploy", "secret"])
@@ -495,7 +515,8 @@ def test_the_units_send_a_signal_every_five_minutes():
 def test_the_public_files_hold_no_address_key_or_token():
     config = re.sub(r"^\s*//.*$", "", (FOLDER / "wrangler.jsonc").read_text(), flags=re.MULTILINE)
     config = json.loads(config)
-    assert set(config["vars"]) == {"PUBLIC_PAGE", "TIME_ZONE", "QUIET_FROM", "QUIET_UNTIL"}
+    assert set(config["vars"]) == {"PUBLIC_PAGE", "PUBLIC_PAGE_SAYS", "TIME_ZONE", "QUIET_FROM", "QUIET_UNTIL"}
+    assert config["vars"]["PUBLIC_PAGE_SAYS"] in Path("infra/site/public/index.html").read_text()
     assert config["triggers"]["crons"] == ["*/5 * * * *"]  # one of the free plan's five
     assert config["workers_dev"] is True and config["preview_urls"] is False
     for path in FOLDER.iterdir():

@@ -11,7 +11,7 @@ minutes of silence it sends him a Telegram message from a bot of its own. The si
 - this boot's random ID, so the check can tell a restart from a shutdown that was called off;
 - whether the supervisor (src/supervisor.py) is late, since nothing on the PC watches that one;
 - before a shutdown Hunter asked for (/shutdown, the Machine page), that it is planned: the check
-  then stays quiet until the PC is back.
+  then stays quiet for a day, in case the shutdown was called off and the PC failed right after.
 
 The two watch each other. The check answers each signal with what is wrong with itself: its
 schedule stopped, or Telegram refuses its bot. When that, or no answer at all, lasts an hour while
@@ -62,6 +62,8 @@ TROUBLE = {
              "(infra/outside-check/README.md)",
     "chat": "The outside check can't message you: open its bot in Telegram and press Start",
     "telegram": "The outside check can't reach Telegram",
+    "page": "The outside check can't read your public page, so it can't tell when the tunnel is down. Does "
+            "the page open, and show the words in infra/outside-check/wrangler.jsonc?",
     "refused": "The outside check refuses APEX's signal, so it may say that APEX is silent. Run its setup "
                "again (infra/outside-check/README.md)",
     "unreachable": "The outside check on Cloudflare doesn't answer, so nothing would tell you that the PC is off",
@@ -212,7 +214,9 @@ def follow(troubles: list[str], now: float | None = None) -> None:
         state["since"] = {code: at for code, at in state["since"].items() if code in known}
     since = {code: state["since"].get(code, now) for code in troubles}
     if any(code in BLIND for code in troubles):
-        since = {**{code: at for code, at in state["since"].items() if code not in BLIND}, **since}
+        # Told already: not over. Not told yet: nobody knows whether it lasts, so it starts anew
+        since = {**{code: at for code, at in state["since"].items() if code in known and code not in BLIND},
+                 **since}
     problems = {code: TROUBLE[code] for code in since if code in known or now - since[code] >= TELL_AFTER}
     if problems or known:
         # All of APEX's code loads here: only when there is something to compare
@@ -328,8 +332,15 @@ def ask_token(austin: str, chat: str, keep: bool) -> str | None:
             print("Telegram doesn't know that token. Copy it from BotFather again.")
             continue
         break
-    while telegram(token, "sendChatAction", chat_id=chat, action="typing")[0] != 200:
+    asked = False
+    while (status := telegram(token, "sendChatAction", chat_id=chat, action="typing")[0]) != 200:
+        if status not in (400, 403):
+            raise SetupStopped("Telegram can't be reached. Try again later." if status == 0
+                               else f"Telegram answered {status}. Try again later.")
+        if asked:
+            print("The bot still can't write to you. Is TELEGRAM_OWNER_CHAT_ID in .env your own chat?")
         input(f"Now open https://t.me/{bot.get('username')} in Telegram, press Start, and then Enter here: ")
+        asked = True
     return token
 
 
@@ -386,9 +397,8 @@ def setup(device: bool = False) -> int:
                   "workers.dev address: any name will do, and only APEX uses it.")
             run(wrangler, "deploy")
             address = deployed_address(output)
-            if token:
-                run(wrangler, "secret", "bulk", stdin=json.dumps(
-                    {"BOT_TOKEN": token, "CHAT_ID": chat, "SIGNAL_KEY": key}))
+            run(wrangler, "secret", "bulk", stdin=json.dumps(
+                {"CHAT_ID": chat, "SIGNAL_KEY": key, **({"BOT_TOKEN": token} if token else {})}))
         finally:
             subprocess.run([wrangler, "logout"], cwd=FOLDER, env=env, stdin=subprocess.DEVNULL)
 

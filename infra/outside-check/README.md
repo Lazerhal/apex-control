@@ -13,7 +13,7 @@ a bot of its own.
 | It is over | One message, with how long it lasted |
 | It lasts | The same again once a day |
 | A deploy, a restart or an internet drop of less than 15 minutes | Nothing |
-| `/shutdown`, or Shut down on the Machine page | Nothing until the PC is back. Windows' own Shut down isn't announced, so that gets a message |
+| `/shutdown`, or Shut down on the Machine page | Nothing for a day, then one message without a sound: a shutdown that was called off, and a PC that failed right after, look the same from outside. Windows' own Shut down isn't announced, so that gets a message |
 | `/reboot` | Nothing if APEX is back within 15 minutes. It starts after you sign in to Windows |
 | The safe shutdown by the UPS | A message: Austin's own may not have made it out of the house |
 
@@ -58,7 +58,8 @@ sudo systemctl start apex-signal.timer && sudo systemctl start apex-signal.servi
 ## Who checks the check
 
 The PC does. The check answers every signal with what is wrong with itself: its schedule has stopped,
-or Telegram refuses its bot (it tries that once a day, without a message). When that, or no answer at
+Telegram refuses its bot (it tries that once a day, without a message), or it can't read the public
+page that shows whether the tunnel works. When that, or no answer at
 all, lasts an hour while the internet works, Austin tells you. If Cloudflare or Telegram is down at the
 very moment the PC goes off, you hear nothing until they are back.
 
@@ -89,7 +90,8 @@ goes out of the house, and doesn't ask the API: it says that the PC and its supe
 ## Changing it
 
 - **The quiet hours, the time zone or the page that stands for the tunnel:** `vars` in `wrangler.jsonc`.
-  That page must not be behind Cloudflare Access, where Cloudflare itself answers, tunnel or not.
+  That page must not be behind Cloudflare Access, where Cloudflare itself answers, tunnel or not. Change
+  `PUBLIC_PAGE_SAYS` with it, and when those words leave the page: an answer without them doesn't count.
 - **After a change here,** run the setup again and press Enter at the token. The address and the key stay.
 - **A newer Wrangler:** change the version in `package.json`, run `npm install --package-lock-only
   --ignore-scripts` here, then the setup.

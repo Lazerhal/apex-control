@@ -17,7 +17,8 @@ class World {
     this.typing = 0;
     this.telegram = 200;
     this.page = 200;
-    this.says = "error code: 1033";
+    this.says = null; // the page's own words, or Cloudflare's error
+    this.cached = null;
     this.looks = 0;
     const storage = {
       get: async (name) => structuredClone(this.stored.get(name)),
@@ -25,6 +26,7 @@ class World {
     };
     this.env = {
       BOT_TOKEN: "1:secret", CHAT_ID: "42", SIGNAL_KEY: KEY, PUBLIC_PAGE: "https://page.example/",
+      PUBLIC_PAGE_SAYS: "page of ours",
       TIME_ZONE: ZONE, QUIET_FROM: "22", QUIET_UNTIL: "7",
     };
     const object = new Watch({ storage }, this.env);
@@ -36,7 +38,8 @@ class World {
       if (String(url).startsWith("https://page.example/")) {
         this.looks += 1;
         if (this.page === null) throw new Error("no answer");
-        return new Response(this.says, { status: this.page });
+        return new Response(this.says ?? (this.page === 530 ? "error code: 1033" : "<h1>A page of ours</h1>"), {
+          status: this.page, headers: this.cached ? { "cf-cache-status": this.cached } : {} });
       }
       assert.ok(String(url).startsWith("https://api.telegram.org/bot1:secret/"));
       if (this.telegram === null) throw new Error("no answer");
@@ -124,16 +127,38 @@ test("a long silence is told again once a day", async () => {
   assert.match(texts[1], /^⏳ Still no sign of life from APEX, since Jan 5, 12:09 PM\.$/);
 });
 
-test("a planned shutdown stays quiet until the PC is back, and so does its return", async () => {
+test("a planned shutdown stays quiet for a day, and so does a return before that", async () => {
   await world.pass(10);
   await world.signal({ shutdown_in: 60 });
   await world.signal(); // the timer's own signal during the notice
-  await world.pass(3 * 24 * 60, null);
+  await world.pass(23 * 60, null);
   assert.deepEqual(world.texts(), []);
   await world.pass(10, { boot: "two" });
   assert.deepEqual(world.texts(), []);
   await world.pass(20, null); // and from then on silence counts again
   assert.match(world.texts()[0], /^🔴/);
+});
+
+test("a day after a planned shutdown comes one message, without a sound", async () => {
+  await world.pass(10);
+  await world.signal({ shutdown_in: 60 });
+  await world.pass(24 * 60, null);
+  assert.equal(world.sent[0].disable_notification, true); // it is noon
+  assert.match(world.texts()[0], /^⚪ The PC has been off since Jan 5, 12:10 PM, after the shutdown you asked for\./);
+  await world.pass(5 * 24 * 60, null);
+  assert.deepEqual(world.texts(), []);
+  await world.pass(5, { boot: "two" });
+  assert.deepEqual(world.texts(), ["✅ APEX is back. It was off for 6 d 0 h, since Jan 5, 12:10 PM."]);
+  await world.pass(20, null);
+  assert.match(world.texts()[0], /^🔴/);
+});
+
+test("a failure right after a shutdown that was called off is told within a day", async () => {
+  await world.pass(10);
+  await world.signal({ shutdown_in: 600 });
+  await world.pass(5); // still up, and then the internet goes before the notice would have ended
+  await world.pass(24 * 60 + 5, null);
+  assert.match(world.texts()[0], /may have failed instead/);
 });
 
 test("a shutdown that was called off doesn't keep the check quiet", async () => {
@@ -181,7 +206,12 @@ test("the tunnel counts as down after three looks in a row", async () => {
   world.page = null; // no answer at all says nothing either way
   await world.pass(30);
   assert.deepEqual(world.texts(), []);
-  world.page = 502; // the program behind the page is down, and the tunnel works
+  world.page = 502; // an error page can be Cloudflare's own
+  world.says = "Bad gateway";
+  await world.pass(10);
+  assert.deepEqual(world.texts(), []);
+  world.page = 200;
+  world.says = null;
   await world.pass(5);
   assert.match(world.texts()[0], /^✅ The Cloudflare tunnel is back/);
 });
@@ -195,6 +225,39 @@ test("another error of Cloudflare's own says nothing about the tunnel", async ()
   world.says = "";
   await world.pass(15);
   assert.match(world.texts()[0], /tunnel is down/);
+});
+
+test("an answer Cloudflare gives itself never hides that the tunnel is down", async () => {
+  await world.pass(10);
+  for (const [page, says, cached] of [[403, "Just a moment...", null], [301, "", null], [200, "A parked page", null],
+    [200, null, "HIT"], [200, null, "STALE"]]) {
+    Object.assign(world, { page: 530, says: null, cached: null });
+    await world.pass(15);
+    assert.match(world.texts()[0], /tunnel is down/);
+    Object.assign(world, { page, says, cached });
+    await world.pass(10);
+    assert.deepEqual(world.texts(), [], `${page} ${says} ${cached}`);
+    Object.assign(world, { page: 200, says: null, cached: null });
+    await world.pass(5);
+    assert.match(world.texts()[0], /tunnel is back/);
+  }
+});
+
+test("the PC hears when the public page can't be read for half an hour", async () => {
+  await world.pass(10);
+  world.page = 403;
+  world.says = "Just a moment...";
+  await world.pass(30);
+  assert.deepEqual(await world.signal(), []);
+  await world.pass(5);
+  assert.deepEqual(await world.signal(), ["page"]);
+  await world.pass(30, null); // off meanwhile: counted anew
+  await world.pass(5, { boot: "two" });
+  assert.deepEqual(await world.signal(), []);
+  world.page = 200;
+  world.says = null;
+  await world.pass(5);
+  assert.deepEqual(await world.signal(), []);
 });
 
 test("a restart doesn't make a stopped supervisor look well again", async () => {

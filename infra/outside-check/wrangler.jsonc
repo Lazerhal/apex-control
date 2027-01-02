@@ -14,6 +14,8 @@
     // A page that goes through the tunnel with no sign-in before it. Behind Cloudflare Access,
     // Cloudflare itself answers, also when the tunnel is down
     "PUBLIC_PAGE": "https://lazerhal.dev/",
+    // Words on that page: an answer without them is Cloudflare's own and says nothing of the tunnel
+    "PUBLIC_PAGE_SAYS": "Autonomous Project Execution and Control",
     "TIME_ZONE": "America/Chicago",
     // Messages arrive without a sound from the first hour until the second
     "QUIET_FROM": "22",

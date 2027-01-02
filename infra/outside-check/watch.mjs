@@ -9,6 +9,10 @@ const SUPERVISOR_LATE_FOR = 30 * MINUTE; // on top of what the PC itself calls l
 const TUNNEL_TRIES = 3; // rounds in a row, 5 minutes apart
 const CRON_LATE = 20 * MINUTE; // Cloudflare may take 15 to start a new schedule
 const BOT_CHECK_EVERY = DAY;
+const PAGE_UNREAD_FOR = 30 * MINUTE;
+// After a planned shutdown, one quiet message. A shutdown that was called off looks the same when
+// the PC fails before its next signal, so the quiet must not last for good
+export const OFF_TOLD_AFTER = DAY;
 
 // A planned shutdown's notice (up to 10 minutes) ends before this is added
 const SHUTDOWN_TAKES = 2 * MINUTE;
@@ -52,6 +56,7 @@ export function trouble(signal, watch, now) {
   const found = [];
   if (now - Math.max(watch?.ran ?? 0, signal.first) > CRON_LATE) found.push("schedule");
   if (watch?.bot?.trouble) found.push(watch.bot.trouble);
+  if (watch?.pageUnread && watch.ran - watch.pageUnread >= PAGE_UNREAD_FOR) found.push("page");
   return found;
 }
 
@@ -79,6 +84,8 @@ const STARTS = {
   silent: (when) => `🔴 No sign of life from APEX since ${when}.\n`
     + "The PC is off, frozen or waiting for you to sign in to Windows, or the internet there is down. "
     + "If the PC is on and online, look at: systemctl status apex-signal.timer",
+  off: (when) => `⚪ The PC has been off since ${when}, after the shutdown you asked for. If it should be `
+    + "on, it may have failed instead: look at it. Nothing more comes until it is back.",
   supervisor: (when) => `🟠 The PC is on, but APEX's supervisor has stopped (late since ${when}). `
     + "Until it runs again, nothing tells you when a part of APEX fails.\n"
     + "On the PC: systemctl status apex-supervisor.timer",
@@ -93,25 +100,31 @@ const STILL = {
 };
 const OVER = {
   silent: "✅ APEX is back. It was silent for",
+  off: "✅ APEX is back. It was off for",
   supervisor: "✅ APEX's supervisor runs again. It was late for",
   tunnel: "✅ The Cloudflare tunnel is back. It was down for about",
 };
 
 // One round: the message to send ("" for none), and the record to keep once it is sent (told) or
 // if it can't be (untold: the next round finds the same and tries again).
-// page: "down" (Cloudflare says that the tunnel isn't there), "up", or null (not looked, or no answer)
+// page: "down" (Cloudflare says that the tunnel isn't there), "up" (the page itself came), null (an
+// answer that shows neither, or none), or undefined (not looked)
+// soft: nothing in the message is worth a sound
 export function round(signal, watch, page, now, zone) {
   const open = watch?.open ?? {};
   const base = { ...watch, ran: now, open };
-  if (!signal) return { text: "", told: base, untold: base }; // nothing was ever heard: not set up yet
+  if (!signal) return { text: "", soft: false, told: base, untold: base }; // nothing was ever heard: not set up yet
   const quietFor = now - signal.at;
   const problems = {}; // name: since when
   if (!signal.planned && quietFor >= SILENT_AFTER) problems.silent = signal.at;
+  if (signal.planned && !open.silent && quietFor >= OFF_TOLD_AFTER) problems.off = signal.at;
   const hears = quietFor < FRESH && !signal.planned;
   // Failed looks from before a silence don't count towards three in a row
   const downBefore = hears || open.tunnel ? (watch?.pageDown ?? 0) : 0;
   base.pageDown = page === "down" ? downBefore + 1 : page === "up" ? 0 : downBefore;
   base.pageSince = base.pageDown ? (watch?.pageSince ?? now) : null;
+  if (!hears || page === "up" || page === "down") base.pageUnread = null;
+  else if (page === null) base.pageUnread = watch?.pageUnread ?? now;
   if (hears) {
     if (signal.lateSince && (open.supervisor || signal.lateNow && now - signal.lateSince >= SUPERVISOR_LATE_FOR)) {
       problems.supervisor = signal.lateSince;
@@ -121,23 +134,26 @@ export function round(signal, watch, page, now, zone) {
 
   const lines = [];
   const next = {};
-  for (const name of ["silent", "supervisor", "tunnel"]) {
+  let soft = true;
+  for (const name of ["silent", "off", "supervisor", "tunnel"]) {
     const known = open[name];
-    // What can't be seen now is not over: the silence hides the other two
-    const unseen = name === "silent" ? Boolean(known) && !hears && !(name in problems) : !hears;
-    if (known && unseen) {
+    const ownSilence = name === "silent" || name === "off";
+    const before = lines.length;
+    // What can't be seen now is not over: a silence hides the other two
+    if (known && !hears && !(name in problems)) {
       next[name] = known;
     } else if (name in problems && !known) {
       lines.push(STARTS[name](clock(problems[name], zone)));
       next[name] = { since: problems[name], told: now };
     } else if (name in problems) {
-      const due = now - known.told >= DAY;
+      const due = name !== "off" && now - known.told >= DAY;
       if (due) lines.push(`⏳ ${STILL[name]}, since ${clock(known.since, zone)}.`);
       next[name] = due ? { ...known, told: now } : known;
     } else if (known) {
-      const end = name === "silent" ? signal.back : now;
+      const end = ownSilence ? signal.back : now;
       lines.push(`${OVER[name]} ${lasted(end - known.since)}, since ${clock(known.since, zone)}.`);
     }
+    if (lines.length > before && name !== "off") soft = false;
   }
-  return { text: lines.join("\n\n"), told: { ...base, open: next }, untold: base };
+  return { text: lines.join("\n\n"), soft, told: { ...base, open: next }, untold: base };
 }

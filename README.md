@@ -1686,7 +1686,7 @@ A small program on Cloudflare (`infra/outside-check`) hears a sign of life from 
 (`src/outside_check.py`, `apex-signal.timer`). After 15 minutes of silence it sends the owner a Telegram
 message from a bot of its own: the PC is off or frozen, or the internet is out. It also says when the
 supervisor has stopped or the tunnel is down while the PC is on, and when each is over. A shutdown from
-Austin or the Machine page is announced to it, so it stays quiet then. When the check itself stops,
+Austin or the Machine page is announced to it, so it stays quiet for a day then. When the check itself stops,
 Austin says so.
 
 It does nothing until its one setup command has run:
