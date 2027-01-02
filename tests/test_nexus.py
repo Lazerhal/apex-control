@@ -53,6 +53,7 @@ def nothing_kept(monkeypatch):
       "actor": "apex-telegram-bot"}, (None, "austin")),
     # A game: the Windows side holds the GPU work
     ({"kind": "gpu.hold.set", "source": "api", "module": "core", "actor": "morpheus"}, ("morpheus", "core")),
+    ({"kind": "approval.requested", "source": "api", "module": "core", "actor": "idea-scores"}, ("ideas", "core")),
     # What became of a fan step, for Sentinel's fan curve check
     ({"kind": "machine.fan_step", "source": "morpheus", "module": "sentinel", "target": "machine.fan_config"},
      ("morpheus", "sentinel")),

@@ -87,7 +87,7 @@ OUTSIDE = frozenset({"api", "cli", "connector"})
 ACTORS = {
     "telegram": "austin", "apex-telegram-bot": "austin", "austin": "austin", "forge-worker": "forge",
     "sentinel": "sentinel", "ledger": "ledger", "morpheus": "morpheus", "ups": "morpheus",
-    "idea-specs": "ideas",
+    "idea-specs": "ideas", "idea-scores": "ideas",
 }
 # What an event is about, by how its kind starts, where Event.module alone doesn't say it. Ideas and
 # Ventures have no module of their own in the table, and a finding goes to Oracle whoever made it
