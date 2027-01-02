@@ -374,6 +374,49 @@ ones, dimmed and still not counted, each with Unhide (`/forge unhide KEY-n`). On
 shows again by itself. `POST /api/change-requests/{ref}/hide` and `/unhide`;
 `GET /api/change-requests?include_hidden=true` lists them too.
 
+## Prototype scorecard
+
+How a new build turned out (original plan §12.11), on five lines from 1 to 10, where higher is better:
+leverage, quality, speed, monetization and maintainability. It is under the projects on the Projects page
+and at `GET /api/prototype-scores`; press The five lines for what each value rests on. A new build is a
+project whose main branch had its first commit at most 90 days ago, as its checkout on this PC says. The
+day it came into APEX says nothing about that. Parked and retired projects and plain ideas have none.
+
+| Line | Points for |
+|---|---|
+| Leverage | 6: known parts (the reuse registry's patterns) that another of your projects has too, all from three on. 4: parts of it that are in the reuse registry, all from two on |
+| Quality | 5: no critical or high problem open and nothing hosted down (2.5 less for each critical one or part down, 1 for each high one). 5: the checks on its main branch pass |
+| Speed | 10: live within 14 days of its first commit, none from 90. Until it is live the days so far count, once there are more than 14, for 6 at most |
+| Monetization | 6, once it is live or earns: it earned something in 30 days (4), and that covers its costs. 4: its code takes payment or has affiliate links (2 when only its documents name a way to earn). Left out for infrastructure and governed systems |
+| Maintainability | 4: how complete its documents are, one less for each that its code left behind. 3: a test file for every ten code files. 3: three outside services at most, none left at ten |
+
+The score is the average of the lines times 10. From 70 the build went well, from 45 it is mixed, below
+that it needs work. With it comes one next step: what is broken now, or else what costs the most points.
+The plan names only the five lines, so the points and limits are a first choice, all of them in
+`src/prototype_rules.py`.
+
+**What isn't known** is said and never guessed: a line needs more than half of its points known, and the
+score three fifths of the lines, or there is only what is missing. A host that wasn't read lately, or that
+doesn't say whether a part is up, leaves that unknown too. APEX knows the day a project went live
+only when it looked at it at most two days before, and it forgets a day that was taken back within three:
+that was a mistake. Income that only the documents name may be an estimate, so it is said to be theirs and
+counts once the project is live. Findings about money, visitors, ideas or documents don't count for quality.
+What a daily finding only repeats (a part that is down, a failing check, a known issue) counts once.
+
+**Your own values.** Change on a line sets yours, which counts instead of the one worked out until you
+press Drop mine.
+
+The hourly `prototype-scores` job reads the main branches, with git and without fetching, and has the
+local model (never an outside one) put a new result into two sentences. A sentence is only kept when it
+is about lines that belong there and has no number, no judgment and no word of substance that isn't in
+their facts; without one, or once those facts have changed, the plain summary is all there is. Nothing
+here changes a project.
+
+    .venv/bin/python -m src.prototype_score               # every new build; saves nothing
+    .venv/bin/python -m src.prototype_score DCL           # one project, new or not
+    .venv/bin/python -m src.prototype_score DCL --words   # the same, worded by the local model
+    .venv/bin/python -m src.prototype_score --save        # what the job does, now
+
 ## Google (Calendar and Gmail, read-only)
 
 `src/integrations/google.py` reads Google Calendar and Gmail with the scopes

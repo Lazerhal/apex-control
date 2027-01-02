@@ -184,6 +184,11 @@ async def reuse_check() -> None:
     await run_job()
 
 
+async def prototype_scores() -> None:
+    from src.prototype_score import run_job
+    await run_job()
+
+
 async def daily_findings() -> str | None:
     from src.daily_findings import run_job
     return await run_job()
@@ -347,6 +352,16 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A few seconds for a project whose code changed, almost nothing for the others
         run=reuse_check, timeout_seconds=600, module="oracle", quiet=True),
+    JobSpec(
+        id="prototype-scores", name="Prototype scorecard",
+        description="Finds which projects are new builds (a first commit at most 90 days ago) with "
+                    "git only, counts their code and test files, and has the local model put a new "
+                    "result into words. Changes no project.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A second for a project whose main branch moved. The model is asked only when a result is
+        # another one, for five builds at most (PER_ROUND in src/prototype_score.py)
+        run=prototype_scores, timeout_seconds=30 * 60, grace_seconds=30 * 60, module="oracle",
+        quiet=True),
     JobSpec(
         id="daily-findings", name="Daily findings",
         description="Looks once a day across everything APEX stores about each project, makes at most a "
