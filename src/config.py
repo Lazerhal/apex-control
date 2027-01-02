@@ -250,6 +250,11 @@ class Settings(BaseSettings):
     gpu_backlog_claude_total_usd: float = Field(2, ge=0, le=25, allow_inf_nan=False)
     # The key to that model in LiteLLM (infra/litellm), which opens nothing else
     litellm_claude_key: str = ""
+    # Image generation (src/images.py): images for the projects' sites and posts, made on this PC's GPU by
+    # ComfyUI (infra/images). Off until that is set up
+    image_generation: bool = False
+    # Where they are kept, each with its prompt and its project
+    images_dir: str = "~/.local/state/apex/images"
     # The Chrome that takes pictures of web pages (src/browser.py), as a path. Empty: Oracle doesn't
     # look at the live pages (src/site_look.py)
     look_browser: str = ""

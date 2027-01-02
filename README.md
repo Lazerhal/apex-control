@@ -23,6 +23,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/scout/` — Scout: web research with sources, and scans of where the live projects' audience is and what their competitors do
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
+- `src/images.py` — Image generation: images for the projects' sites and posts, made on this PC's GPU
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
 - `src/gpu_backlog/` — Nightly GPU backlog: the search index, and which kinds of work this PC's models can do
 - `src/site_look.py` — Oracle's daily look at the live pages, with pictures by `src/browser.py`
@@ -1360,7 +1361,7 @@ after the last one), with the measurements behind them.
 
 `src/gpu_broker.py` is one queue for every job on this PC's GPU. Every call to a model on this PC
 waits for its turn there: the `local` model (Scout, local reviews, the overnight batch), the
-`vision` model (pictures sent to Austin), Hermes, semantic search and the nightly GPU backlog.
+`vision` model (pictures sent to Austin), Hermes, semantic search, image generation and the nightly GPU backlog.
 
 - **Interactive before batch.** Austin's replies (Hermes, `/scout private`, Scout falling back to the
   local model, pictures) and a semantic search go ahead of the overnight batch, the local reviews
@@ -1368,7 +1369,7 @@ waits for its turn there: the `local` model (Scout, local reviews, the overnight
   Hunter never waits behind it.
 - **One model at a time.** Jobs for the loaded model share its two slots. A job for another model
   (qwen3:14b for `local`, gpt-oss:20b for Hermes, qwen3-vl:8b-instruct for `vision`,
-  qwen3-embedding:0.6b for semantic search) waits until the GPU is clear.
+  qwen3-embedding:0.6b for semantic search) waits until the GPU is clear. So do images, which ComfyUI makes.
 - **Memory first.** Before a model is loaded, the broker reads the card's free memory with
   `nvidia-smi` (under WSL it counts what Windows and its games use too) and what Ollama has loaded,
   and waits until the model fits. Without `nvidia-smi` that check is left out.
@@ -2758,6 +2759,44 @@ receipts).
    cd ~/repos/apex-control && .venv/bin/python -m src.site_look --page https://geargamedaily.com --keep /tmp/look.png
    ```
 
+## Image generation
+
+The **Images** page makes images for your sites and posts on this PC's GPU, for nothing. Say what should be in
+it, pick a project, a shape (square, 3:2, 16:9 or upright) and how many (up to 4). Each is kept with its
+prompt and its project, to look at, download as a PNG or delete. **Use again** fills the form in from one.
+Nothing is posted anywhere, and neither a prompt nor an image leaves the PC.
+
+ComfyUI makes them with Z-Image Turbo, whose licence (Apache 2.0) allows business use. The setup, which has to
+be done once, the licences and why these two: [infra/images/README.md](infra/images/README.md). **It is off**
+until `IMAGE_GENERATION=true`.
+
+**It gives way.** Images wait in a queue of their own and run as batch work on the GPU broker:
+
+- Your own questions go first. One that you ask while images are made waits for the image going now (seconds),
+  not for the rest. Starting ComfyUI and reading the model from disk take longer, and a question stops those.
+- Nothing is made while a `/gpu` hold is on, while APEX is paused, or while another program keeps the card busy
+  (20% or more). A hold that starts stops the image going now within seconds, and that image is made again later.
+  A game sets one by itself if the Windows agent knows it (`games` in its settings); for any other, send
+  `/gpu gaming` first. Without a hold, a game is only noticed before a turn and between two images. The page says
+  what the queue waits for, and APEX looks again every minute.
+- An image that runs out of the card's memory, or whose ComfyUI goes away, is tried three times in all. With less
+  than 500 MB free on the disk nothing is made, and the chat model stays on the card.
+- The chat model is taken off the card first and ComfyUI ends after each turn, so the chat model loads again on the
+  next question. That takes it its usual few seconds.
+
+**Before you use one:** look at hands, words and small parts, which a model gets wrong. An image can look like a
+real product, person or place that isn't there: don't show one as a photo of something you sell or reviewed. In
+the US an image that only an AI made has no copyright, so don't make a logo you want to protect this way.
+
+**For other parts of APEX:** `POST /api/images` with `prompt`, and if wanted `project` (its key), `shape`
+(`square`, `landscape`, `wide`, `portrait`), `count` and `seed`, answers at once with the images' ids. `GET
+/api/images/{id}` gives the `status` (`waiting`, `making`, `made` or `failed`, with why) and `GET
+/api/images/{id}/file` the PNG (`?small=true`: a small copy). `GET /api/images?project=KEY` lists them and `DELETE
+/api/images/{id}` removes one for good. At most 24 wait at a time. The same seed, prompt and shape give the same image.
+
+The images are files in `IMAGES_DIR` (`~/.local/state/apex/images`), with no copy in the nightly backup. The prompts are
+in those files only: `model_runs` gets an `image.make` row without them, and a PNG holds the picture alone.
+
 ## Grok review
 
     .venv/bin/python -m src.grok_review 39                             # PR #39 of apex-control
@@ -3117,7 +3156,7 @@ link and no @.
 `forge-pages.json` at the repo's top names each page's own files and how to run the site; what those files
 import is followed. A change that no page or more than four pages use, like the stylesheet, is looked
 at on the first page. The file is read from the branch the PR goes into, so a PR can't change what is run.
-A repo without it gets no pictures. The made-up answers are `src/dashboard/page-answers.json`. A test compares them with the API;
+A repo without it gets no pictures. The made-up answers, and the pictures for the Images page, are `src/dashboard/page-answers.json`. A test compares them with the API;
 when it fails, or a page asks for something new, write them again and commit the file:
 
 ```sh

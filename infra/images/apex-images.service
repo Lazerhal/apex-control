@@ -1,0 +1,19 @@
+# Passes calls from 127.0.0.1:8188 on to ComfyUI, which has a network of its own with nothing else in it.
+# Ends 10 seconds after the last call, and ComfyUI with it: the card's memory is then free again
+[Unit]
+Description=APEX image generation: the way in to ComfyUI
+Requires=apex-images.socket
+BindsTo=apex-comfyui.service
+After=apex-images.socket apex-comfyui.service
+JoinsNamespaceOf=apex-comfyui.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=10s 127.0.0.1:8188
+DynamicUser=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
