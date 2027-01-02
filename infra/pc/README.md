@@ -11,8 +11,8 @@ when you [put it in place](#putting-a-changed-script-in-place), and a change on 
 | `apex-backup.sh` | `/home/lazerhal/apex-backup.sh`, executable |
 | everything in `systemd/` | `/etc/systemd/system/`, same names and folders |
 
-Elsewhere in the repo: the Forge worker, the supervisor and Ollama's socket (`infra/`), and the
-off-site backup with its `apex-backup.service.d/offsite.conf` ([infra/backup](../backup/README.md)).
+Elsewhere in the repo: the Forge worker, the supervisor and Ollama's socket (`infra/`), the signal to
+the [outside check](../outside-check/README.md), and the off-site backup with its `apex-backup.service.d/offsite.conf` ([infra/backup](../backup/README.md)).
 
 ## What they do when something fails
 

@@ -58,6 +58,10 @@ DATABASE_URL = check_database_url(
 from passlib.context import CryptContext  # noqa: E402
 from src.config import Settings  # noqa: E402
 
+from src import outside_check  # noqa: E402
+
+# Never this PC's own outside check: a test's shutdown would silence the real one
+outside_check.CONFIG = Path("/nonexistent/outside-check.json")
 # Never read .env: not the app's settings, and not Alembic's load_dotenv()
 Settings.model_config["env_file"] = None
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
