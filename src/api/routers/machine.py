@@ -209,12 +209,15 @@ async def fans_look(db: AsyncSession = Depends(get_db)):
 async def fans_answer(profile: Annotated[str, Path(max_length=40)], data: FanAnswer, request: Request,
                       user: dict = Depends(get_current_user_or_bot), db: AsyncSession = Depends(get_db)):
     """Hunter made the profile's open change, or won't. Made: only readings from now on count.
-    Usually not needed: a change is seen once Fan Control saves it. 404 when none is open."""
+    Usually not needed: a change is seen once Fan Control saves it. 404 when none is open, 409 when
+    another has taken the place of the one he saw."""
     owner(request, user)
     try:
-        await fan_check.answer_advice(db, profile, data.done)
+        await fan_check.answer_advice(db, profile, data.done, advice_id=data.advice_id)
     except fan_check.NothingOpen as e:
         raise HTTPException(status_code=404, detail=str(e)) from None
+    except fan_check.NewerOne as e:
+        raise HTTPException(status_code=409, detail=str(e)) from None
     return await fan_check.overview_now(db)
 
 

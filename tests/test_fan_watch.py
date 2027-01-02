@@ -42,6 +42,22 @@ def test_a_fan_fan_control_doesn_t_name():
     assert fan_watch.stopped(FAN, at, None, rests) is None and fan_watch.stopped(FAN, at, None, never) == 62
 
 
+def test_a_fan_that_fan_control_doesn_t_drive():
+    """Every fan of the profile has its own speed sensor, and this isn't one of them: the board's."""
+    paired = profile(CPU_CURVE, fans=[fan("Top", "CPU", rpm_sensor="fan.top.rpm")])
+    assert fan_watch.stopped(FAN, minutes(*[(0, 62)] * 5), None, paired) is None
+
+
+def test_old_minutes_don_t_stand_in_for_new_ones():
+    """The card's temperature stopped coming after its fan had sped up."""
+    def card(*values):
+        return [{fan_watch.GPU_FAN: rpm, **({GPU: temp} if temp else {})} for rpm, temp in values]
+    before = [(1000, 75)] * 3 + [(1000, 55)] * 5
+    assert fan_watch.slow(fan_watch.GPU_FAN, card(*[(1900, None)] * 3, *before), None, None) is None
+    assert fan_watch.slow(fan_watch.GPU_FAN, card(*[(1900, 75)] * 3, *before), None, None) == 0
+    assert fan_watch.slow(fan_watch.GPU_FAN, card((1000, None), *before), None, None) == 75  # only the newest lacks it
+
+
 def test_a_fan_its_curve_lets_rest_has_not_stopped():
     rests = profile(curve("CPU", CPU_ID, (74, 0), (75, 60)), fans=[MINE])
     assert fan_watch.stopped(FAN, minutes(*[(0, 72)] * 5), rests.fans[0], rests) is None
@@ -176,6 +192,46 @@ async def test_after_a_gap_the_minutes_count_again(session, db, agent):
     assert (await watched(session))["watch.stopped.cpu_fan.at_c"] == 0
     await ran(db, 5, 5, cpu=(72, 85, 95), **{FAN: 0})
     assert (await watched(session))["watch.stopped.cpu_fan.at_c"] == 72
+
+
+async def test_closed_fan_control_s_curves_ask_nothing(session, db, agent):
+    """The board decides then, and may well stop a fan."""
+    await turned(db, FAN)
+    await on_normal(session, db, agent)
+    await ran(db, 30, 31, cpu=(72, 85, 95), **{FAN: 0, "fan_control.running": 1})
+    assert (await watched(session))["watch.stopped.cpu_fan.at_c"] == 72
+    await db.execute("update machine_readings set value = 0 where sensor = 'fan_control.running'")
+    got = await watched(session)
+    assert got["watch.stopped.cpu_fan.at_c"] == 0 and got["watch.fan_control.closed"] == 1
+    # Open again for three minutes: what the board did before says nothing
+    await db.execute("update machine_readings set value = 1 where sensor = 'fan_control.running' and taken_at > $1",
+                     NOW - timedelta(minutes=3))
+    got = await watched(session)
+    assert got["watch.stopped.cpu_fan.at_c"] == 0 and got["watch.fan_control.closed"] == 0
+
+
+async def test_new_curves_aren_t_held_against_old_speeds(session, db, agent):
+    await turned(db, FAN)
+    await on_normal(session, db, agent)
+    agent.configs["normal"] = config(curve("CPU", CPU_ID, (40, 0), (80, 0), (84, 90)), GPU_CURVE, fans=[MINE])
+    await fan_check.look(session, NOW - timedelta(minutes=20))
+    await ran(db, 19, 20, cpu=(72, 85, 95), **{FAN: 0})
+    assert (await watched(session))["watch.stopped.cpu_fan.at_c"] == 0
+    agent.configs["normal"] = config(CPU_CURVE, GPU_CURVE, fans=[MINE],
+                                     saved_at=(NOW - timedelta(minutes=3)).isoformat())
+    await fan_check.look(session, NOW)
+    assert (await watched(session))["watch.stopped.cpu_fan.at_c"] == 0
+
+
+async def test_without_the_agent_s_key_there_is_no_watch(db, agent, sent, rounds, monkeypatch):
+    await ran(db, 30, 30)
+    count = "select count(*) from machine_readings where sensor like 'watch.%'"
+    with monkeypatch.context() as without:
+        without.setattr(get_settings(), "apex_morpheus_key", "")
+        await rounds(cpu__temp_c=50)
+    assert await db.fetchval(count) == 0
+    await rounds(cpu__temp_c=50)
+    assert await db.fetchval(count) > 0
 
 
 async def test_an_unseen_pump_or_fan_shows_as_heat(session, db, agent):

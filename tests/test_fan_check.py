@@ -100,6 +100,27 @@ def test_raising_the_other_kinds(kind, points, said):
     assert fan_curves.kept(change, profile(curve("X", CPU_ID, *fixed, kind=kind)))
 
 
+@pytest.mark.parametrize("kind, points, at, to, said", [
+    # More speed only from a later temperature on is none at this one
+    ("trigger", ((50, 20), (84, 50)), 80, 60,
+     "set the load temperature from 84°C to 80°C and the load fan speed from 50% to 60%"),
+    ("auto", ((50, 20), (84, 50)), 80, 60,
+     "set the load temperature from 84°C to 80°C and the max. fan speed from 50% to 60%"),
+    # The lower end stays under the upper one
+    ("linear", ((85, 20), (89, 70)), 84, 90, "set the min. temperature from 85°C to 79°C, the max. temperature "
+     "from 89°C to 84°C and the max. speed from 70% to 90%"),
+    ("trigger", ((82, 20), (88, 100)), 80, 60,
+     "set the idle temperature from 82°C to 75°C and the load temperature from 88°C to 80°C"),
+])
+def test_a_raise_moves_the_temperatures_it_needs(kind, points, at, to, said):
+    p = profile(curve("X", CPU_ID, *points, kind=kind))
+    change = fan_curves.raised(p, p.curves["X"], at, to)
+    assert fan_curves.words(change) == f'Curve "X" (X fan): {said}'
+    if change["how"] in ("load_speed", "max_speed"):  # the speed alone isn't the change
+        assert not fan_curves.kept(change, profile(curve("X", CPU_ID, points[0], (84, 60), kind=kind)))
+        assert fan_curves.kept(change, profile(curve("X", CPU_ID, points[0], (80, 60), kind=kind)))
+
+
 def test_slowing_is_small_never_under_the_floor_and_never_blind():
     p = profile(curve("CPU", CPU_ID, (40, 50), (60, 70), (84, 90)))
     change = fan_curves.lowered(p, p.curves["CPU"], 60, 30)
@@ -188,6 +209,17 @@ def test_near_the_limit_the_fans_must_be_near_full_speed_before_it_ever_gets_the
     assert judge(heat(), profile(flat, CPU_CURVE, case), QUIET).state == "watching"
     own = profile(CPU_CURVE, case, fans=[fan("a", "CPU"), fan("Card", "Case", "/gpu-nvidia/0/control/1")])
     assert judge(heat(), own, QUIET).changes[0]["curve"] == "Case"
+
+
+def test_near_the_limit_a_trigger_counts_at_its_idle_speed():
+    """On the way up it runs at that until its load temperature, so above 84°C that comes too late."""
+    def first(*points):
+        found = judge(heat(), profile(curve("CPU", CPU_ID, *points, kind="trigger")), QUIET).changes
+        return fan_curves.words(found[0]).split(": ", 1)[1] if found else None
+    assert first((50, 20), (88, 50)) == ("set the load temperature from 88°C to 84°C and the load fan speed from "
+                                         "50% to 90%")
+    assert first((50, 20), (88, 100)) == "set the load temperature from 88°C to 83°C"
+    assert first((50, 20), (84, 100)) is None
 
 
 def test_room_for_less_noise_only_with_everything_seen_and_cool():
@@ -510,6 +542,50 @@ async def test_a_mode_that_failed_counts_as_far_as_it_got(session, db, fan_step,
     assert (last["profile"], last["how"]) == said
 
 
+async def fans_said(db, request, ago, **payload):
+    await emit(morpheus.FAN_STEP, "morpheus", payload={"request": str(request), **payload})
+    await db.execute("update events set created_at = $1 where seq = (select max(seq) from events)",
+                     NOW - timedelta(minutes=ago))
+
+
+async def requests_of(db):
+    return [r["id"] for r in await db.fetch("select id from approval_requests order by outcome_at")]
+
+
+async def test_a_switch_is_when_the_fans_were_switched(session, db):
+    await switched(db, "normal", 60)
+    await switched(db, "quiet_build", 30)
+    first, second = await requests_of(db)
+    await fans_said(db, first, 61, done=True)
+    await fans_said(db, second, 31, done=True)
+    # Corrected an hour later: the fans weren't touched then
+    await db.execute("update approval_requests set outcome = 'corrected', outcome_at = $1 where id = $2", NOW, first)
+    got = await fan_check.read_switches(session, {})
+    assert [(s["profile"], s["at"]) for s in got] == [("normal", NOW - timedelta(minutes=61)),
+                                                      ("quiet_build", NOW - timedelta(minutes=31))]
+
+
+async def test_the_fans_of_a_mode_still_under_way_count(session, db):
+    """The lights were busy: the next rounds do every step again, and the fans were switched once."""
+    await switched(db, "normal", 60)
+    await switched(db, "quiet_build", 30)
+    _, request = await requests_of(db)
+    await db.execute("update approval_requests set outcome = null, outcome_at = null where id = $1", request)
+    await fans_said(db, request, 12, done=False)
+    assert (await fan_check.read_switches(session, {}))[-1]["profile"] == "normal"  # not known yet
+    await fans_said(db, request, 11, done=True)
+    await fans_said(db, request, 10, done=True)
+    last = (await fan_check.read_switches(session, {}))[-1]
+    assert (last["profile"], last["at"]) == ("quiet_build", NOW - timedelta(minutes=11))
+
+
+async def test_a_mode_that_left_its_fans_out_switched_nothing(session, db):
+    await switched(db, "normal", 60)
+    await switched(db, "quiet_build", 30)
+    await fans_said(db, (await requests_of(db))[1], 30, done=False, skipped=True)
+    assert [s["profile"] for s in await fan_check.read_switches(session, {})] == ["normal"]
+
+
 def test_every_hot_part_gets_its_change_and_its_reason():
     """Three curves for the CPU and one for the GPU, both too hot, and a message holds three."""
     def low(name, sensor):
@@ -574,6 +650,17 @@ async def test_heat_from_before_the_switch_doesn_t_count(session, db, agent):
                          CPU, NOW - timedelta(minutes=ago + 20), NOW - timedelta(minutes=ago - 6))
     state = await fan_check.look(session, NOW)
     assert state["profiles"]["normal"]["figures"]["cpu"]["hot_minutes"] == 0 and state["advice"] == []
+
+
+async def test_a_short_visit_to_another_profile_ends_the_run(session, db, agent):
+    """Twelve minutes, one of another profile and twelve more aren't 24 of the same."""
+    await switched(db, "normal", 300)
+    await switched(db, "quiet_build", 88)
+    await switched(db, "normal", 87)
+    await ran(db, 100, 24, cpu=(85, 90, 97))
+    state = await fan_check.look(session, NOW)
+    # Four settled minutes before it, and three after: 16 if they were one run
+    assert state["profiles"]["normal"]["figures"]["cpu"]["hot_minutes"] == 0
 
 
 async def test_each_minute_counts_for_the_profile_that_was_on(session, db, agent):
@@ -680,6 +767,28 @@ async def test_a_message_that_failed_goes_out_later_on_the_same_request(session,
     assert (await fan_check.load_state(session))["to_send"] == []
 
 
+@pytest.mark.parametrize("paused", [False, True])
+async def test_answered_while_its_message_was_being_filed(session, db, agent, sent, monkeypatch, paused):
+    await db.execute("insert into control_state (id, paused) values (1, $1) on conflict (id) do update set paused = $1",
+                     paused)
+    await hot(session, db)
+    from src import approvals
+    create = approvals.create
+
+    async def slow_create(*args, **kw):
+        req = await create(*args, **kw)
+        await fan_check.answer_advice(session, "quiet_build", done=False, now=NOW)
+        await session.refresh(req)
+        return req
+    monkeypatch.setattr(approvals, "create", slow_create)
+    assert await fan_check.send_waiting(session, NOW) == 0
+    assert not sent and not (await fan_check.load_state(session))["to_send"]
+    found = await db.fetchrow("select status, outcome, outcome_by from approval_requests where type = $1",
+                              fan_check.TELL_TYPE)
+    assert tuple(found) == (("cancelled", None, None) if paused else ("approved", "ok", "sentinel (not counted)"))
+    await db.execute("update control_state set paused = false")
+
+
 async def test_while_paused_austin_s_notice_is_the_message(session, db, agent, sent):
     await db.execute("insert into control_state (id, paused) values (1, true) on conflict (id) do update set paused = true")
     await switched(db, "high_performance", 200)
@@ -756,6 +865,38 @@ async def test_done_by_hand_starts_a_new_look(client, session, db, agent, sent):
     assert got["advice"][0]["state"] == "made" and got["advice"][0]["checking"]
     state = await fan_check.look(session, NOW + timedelta(seconds=30))
     assert state["profiles"]["quiet_build"]["verdict"] == "watching" and len(state["advice"]) == 1
+
+
+async def replaced(session, db):
+    """The open change, and the one that took its place before its own message went out."""
+    await hot(session, db)
+    await fan_check.send_waiting(session, NOW)
+    state = await fan_check.load_state(session)
+    old = state["advice"][-1]
+    new = old | {"id": str(uuid.uuid4()), "at": NOW.isoformat()}
+    fan_check._close(old, "replaced", NOW)
+    state["advice"].append(new)
+    fan_check._say(state, "change", ["quiet_build"], "newer", NOW)
+    await fan_check._keep(session, state)
+    return old, new
+
+
+async def test_an_answer_to_the_one_before_changes_nothing(client, session, db, agent, sent):
+    old, new = await replaced(session, db)
+    res = await client.post("/api/machine/fans/quiet_build", json={"done": False, "advice_id": old["id"]})
+    assert res.status_code == 409 and "newer change for Quiet Build" in res.json()["detail"]
+    state = await fan_check.load_state(session)
+    assert state["advice"][-1]["state"] == "open" and [m["text"] for m in state["to_send"]] == ["newer"]
+    res = await client.post("/api/machine/fans/quiet_build", json={"done": False, "advice_id": new["id"]})
+    assert res.status_code == 200 and not (await fan_check.load_state(session))["to_send"]
+
+
+async def test_austin_shows_the_newer_one_before_it_takes_an_answer(bot, session, db, agent, sent):  # noqa: F811
+    await replaced(session, db)
+    said = await send(bot, "/fans skip quiet")
+    assert "There is a newer change for Quiet Build by now:" in said and '1. Curve "CPU"' in said
+    assert (await fan_check.load_state(session))["advice"][-1]["state"] == "open"
+    assert (await send(bot, "/fans skip quiet")).startswith("Skipped.")
 
 
 async def test_nobody_reads_it_without_signing_in(anon):

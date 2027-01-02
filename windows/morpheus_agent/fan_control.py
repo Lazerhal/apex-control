@@ -9,6 +9,7 @@ Fan Control has no published format for its .json files. What is read here is wh
 Main.Controls (the fans, each with its SelectedFanCurve), Main.FanCurves and Main.CustomSensors. A
 kind of curve this doesn't know is passed on as "other", with its name, and never guessed at.
 """
+import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,7 +47,11 @@ def _json(path: Path) -> dict:
 
 def _name(value) -> str:
     text = value if isinstance(value, str) else ""
-    return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:NAME_CHARS]
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    if len(text) <= NAME_CHARS:
+        return text
+    # Fans and curves are matched by name, so two long ones that start the same stay two
+    return f"{text[:NAME_CHARS - 9]}~{hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:8]}"
 
 
 def _number(value) -> float | None:
@@ -59,18 +64,22 @@ def _items(value) -> list[dict]:
     return [x for x in value if isinstance(x, dict)][:MAX_ITEMS] if isinstance(value, list) else []
 
 
-def _sensors(sensor, custom: dict[str, dict], depth: int = 0) -> list[dict]:
+def _sensors(sensor, custom: dict[str, dict], depth: int = 0, seen: set[str] | None = None) -> list[dict]:
     """The real sensors behind a curve's temperature source: a mix or an average over time is
-    followed to what it is made of. One that shifts its source or reads a file is not followed: its
-    figure isn't the sensor's."""
+    followed to what it is made of, each only once. One that shifts its source or reads a file is not
+    followed: its figure isn't the sensor's."""
+    seen = set() if seen is None else seen
     if not isinstance(sensor, dict) or depth > 5:
         return []
     ident = sensor.get("Identifier") if isinstance(sensor.get("Identifier"), str) else ""
     if ident.startswith(("Time/", "Mix/")):
+        if ident in seen:
+            return []
+        seen.add(ident)
         whole = custom.get(ident, {}) | sensor
         inner = [whole["SelectedTempSource"]] if isinstance(whole.get("SelectedTempSource"), dict) \
             else _items(whole.get("SelectedSensors"))
-        found = [s for one in inner for s in _sensors(one, custom, depth + 1)]
+        found = [s for one in inner for s in _sensors(one, custom, depth + 1, seen)]
         if found:
             return found[:MAX_ITEMS]
     return [{"id": _name(ident), "name": _name(sensor.get("NickName") or sensor.get("Name"))}]

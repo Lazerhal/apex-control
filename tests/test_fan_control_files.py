@@ -82,6 +82,28 @@ def test_a_mix_an_average_and_a_curve_only_named_by_its_fan():
     assert curves["GPU"]["sensors"] == [{"id": "NVApiWrapper/0-AD103-A/sensor/0", "name": "GPU"}]
 
 
+def test_sensors_that_name_each_other_are_followed_once():
+    names = [f"Mix/{i}" for i in range(40)]
+    custom = [{"Identifier": n, "SelectedSensors": [CPU_SENSOR, *({"Identifier": o, "Name": o} for o in names)]}
+              for n in names]
+    found = fan_control._sensors(custom[0], {c["Identifier"]: c for c in custom})
+    assert CPU_SENSOR["Identifier"] in {s["id"] for s in found} and len(found) <= fan_control.MAX_ITEMS
+
+
+def test_long_names_that_start_the_same_stay_two():
+    one, two = ("x" * 60 + end for end in (" CPU", " GPU"))
+    got = fan_control.parse(saved([fan("A", graph(one, CPU_SENSOR, (40, 30))), fan("B", graph(two, GPU_SENSOR, (40, 60)))]))
+    assert [c["curve"] for c in got["controls"]] == [c["name"] for c in got["curves"]]
+    assert len({c["name"] for c in got["curves"]}) == 2 and all(len(c["name"]) <= 60 for c in got["curves"])
+
+
+def test_a_speed_sensor_two_chips_share_is_nobody_s():
+    assert lhm.fan_ids(NEW_TREE)["/lpc/nct6799d/fan/1"] == "fan.cpu_fan.rpm"
+    two = json.loads(json.dumps(NEW_TREE).replace("/lpc/nct6799d/0/fan/2", "/lpc/nct6799d/1/fan/1"))
+    ids = lhm.fan_ids(two)
+    assert "/lpc/nct6799d/fan/1" not in ids and "/lpc/nct6799d/fan/3" in ids
+
+
 @pytest.mark.parametrize("raw, kind, points", [
     ({"IdleTemperature": 51.0, "IdleFanSpeed": 0, "LoadTemperature": 54.0, "LoadFanSpeed": 20}, "trigger",
      [[51.0, 0.0], [54.0, 20.0]]),

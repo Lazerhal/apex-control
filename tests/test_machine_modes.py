@@ -234,6 +234,33 @@ async def test_a_failed_mode_says_what_became_of_its_fans(client, agent, db, ste
         [{"request": request, "profile": "quiet_build", "done": True}] if fans else [])
 
 
+async def test_a_fan_step_taken_out_of_the_settings_is_said_to_be_skipped(client, agent, db):
+    agent.choices |= {"fan_config": ["quiet_build"]}
+    key = (await client.post("/api/machine/mode", json={"mode": "quiet_build"})).json()["key"]
+    await approve(client, key)
+    agent.choices |= {"fan_config": []}
+    assert (await carry_out())["ok"] == 1
+    said = json.loads(await db.fetchval("select payload from events where kind = $1", morpheus.FAN_STEP))
+    assert said["skipped"] is True and said["done"] is False
+
+
+async def test_a_fan_step_that_couldn_t_be_written_down_runs_again(client, agent, db, monkeypatch):
+    """The lights fail after it: with the request closed, nobody would know which profile is on."""
+    agent.choices |= {"fan_config": ["quiet_build"], "rgb_profile": ["quiet_build"]}
+    agent.refuse = "rgb_profile"
+    key = (await client.post("/api/machine/mode", json={"mode": "quiet_build"})).json()["key"]
+    await approve(client, key)
+    emit = morpheus.emit
+
+    async def lost(kind, *args, **kw):
+        return None if kind == morpheus.FAN_STEP else await emit(kind, *args, **kw)
+    monkeypatch.setattr(morpheus, "emit", lost)
+    assert (await carry_out())["waiting"] == 1
+    monkeypatch.setattr(morpheus, "emit", emit)
+    assert (await carry_out())["failed"] == 1
+    assert json.loads(await db.fetchval("select payload from events where kind = $1", morpheus.FAN_STEP))["done"] is True
+
+
 async def test_no_answer_to_the_fan_step_is_said_too(client, agent, db):
     agent.choices |= {"fan_config": ["normal"]}
     agent.busy = "fan_config"

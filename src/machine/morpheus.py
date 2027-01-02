@@ -509,17 +509,23 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     note = None
     done = []  # the steps the agent did in this round
 
-    async def fans_say(step: dict, known: bool) -> None:
-        """What became of the fan step, for the fan curve check: a request's outcome alone can't say
-        how far it got. Each round's word replaces the last one's."""
-        if step["action"] == "fan_config":
-            await emit(FAN_STEP, "morpheus", module="sentinel", target=name,
-                       payload={"request": str(request_id), "profile": step["value"], "done": known})
+    async def fans_say(step: dict, known: bool, **more) -> None:
+        """What became of the fan step, and when, for the fan curve check: a request's outcome alone
+        can't say how far it got. Done and not written down: the next round does it all again, as
+        when the agent is busy (it answers a step it already did from its own record)."""
+        if step["action"] != "fan_config":
+            return
+        saved = await emit(FAN_STEP, "morpheus", module="sentinel", target=name, payload={
+            "request": str(request_id), "profile": step["value"], "done": known, **more})
+        if saved is None and known:
+            raise AgentError("the fan step was done, and that couldn't be saved")
     try:
         # A mode's steps in order. Each sets a state, so when the agent is busy halfway the
         # next round does them all again (the agent answers a step it already did from its own
         # record); a refusal stops the rest, and the steps before it stay: Hunter is told which
         # (the agent can't say what was set before, so nothing is undone)
+        for step in skipped:
+            await fans_say(step, False, skipped=True)
         for step in steps:
             if step["action"] in POWER_ACTIONS and late():
                 # The check above was before /health: a shutdown is never sent past its window.

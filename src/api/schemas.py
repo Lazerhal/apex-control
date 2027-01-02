@@ -1281,6 +1281,8 @@ class FanAnswer(RequestModel):
     model_config = ConfigDict(extra="forbid")
 
     done: bool  # false: he won't make it
+    # The change he saw, so that an answer never lands on one that took its place meanwhile
+    advice_id: Optional[str] = Field(default=None, max_length=40)
 
 class PowerEventItem(BaseModel):
     """One entry in the power event log (src/machine/power.py)."""

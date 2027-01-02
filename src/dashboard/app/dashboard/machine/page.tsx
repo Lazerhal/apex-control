@@ -347,7 +347,7 @@ function FanCurvesSection({ loadedAt }: { loadedAt: number }) {
     setAnswering(advice.id);
     setNote(null);
     try {
-      const fans: FanOverview = await apiFetch(`/api/machine/fans/${encodeURIComponent(advice.profile)}`, { method: 'POST', body: JSON.stringify({ done }) });
+      const fans: FanOverview = await apiFetch(`/api/machine/fans/${encodeURIComponent(advice.profile)}`, { method: 'POST', body: JSON.stringify({ done, advice_id: advice.id }) });
       latestLoad.current++;  // a load still on its way is older than this answer
       setState(fans);
       setNote(done ? `Noted. ${advice.label} is checked again from now on.` : `Skipped. It isn\u2019t suggested again for ${advice.label} until its curves change.`);
@@ -410,26 +410,26 @@ function FanCurvesSection({ loadedAt }: { loadedAt: number }) {
                     );
                   })}
                 </div>
-                {past.length > 0 && (
-                  <div style={{ overflowX: 'auto', marginTop: '12px' }}>
-                    <table style={table}>
-                      <thead><tr><th style={th}>Profile</th><th style={th}>Change</th><th style={th}>What came of it</th></tr></thead>
-                      <tbody>
-                        {past.map(a => (
-                          <tr key={a.id}>
-                            <td style={{ ...td, whiteSpace: 'nowrap' }}>{a.label}</td>
-                            <td style={{ ...td, overflowWrap: 'anywhere' }}>{a.changes.map(c => <div key={c}>{c}</div>)}</td>
-                            <td style={td}>
-                              {a.state_words}{a.closed_at ? `, ${ago(a.closed_at, loadedAt)}` : ''}
-                              {fanResult(a) && <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{fanResult(a)}</div>}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
               </>
+            )}
+            {past.length > 0 && (
+              <div style={{ overflowX: 'auto', marginTop: '12px' }}>
+                <table style={table}>
+                  <thead><tr><th style={th}>Profile</th><th style={th}>Change</th><th style={th}>What came of it</th></tr></thead>
+                  <tbody>
+                    {past.map(a => (
+                      <tr key={a.id}>
+                        <td style={{ ...td, whiteSpace: 'nowrap' }}>{a.label}</td>
+                        <td style={{ ...td, overflowWrap: 'anywhere' }}>{a.changes.map(c => <div key={c}>{c}</div>)}</td>
+                        <td style={td}>
+                          {a.state_words}{a.closed_at ? `, ${ago(a.closed_at, loadedAt)}` : ''}
+                          {fanResult(a) && <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{fanResult(a)}</div>}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
             {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '10px 0 0' }}>{note}</p>}
           </>

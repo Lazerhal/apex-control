@@ -125,6 +125,7 @@ class Minute:
     temps: dict[str, float]
     power: dict[str, float | None]  # cpu, gpu
     use: dict[str, float | None]
+    turn: int = 0  # which turn of a profile it is in: one more at each switch to another
 
 
 @dataclass
@@ -162,22 +163,25 @@ async def read_minutes(db: AsyncSession, since: datetime, switches: list[dict]) 
                          .label(name) for sensor, name in COLUMNS.items()))
         .where(MachineReading.taken_at >= since, MachineReading.sensor.in_(tuple(COLUMNS)))
         .group_by(minute).order_by(minute))
-    found, n, on = [], 0, None
+    found, n, on, turn = [], 0, None, 0
     for row in rows:
         while n < len(switches) and switches[n]["at"] <= row.minute:
+            turn += switches[n]["profile"] != on
             on, n = switches[n]["profile"], n + 1
         found.append(Minute(
             row.minute, on,
             {s: v for s, v in ((CPU, row.cpu_t), (GPU, row.gpu_t), (HOTSPOT, row.hot_t)) if v is not None},
-            {"cpu": row.cpu_w, "gpu": row.gpu_w}, {"cpu": row.cpu_u, "gpu": row.gpu_u}))
+            {"cpu": row.cpu_w, "gpu": row.gpu_w}, {"cpu": row.cpu_u, "gpu": row.gpu_u}, turn))
     return found
 
 
 def stretches(minutes: list[Minute]) -> list[list[Minute]]:
-    """The minutes in runs with one profile and no gap (the PC off, a switch)."""
+    """The minutes in runs with one profile and no gap (the PC off, a switch, however short: the
+    minutes may be one profile's only)."""
     runs: list[list[Minute]] = []
     for m in minutes:
-        if runs and runs[-1][-1].profile == m.profile and m.at - runs[-1][-1].at <= GAP:
+        last = runs[-1][-1] if runs else None
+        if last and (last.profile, last.turn) == (m.profile, m.turn) and m.at - last.at <= GAP:
             runs[-1].append(m)
         else:
             runs.append([m])
@@ -408,24 +412,40 @@ def _time(value) -> datetime | None:
     return moment if moment is not None and moment.tzinfo is not None else None
 
 
+def curves_since(kept: dict) -> datetime | None:
+    """Since when a profile's readings are those of the curves it has now."""
+    return _time(kept.get("since"))
+
+
 async def read_switches(db: AsyncSession, state: dict) -> list[dict]:
     """Every switch of the Fan Control config APEX knows of, oldest first: those it made itself
-    (a mode, or one config asked for by hand), and those the agent's files showed (noticed()). Of a
-    request that failed only what became of its fan step counts (morpheus.FAN_STEP): a mode can fail
-    before it, or after it. Where nobody knows, no profile is known from then on (None)."""
+    (a mode, or one config asked for by hand), and those the agent's files showed (noticed()). What
+    became of a request's fan step, and when, is what was written down then (morpheus.FAN_STEP): the
+    mode around it can still be under way, fail before it or after it, leave it out, or be corrected
+    later. Where nobody knows, no profile is known from then on (None)."""
     rows = await db.execute(
         select(ApprovalRequest.id, ApprovalRequest.outcome_at, ApprovalRequest.proposed_action,
                ApprovalRequest.outcome)
-        .where(ApprovalRequest.type.in_(morpheus.KINDS), ApprovalRequest.outcome.is_not(None),
-               ApprovalRequest.outcome_at.is_not(None)).order_by(ApprovalRequest.outcome_at))
-    steps_done = {e.payload.get("request"): e.payload.get("done") is True for e in await db.scalars(
-        select(Event).where(Event.kind == morpheus.FAN_STEP).order_by(Event.seq))}
+        .where(ApprovalRequest.type.in_(morpheus.KINDS)))
+    said: dict[str, list[Event]] = {}
+    for event in await db.scalars(select(Event).where(Event.kind == morpheus.FAN_STEP).order_by(Event.seq)):
+        said.setdefault(event.payload.get("request"), []).append(event)
     found = []
-    for number, at, asked, outcome in rows:
+    for number, ended, asked, outcome in rows:
         asked = asked if isinstance(asked, dict) else {}
         steps = asked.get("steps") if "mode" in asked else [asked]
-        done = True if outcome == "ok" else steps_done.get(str(number))
-        for step in steps if isinstance(steps, list) and done is not None else []:
+        tries = said.get(str(number), [])
+        unsure = [e for e in tries if not e.payload.get("skipped")]
+        # The first time it was done: a later round only hears it again from the agent's record
+        if first := next((e for e in tries if e.payload.get("done") is True), None):
+            at, done = first.created_at, True
+        elif unsure and outcome is not None:
+            at, done = unsure[-1].created_at, False
+        elif not tries and outcome == "ok" and ended is not None:
+            at, done = ended, True  # from before this was written down
+        else:
+            continue  # not sent yet, or never
+        for step in steps if isinstance(steps, list) else []:
             if isinstance(step, dict) and step.get("action") == "fan_config" \
                     and isinstance(step.get("value"), str):
                 found.append({"at": at, "profile": step["value"] if done else None,
@@ -819,15 +839,18 @@ async def send_waiting(db: AsyncSession, now: datetime | None = None) -> int:
                 db, kind=TELL_TYPE, title=item["text"].split("\n")[0][:200], description=item["text"],
                 requested_by=REQUESTED_BY, proposed_action={"notify_only": True, "about": item["about"]},
                 expires_in_minutes=REQUEST_EXPIRES_MINUTES)
-            await _mark(db, item, str(req.id))
-        done = True
+        number = req.id
+        # He may have answered it on the page since the line was read: then it isn't sent
+        waits = await _mark(db, item, str(number))
+        if not waits:
+            await _withdraw(db, [{"request_id": str(number)}], [])
+        req, done = await _request(db, number), True
         if req.status == "approved" and req.level == "L4" and req.outcome is None:
-            number = req.id
             await db.commit()  # nothing stays held while Telegram answers
-            done = await _send(item["text"])
+            done = not waits or await _send(item["text"])
             unsent += not done
             if done and (req := await _request(db, number, lock=True)) and req.outcome is None:
-                await approvals.record_outcome(db, req, "ok", REQUESTED_BY)
+                await approvals.record_outcome(db, req, "ok", REQUESTED_BY, counts=waits)
         elif req.status in approval_rules.OPEN and not req.telegram_message_id:
             # Not L4 (APEX is paused, or the type was lowered): Austin's notice is the message, and it
             # hasn't gone out yet. If it never does, the request expires and is filed again
@@ -837,27 +860,36 @@ async def send_waiting(db: AsyncSession, now: datetime | None = None) -> int:
     return unsent
 
 
-async def _mark(db: AsyncSession, item: dict, request_id: str | None) -> None:
-    """Notes the request a message was filed as, or (None) that it is done with. Commits."""
+async def _mark(db: AsyncSession, item: dict, request_id: str | None) -> bool:
+    """Notes the request a message was filed as, or (None) that it is done with. Returns whether it
+    was still in line. Commits."""
     await _take_turns(db)
     state = await load_state(db)
-    line = []
+    line, there = [], False
     for m in state.get("to_send", []):
         if (m["at"], m["about"], m["kind"]) == (item["at"], item["about"], item["kind"]):
+            there = True
             if request_id is None:
                 continue
             m = m | {"request_id": request_id}
         line.append(m)
     await _keep(db, state | {"to_send": line})
+    return there
 
 
 class NothingOpen(ValueError):
     pass
 
 
-async def answer_advice(db: AsyncSession, profile: str, done: bool, now: datetime | None = None) -> dict:
+class NewerOne(ValueError):
+    """The answer was to a change that another has taken the place of."""
+
+
+async def answer_advice(db: AsyncSession, profile: str, done: bool, now: datetime | None = None,
+                        advice_id: str | None = None) -> dict:
     """Hunter says he made the open change (done), or won't. Made: only later readings count.
-    Skipped: the same change isn't suggested again for these curves. Commits."""
+    Skipped: the same change isn't suggested again for these curves. advice_id: the one he saw, where
+    that is known (the page). Commits."""
     now = now or store.now()
     await _take_turns(db)
     state = await load_state(db)
@@ -865,6 +897,19 @@ async def answer_advice(db: AsyncSession, profile: str, done: bool, now: datetim
     if advice is None:
         await db.rollback()
         raise NothingOpen(f"No open change for {label_of(profile)}")
+    if advice_id is not None and advice_id != advice["id"]:
+        await db.rollback()
+        raise NewerOne(f"There is a newer change for {label_of(profile)} by now: look at that one first.")
+    if advice_id is None and not advice.get("shown") \
+            and any(m["kind"] == "change" and profile in m["about"] for m in state.get("to_send", [])) \
+            and any(a["profile"] == profile and a["state"] == "replaced" and a["closed_at"] == advice["at"]
+                    for a in state["advice"]):
+        # It took another's place and its message hasn't gone out, so his answer may be to the old one
+        advice["shown"] = True
+        await _keep(db, state)
+        raise NewerOne(f"There is a newer change for {label_of(profile)} by now:\n"
+                       + "\n".join(f"{n}. {words(c)}." for n, c in enumerate(advice["changes"], 1))
+                       + "\nSend that again if you mean this one.")
     kept = state["profiles"].get(profile)
     _close(advice, "made" if done else "skipped", now)
     if kept is not None:

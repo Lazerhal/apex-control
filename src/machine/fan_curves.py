@@ -75,6 +75,12 @@ class Curve:
         (idle, slow), (load, fast) = points
         return slow if temp <= idle else fast if temp >= load else None
 
+    def at_least(self, temp: float) -> float | None:
+        """The slowest it can be at a temperature: between its two, a trigger or auto curve that
+        comes from below still runs at its idle speed."""
+        now = self.at(temp)
+        return self.points[0][1] if now is None and self.kind in ("trigger", "auto") and self.points else now
+
 
 @dataclass(frozen=True)
 class Fan:
@@ -136,7 +142,7 @@ class Profile:
         """How fast the fastest fan (no pump: that moves no air) on a curve runs, at least, when the curve's temperature is at,
         with the fan's own Offset and Minimum. None where the curve doesn't say, or reaches its fans
         only through a mix that isn't the highest of its parts: then they can run slower."""
-        base = curve.at(at)
+        base = curve.at_least(at)
         speeds = [min(100.0, max(f.minimum, base + f.offset, 0.0)) for f in self.on(curve.name)
                   if self.reaches(f.curve, curve.name) and not PUMP.search(f.name)] if base is not None else []
         return max(speeds) if speeds else None
@@ -193,6 +199,7 @@ def fingerprint(config: dict) -> str:
 # A change is a plain dict, kept in the check's state:
 #   how:   move, add, load_speed, max_speed, offset, full or none
 #   curve, fans: whose; at: °C; from, to: percent; also: later or earlier points to change with it
+#   load, idle: [from, to] in °C, where an end of a curve with only two has to come earlier with it
 
 def up(value: float) -> int:
     return int(min(100, -(-value // 5) * 5))
@@ -234,17 +241,28 @@ def raised(profile: Profile, curve: Curve, at: float, to: float) -> dict | None:
             change = {"how": "line", "curve": curve.name, "at": min(at, curve.points[-1][0]),
                       "from": curve.points[-1][1], "to": max(to, int(curve.points[-1][1])),
                       "was_at": curve.points[-1][0]}
+            change |= _start(curve, change["at"])
         else:
             change = _edit(curve, at, to, lower=False)
         return change and change | {"fans": fans}
     if curve.kind in ("trigger", "auto"):
-        fast = curve.points[1][1]
+        load, fast = curve.points[1]
         if fast < to:
-            return {"how": "load_speed" if curve.kind == "trigger" else "max_speed",
-                    "curve": curve.name, "from": fast, "to": to, "fans": fans}
-        return {"how": "load_temp", "curve": curve.name, "from": curve.points[1][0],
-                "to": round(max(min(curve.points[1][0] - 5, at), curve.points[0][0] + 1)), "fans": fans}
+            change = {"how": "load_speed" if curve.kind == "trigger" else "max_speed",
+                      "curve": curve.name, "from": fast, "to": to, "fans": fans}
+            # More speed from a later temperature on is none at this one
+            return change | ({"load": [load, at], **_start(curve, at)} if load > at else {})
+        earlier = math.floor(min(load - 5, at))
+        return {"how": "load_temp", "curve": curve.name, "from": load, "to": earlier, "fans": fans,
+                **_start(curve, earlier)}
     return None
+
+
+def _start(curve: Curve, end: float) -> dict:
+    """What its lower temperature has to become when the upper one comes down to end: it stays
+    under it."""
+    idle = curve.points[0][0]
+    return {"idle": [idle, end - 5]} if idle >= end else {}
 
 
 def more_offset(fans: list[Fan], step: int) -> dict:
@@ -284,7 +302,8 @@ def kept(change: dict, profile: Profile) -> bool:
     if curve is None or not curve.points:
         return False
     if change["how"] in ("load_speed", "max_speed"):
-        return curve.points[-1][1] >= change["to"] - 1
+        return curve.points[-1][1] >= change["to"] - 1 \
+            and ("load" not in change or curve.points[-1][0] <= change["load"][1] + 1)
     if change["how"] == "load_temp":
         return curve.points[-1][0] <= change["to"] + 1
     if "at" not in change or (speed := curve.at(change["at"])) is None:
@@ -310,15 +329,17 @@ def words(change: dict) -> str:
     if how in ("full", "none"):
         return change["text"]
     who = f"Curve \"{change['curve']}\" ({_list(change['fans'])}): "
-    if how == "load_speed":
-        return who + f"set the load fan speed from {n(change['from'])}% to {n(change['to'])}%"
-    if how == "max_speed":
-        return who + f"set the max. fan speed from {n(change['from'])}% to {n(change['to'])}%"
-    if how == "load_temp":
-        return who + f"set the load temperature from {n(change['from'])}°C to {n(change['to'])}°C"
-    if how == "line":
-        return who + (f"set the max. temperature from {n(change['was_at'])}°C to {n(change['at'])}°C and "
-                      f"the max. speed from {n(change['from'])}% to {n(change['to'])}%")
+    if how in ("load_speed", "max_speed", "load_temp", "line"):
+        speed = f"from {n(change['from'])}% to {n(change['to'])}%"
+        temps = {"load_temp": [change["from"], change["to"]], "line": [change.get("was_at"), change.get("at")]}
+        load, idle = change.get("load") or temps.get(how), change.get("idle")
+        low, top = ("min.", "max.") if how == "line" else ("idle", "load")
+        said = [f"the {name} temperature from {n(was)}°C to {n(to)}°C"
+                for name, (was, to) in ((low, idle or (0, 0)), (top, load or (0, 0))) if was != to]
+        if how != "load_temp":
+            said.append({"load_speed": "the load fan speed ", "max_speed": "the max. fan speed ",
+                         "line": "the max. speed "}[how] + speed)
+        return who + "set " + (", ".join(said[:-1]) + " and " if said[1:] else "") + said[-1]
     if how == "move":
         text = f"move the point at {n(change['at'])}°C from {n(change['from'])}% to {n(change['to'])}%"
     else:

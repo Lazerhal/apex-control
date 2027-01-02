@@ -20,6 +20,7 @@ core temperature, load and memory, through nvidia-smi) are left out.
 import json
 import re
 import urllib.request
+from collections import Counter
 
 # Hardware kinds, from the first part of a SensorId (/amdcpu/0/...) or from the icon's name
 ID_KINDS = {
@@ -188,9 +189,12 @@ def plain_id(sensor_id: str) -> str:
 
 def fan_ids(tree: dict, ignore_fans: tuple[str, ...] = ()) -> dict[str, str]:
     """APEX's name for each of those fans, by its plain_id, which is also how Fan Control names a
-    fan's speed sensor. Older versions of LibreHardwareMonitor give no ids."""
-    ignore = {f.lower() for f in ignore_fans}
-    return {plain_id(fan["id"]): name for name, fan in _named_fans(scan(tree)[0], ignore) if fan["id"]}
+    fan's speed sensor. Left out: one that two chips share, since it doesn't say which fan is meant.
+    Older versions of LibreHardwareMonitor give no ids."""
+    sensors, ignore = scan(tree)[0], {f.lower() for f in ignore_fans}
+    times = Counter(plain_id(s["id"]) for s in sensors if s["type"] == "fan" and s["id"])
+    return {ident: name for name, fan in _named_fans(sensors, ignore)
+            if fan["id"] and times[ident := plain_id(fan["id"])] == 1}
 
 
 def _cpu_temp(all_sensors: list[dict]) -> tuple[dict | None, bool]:

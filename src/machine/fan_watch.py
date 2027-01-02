@@ -89,10 +89,12 @@ def stopped(sensor: str, minutes: list[dict[str, float]], fan: Fan | None, profi
         return None
     if profile is None and sensor != GPU_FAN:
         return None  # no curve to go by, and a fan may well be let rest at this temperature
-    if fan is None and profile and sensor != GPU_FAN and any(
-            not f.rpm_sensor and not f.on_gpu and ((least := profile.least(f)) is None or least < ASKED)
-            for f in profile.fans):
-        return None  # Fan Control doesn't say whose speed this is, and it may be a fan that may rest
+    if fan is None and profile and sensor != GPU_FAN:
+        # Fan Control doesn't say whose speed this is. It may be a fan that may rest, or one that
+        # Fan Control doesn't drive at all
+        maybe = [profile.least(f) for f in profile.fans if not f.rpm_sensor and not f.on_gpu]
+        if not maybe or any(least is None or least < ASKED for least in maybe):
+            return None
     if fan and profile:
         for asked in (profile.speed(fan, m) for m in last):
             # Where its curve doesn't say, it may stand still if it does at the curve's lowest
@@ -110,8 +112,10 @@ def slow(sensor: str, minutes: list[dict[str, float]], fan: Fan | None, profile:
             return profile.speed(fan, values)
         # The card's own fans, on its own curve: 15°C more, and warm, is a good deal more speed
         return values[GPU] * STEP_UP / 15 if sensor == GPU_FAN and GPU in values else None
-    seen = [(a, m[sensor], m) for m in minutes if sensor in m and (a := asked(m)) is not None]
-    now, before = seen[:3], [s for s in seen[3:] if s[1] >= TURNS]
+    def seen(some: list[dict[str, float]]) -> list[tuple[float, float, dict[str, float]]]:
+        return [(a, m[sensor], m) for m in some if sensor in m and (a := asked(m)) is not None]
+    # Now is the newest minutes, whether or not they have the temperature: older ones are no stand-in
+    now, before = seen(minutes[:3 + FRESH])[:3], [s for s in seen(minutes[3:]) if s[1] >= TURNS]
     if len(now) < 3 or not before:
         return None
     least = min(before, key=lambda s: s[0])
@@ -188,24 +192,31 @@ async def watch(db: AsyncSession, now: datetime | None = None) -> list[Reading]:
     switches = await fan_check.read_switches(db, state)
     on = switches[-1] if switches else None
     kept = (state.get("profiles") or {}).get(on["profile"] or "") if on else None
-    profile = fan_curves.parse(kept["config"]) if kept and kept.get("config") else None
+    recent = await store.recent(
+        db, ["fan.%.rpm", GPU_FAN, CPU, GPU, HOTSPOT, r"cpu.power\_w", r"gpu0.power\_w", r"fan\_control.running"],
+        LOOK_BACK)
+    minutes, newest = _by_minute(recent), int(now.timestamp() // 60)
+    running = recent.get(RUNNING) or []
+    runs = running[0][1] != 0 if running and newest - running[0][0].timestamp() // 60 <= FRESH else None
+    # While Fan Control is closed its curves decide nothing: the board and the card do
+    profile = fan_curves.parse(kept["config"]) if runs is not False and kept and kept.get("config") else None
     by_rpm = {f.rpm_sensor: f for f in profile.fans if f.rpm_sensor} if profile else {}
     for fan in profile.fans if profile else ():
         if fan.on_gpu:  # the card's speed is one reading, whichever of its fans
             by_rpm.setdefault(GPU_FAN, fan)
     fans = await turning_fans(db, now)
-    recent = await store.recent(
-        db, ["fan.%.rpm", GPU_FAN, CPU, GPU, HOTSPOT, r"cpu.power\_w", r"gpu0.power\_w", r"fan\_control.running"],
-        LOOK_BACK)
-    minutes = _by_minute(recent)
     since = int(on["at"].timestamp() // 60) if on else 0
-    newest = int(now.timestamp() // 60)
+    # A fan's speed is held against what asked for it: these curves, with Fan Control open or closed
+    # as it is now
+    curves_since = fan_check.curves_since(kept) if profile else None
+    other = next((at for at, value in running if (value != 0) != runs), None) if runs is not None else None
+    fans_since = max(since, *(int(at.timestamp() // 60) for at in (curves_since, other) if at), 0)
     values: dict[str, float | None] = {}
     for sensor in sorted(fans):
         if newest - max((m for m in minutes if sensor in minutes[m]), default=0) > FRESH:
             continue  # silent: said as that
         # The Windows side sends at its own moment, so the newest minute may not have it yet
-        its = [(m, minutes[m]) for m in sorted(minutes, reverse=True) if m > since and sensor in minutes[m]]
+        its = [(m, minutes[m]) for m in sorted(minutes, reverse=True) if m > fans_since and sensor in minutes[m]]
         # Minutes in a row: after a gap (the PC asleep, the agent stopped) the count starts again
         row = [v for n, (m, v) in enumerate(its) if its[0][0] - m <= n + FRESH]
         fan, name = by_rpm.get(sensor), part_of(sensor)
@@ -222,8 +233,8 @@ async def watch(db: AsyncSession, now: datetime | None = None) -> list[Reading]:
             values[f"watch.warm.{part}.at_c"] = warmer(part, steady, kept["usual"])
     for name, minutes_silent in (await silent(db, fans, now)).items():
         values[f"watch.silent.{name}.for_min"] = minutes_silent
-    if (running := recent.get(RUNNING)) and newest - running[0][0].timestamp() // 60 <= FRESH:
-        values["watch.fan_control.closed"] = float(running[0][1] == 0)
+    if runs is not None:
+        values["watch.fan_control.closed"] = float(not runs)
     if state.get("profiles"):
         current = (await morpheus.last_mode(db))["current"]
         for mode, wrong in wrong_profile(current and current["mode"], switches,
