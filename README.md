@@ -27,6 +27,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/gpu_backlog/` — Nightly GPU backlog: the search index, and which kinds of work this PC's models can do
 - `src/site_look.py` — Oracle's daily look at the live pages, with pictures by `src/browser.py`
 - `src/forge_look.py` — Says on a Forge PR what looks broken on the pages it changes
+- `src/workflow.py` — The Workflow page: every job from idea to live, and whose turn it is
 - `src/supervisor.py` — Supervisor: checks that everything runs, alerts through Austin
 - `src/machine/` — Machine readings: GPU, VRAM, CPU, memory, disks, temperatures and fans, with history and alerts
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
@@ -803,6 +804,35 @@ backlog and what is built. The Ideas page says the same under each idea, and Wai
 - **Forge's own GitHub login** (`FORGE_GH_CONFIG_DIR`) doesn't see a new private repo by itself: invite that
   account with write access on GitHub (the repo's Settings, Collaborators) before the first build, and
   accept it there. Otherwise the build fails with git's reason, and you can ask again.
+
+### The Workflow page
+
+The Workflow page (`/dashboard/workflow`) shows every job on its way: Idea, Spec, Your OK, Build, Review, Live.
+A job is an idea, or a change request for Forge; an idea and its first build are one job, under the idea's
+title. Orange waits for your OK, blue is being worked on now (the line to the next stage runs), red needs a
+look. A job that gets further glides to its new stage while you watch.
+
+Each part is read from what the steps keep (`GET /api/workflow`, `src/workflow.py`), and the page changes
+nothing. A card leads to where you decide: the Approvals page, the Ideas page or the pull request, because an
+approval is for the whole text of its request and a card has no room for that. Approvals that belong to no job
+(a newsletter, a machine mode) are counted above the stages. Merged and failed requests stay for 14 days;
+hidden ones, parked projects, the backlog and dropped ideas are in no stage.
+
+What it can say about the last two stages is what APEX can see:
+
+- **Review:** whether the pull request is still open and how GitHub's checks stood at the GitHub ingestor's
+  last read, up to 30 minutes ago. What Grok, CodeRabbit or Greptile said is only on the pull request.
+- **Live:** whether the pull request is in the version that runs. For APEX that is the commit in its own
+  folder, which `apex-deploy` updates: until then the card says it isn't deployed yet. For a project on
+  Railway or Render it is the commit the service names, looked up in the project's checkout (`local_path`).
+  Where that can't be read, or the merges keep no pull request number, the card says "Merged" and that APEX
+  can't tell.
+
+The page looks again when the event stream brings something about a job, and once a minute besides. During a
+game (`/gpu gaming`, or Morpheus sees one) or a shutdown it closes the stream, looks once a minute and nothing
+on it moves. In a hidden tab it does nothing, and a device that asks for less motion gets none.
+
+There is nothing to set up.
 
 ### /idea: idea intake
 
