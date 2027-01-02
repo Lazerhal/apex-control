@@ -44,11 +44,11 @@ def site(url: str) -> str:
 
 def same_page(one: str, other: str) -> bool:
     """Whether two addresses differ only in http or https, www. or a slash at the end. A port is another
-    place, apart from those two's own."""
+    place, apart from the scheme's own."""
     def plain(url: str):
         parts = urlsplit(url)
         return (parts.hostname or "").lower().removeprefix("www."), \
-            None if parts.port in (80, 443) else parts.port, parts.path.rstrip("/"), parts.query
+            None if parts.port == {"http": 80, "https": 443}.get(parts.scheme) else parts.port, parts.path.rstrip("/"), parts.query
     return plain(one) == plain(other)
 
 

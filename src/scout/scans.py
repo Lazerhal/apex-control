@@ -446,7 +446,7 @@ async def _look_at(run: _Run, rival: Rival, old: Rival | None, words: dict[str, 
         return old, {}      # no room or time was left for it: it is as it was, and no miss
 
     def same_kind(texts) -> bool:
-        return rules.speaks_of(" ".join(words.values()), rival.name, texts)
+        return rules.speaks_of(" ".join(words.values()), run.about.removeprefix(f"{run.name}: "), rival.name, texts)
     fits = same_kind(p.text for p in own)   # its site can have come to sell something else
     if not fits or not any(p.whole for p in own) or (old and old.price is None):
         results = await run.search(f"{rival.name} {words['what']} pricing") if not run.late() else []

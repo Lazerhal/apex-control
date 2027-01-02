@@ -362,7 +362,10 @@ COMMON = frozenset("the a an and of for forum forums newsletter directory commun
                    "official weekly daily io com net org co inc llc".split())
 
 GENERIC = frozenset("best free site website websites apps tools service services platform program system maker "
-                    "generator with your home".split())
+                    "generator with your home people person makes make made that their them they this from into have "
+                    "does what when where which while for free each every everyone anyone things thing "
+                    # On any page with prices
+                    "plan plans price prices pricing month monthly year yearly".split())
 
 
 def slug(name: str) -> str:
@@ -448,12 +451,14 @@ def on_its_site(name: str, url: str) -> bool:
     return label in own or len(letters) >= 5 and AROUND.fullmatch(label)[1] in own
 
 
-def speaks_of(what: str, name: str, texts: Iterable[str]) -> bool:
+def speaks_of(what: str, about: str, name: str, texts: Iterable[str]) -> bool:
     """Whether pages have a word of what the product is, its name apart. Another company of the same name
-    has none."""
-    words = [w[:5] for w in re.findall(r"[a-z]{4,}", what.lower()) if w not in COMMON and w not in GENERIC]
+    has none. about: the project's description, for when what has only words like "web app"."""
+    def telling(text: str) -> list[str]:
+        return [w[:5] for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in COMMON and w not in GENERIC]
+    words = telling(what) or telling(about)
     bare = [re.sub(re.escape(name), " ", text, flags=re.IGNORECASE) for text in texts]
-    return not words or any(re.search(rf"\b{re.escape(w)}", text, re.IGNORECASE) for text in bare for w in words)
+    return any(re.search(rf"\b{re.escape(w)}", text, re.IGNORECASE) for text in bare for w in words)
 
 
 def its_address(name: str, urls: Iterable[str]) -> str | None:

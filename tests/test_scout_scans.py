@@ -154,6 +154,8 @@ async def test_a_page_is_named_by_where_it_was_found():
     web.pages["https://a.example/q"], web.pages["https://a.example:8443/q"] = to("https://a.example:8443/q"), "<p>Other words</p>"
     assert (await reader.read(SearchResult("https://a.example/q", "Q", ""))).url == "https://a.example:8443/q"
     assert scan_web.same_page("http://a.example:80/p", "https://www.a.example:443/p/")
+    assert not scan_web.same_page("https://a.example:80/p", "https://a.example/p")
+    assert not scan_web.same_page("http://a.example:443/p", "http://a.example/p")
     # https, www. and a slash at the end make no other page: it keeps the address the last scan knows
     assert (await reader.read(SearchResult("http://a.example/p", "P", ""))).url == "http://a.example/p"
 
@@ -718,8 +720,26 @@ async def test_another_companys_site_is_not_the_competitors(url, text):
     assert "$99" not in found.model_dump_json()
 
 
-async def test_a_site_that_came_to_sell_something_else():
+def test_what_kind_of_product_a_page_is_about():
+    about = "Makes a deck plan for people who build."
+    assert scan_rules.speaks_of("deck design tool", "", "DeckPro", ["It draws decks."])
+    assert not scan_rules.speaks_of("deck design tool", "", "DeckPro", ["DeckPro sells insurance."])
+    # Words that fit any product tell nothing: then the description's are used, and without any it isn't known
+    assert scan_rules.speaks_of("web app", about, "DeckPro", ["It draws decks."])
+    assert not scan_rules.speaks_of("web app", about, "DeckPro", ["DeckPro sells insurance to people on the web."])
+    assert not scan_rules.speaks_of("web app", "", "DeckPro", ["DeckPro sells insurance."])
+
+
+@pytest.mark.parametrize("words", [WORDS, {"what": "web app", "audience": "home", "topic": "web"}])
+async def test_a_site_that_came_to_sell_something_else(words):
     """The same name and address, another trade: no price of it, and no change."""
+    def rival_answers():
+        return {**globals()["rival_answers"](), scans.WORDS: words}
+
+    def rival_web():
+        web = globals()["rival_web"]()
+        web["found"] |= {"best web app": web["found"]["best deck design tool"], "DeckPro web": web["found"]["DeckPro deck"]}
+        return web
     first = await scans.scan(COMPETITORS, a_project(), None, make_tools(Web(**rival_web()), Model("nvidia", rival_answers())))
     web = Web(**rival_web())
     web.pages["https://deckpro.example/pricing"] = "<p>DeckPro sells insurance.</p><p>Plans from $99 a month.</p>"
@@ -728,7 +748,7 @@ async def test_a_site_that_came_to_sell_something_else():
     assert "$99" not in second.model_dump_json()
     # A pricing page needn't say what it is for, when a search still shows it
     web.pages["https://deckpro.example/pricing"] = "<p>Plans from $12 a month.</p>"
-    web.found["DeckPro deck"] = [("https://deckpro.example/pricing", "DeckPro designs your deck")]
+    web.found["DeckPro deck"] = web.found["DeckPro web"] = [("https://deckpro.example/pricing", "DeckPro designs your deck")]
     deck, *_ = (third := await scans.scan(COMPETITORS, a_project(), first, make_tools(web, Model("nvidia", rival_answers())))).rivals
     assert (deck.misses, deck.price.quote) == (0, "Plans from $12 a month") and third.changes[0].kind == "price"
 
