@@ -880,6 +880,7 @@ export default function MachinePage() {
         const loadedAt = Date.now();
         // The first time, all but the charts shows at once: a power outage and its Cancel don't wait
         setData(prev => prev ?? { now, charts, hours: span, loadedAt, rules: rules ?? [], alerts, gpu, history: {} });
+        if (shownHours.current === null) setLoadError(null);
         const loaded = await Promise.all(charts.map(c => loadHistory(c, span)));
         if (id !== latestLoad.current) return;
         // A new range none of whose charts loaded is a failed range change: keep the charts shown

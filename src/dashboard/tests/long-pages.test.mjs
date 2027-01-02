@@ -188,6 +188,19 @@ describe('the Machine page', () => {
     assert.doesNotMatch(words(tree), /could not be loaded/);
   });
 
+  test('readings that come after a failed first load take its error away, before the charts are there', async () => {
+    let asked = 0;
+    const answer = api({ '/api/machine/now': down, '/api/machine/fans': noFans });
+    const page = await open('app/dashboard/machine/page.tsx', async url => {
+      if (url.startsWith('/api/machine/history')) return new Promise(() => {});
+      return url === '/api/machine/now' && ++asked > 1 ? structuredClone(ANSWERS[url]) : answer(url);
+    });
+    assert.equal(alerts(page.tree).length, 1);
+    await page.tick();
+    assert.deepEqual(alerts(page.tree), []);
+    assert.ok(headings(page.tree).includes('Now'));
+  });
+
   test('Refresh after a first load that failed shows that it loads', async () => {
     for (const [name, path, loading] of [['machine', '/api/machine/now', 'Loading the newest readings...'], ['reuse', '/api/reuse', 'Loading the registry and the suggestions...']]) {
       let asked = 0;
