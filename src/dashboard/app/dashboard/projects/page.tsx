@@ -48,7 +48,7 @@ export default function ProjectsPage() {
     <div>
       <div style={{ marginBottom: '24px' }}>
         <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Projects</h1>
-        <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>{projects.length} total</p>
+        {(!failed || projects.length > 0) && <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>{projects.length} total</p>}
         {failed && <p role="alert" style={{ fontSize: '13px', color: '#EF4444', margin: '8px 0 0' }}>Could not load the projects. Refresh the page.</p>}
       </div>
 
