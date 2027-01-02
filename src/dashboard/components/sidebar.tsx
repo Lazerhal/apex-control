@@ -16,6 +16,7 @@ const NAV = [
   { href: '/dashboard/forge', label: 'Forge', icon: '⚒' },
   { href: '/dashboard/scout', label: 'Scout', icon: '⌕' },
   { href: '/dashboard/images', label: 'Images', icon: '▨' },
+  { href: '/dashboard/ventures', label: 'Ventures', icon: '◐' },
   { href: '/dashboard/approvals', label: 'Approvals', icon: '✓' },
   { href: '/dashboard/machine', label: 'Machine', icon: '▣' },
   { href: '/dashboard/integrations', label: 'Integrations', icon: '⇄' },

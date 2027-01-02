@@ -56,6 +56,28 @@ describe('parseEvent and labels', () => {
   test('formatTime survives a bad date', () => {
     assert.equal(feed.formatTime('nope'), '—');
   });
+  test('formatTime shows only the time of day for today', () => {
+    const now = new Date(2026, 0, 15, 12, 0, 0);
+    const iso = new Date(2026, 0, 15, 9, 30, 45).toISOString();
+    const time = new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    assert.equal(feed.formatTime(iso, now.getTime()), time);
+  });
+  test('formatTime puts the short month and day before the time when the event is not from today', () => {
+    const now = new Date(2026, 0, 15, 12, 0, 0);
+    const iso = new Date(2026, 0, 14, 9, 30, 45).toISOString();
+    const d = new Date(iso);
+    const day = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    assert.equal(feed.formatTime(iso, now.getTime()), `${day} ${time}`);
+  });
+  test('formatTime includes the day for an event from another year', () => {
+    const now = new Date(2026, 0, 1, 0, 30, 0);
+    const iso = new Date(2025, 11, 31, 23, 45, 0).toISOString();
+    const d = new Date(iso);
+    const day = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    assert.equal(feed.formatTime(iso, now.getTime()), `${day} ${time}`);
+  });
 });
 
 function harness({ fetchEvents } = {}) {

@@ -150,6 +150,12 @@ describe('paths and messages', () => {
     assert.equal(lib.decisionPath(req(1), 'approve'), '/api/approvals/00000000-0000-0000-0000-000000000001/approve');
     assert.equal(lib.decisionPath({ id: '../x?y' }, 'reject'), '/api/approvals/..%2Fx%3Fy/reject');
   });
+  test('a Ventures draft is approved in the version that was shown', () => {
+    assert.deepEqual(lib.approveBody({ proposed_action: { draft: { version: 2 } } }), { draft_version: 2 });
+    for (const proposed_action of [{}, { draft: null }, { draft: 'x' }, { draft: {} }, null]) {
+      assert.equal(lib.approveBody({ proposed_action }), undefined);
+    }
+  });
   test('errors say what happened', () => {
     assert.equal(lib.decisionError('A-1', 'approve', 403), 'Only the owner may approve A-1.');
     assert.equal(lib.decisionError('A-1', 'reject', 404), 'A-1 no longer exists.');

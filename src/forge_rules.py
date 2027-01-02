@@ -39,10 +39,20 @@ PUBLIC_REPO_KEYS = frozenset(PUBLIC_REPOS)
 OUTSIDE_MODELS = frozenset({"nemotron", "grok"})
 
 PROJECT_KEY_PATTERN = r"^[A-Z]{2,5}$"
+# Words of Austin's commands that stand where a project key may, so a project with one as its key could
+# not be named there: /forge GROK Add a page would be Grok's job for a project ADD
+RESERVED_KEYS = frozenset({"GROK", "LITE", "HIDE", "TODAY"})
 
 
 def can_transition(current: str, new: str) -> bool:
     return new in TRANSITIONS.get(current, frozenset())
+
+
+def key_refusal(key: str) -> str | None:
+    """Why no project may get this key, or None. Its form is PROJECT_KEY_PATTERN's to check."""
+    if key in RESERVED_KEYS:
+        return f"{key} can't be a project key: it is a word in Austin's commands"
+    return None
 
 
 def model_refusal(model: str, project_key: str) -> str | None:

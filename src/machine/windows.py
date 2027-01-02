@@ -35,6 +35,8 @@ EXPECTED = {
     "gpu0.fan.rpm": "GPU fan speed, where WSL's nvidia-smi has none",
     "board.temp_c": "Motherboard temperature",
     "fan.<name>.rpm": "Each fan LibreHardwareMonitor shows, named with fan_name()",
+    "fan_control.running": "1 while Fan Control runs on Windows, else 0 (sent once the agent's "
+                           "settings list a Fan Control config)",
     "drive.<letter>.temp_c": "Each drive's temperature, e.g. drive.c.temp_c (the agent's "
                              "drive_letters; without one, the drive's name)",
     "ups.on_battery": "1 while the PC runs on the UPS's battery, else 0",
