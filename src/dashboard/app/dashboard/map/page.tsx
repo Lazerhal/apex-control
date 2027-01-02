@@ -110,7 +110,8 @@ export default function MapPage() {
   const [allowed, setAllowed] = useState({ busy: false, motion: false });
   const [stopNow, setStopNow] = useState<boolean | null>(null);
   const [fullNow, setFullNow] = useState<boolean | null>(null);
-  const leave = useRef<HTMLButtonElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null); // the button that opens or leaves the full screen
+  const wasFull = useRef(false);
   const cover = useRef<HTMLElement>(null);
   const lessMotion = useSyncExternalStore(watchMotion, () => window.matchMedia(LESS_MOTION).matches, () => true);
   const wide = useSyncExternalStore(watchWide, () => window.matchMedia(WIDE).matches, () => false);
@@ -127,6 +128,8 @@ export default function MapPage() {
     createSource: () => new EventSource('/api/proxy/api/events/stream', { withCredentials: true }),
     onMap: (next, fresh) => {
       setMap(next);
+      // A picked project that is gone. The scene says so too, but only while it is shown
+      setSelected(was => ([...next.modules, ...next.projects].some(m => m.id === was) ? was : null));
       setLoadedAt(Date.now());
       setFailed(false);
       if (fresh.length) setTrips(fresh);
@@ -157,7 +160,13 @@ export default function MapPage() {
     document.documentElement.requestFullscreen?.().catch(() => {});
   };
   useEffect(() => {
-    if (!covers || !cover.current) return;
+    if (!covers || !cover.current) {
+      // The button that was pressed is gone: the one in its place gets the keyboard
+      if (wasFull.current) toggle.current?.focus({ preventScroll: true });
+      wasFull.current = false;
+      return;
+    }
+    wasFull.current = true;
     const changed = () => { if (!document.fullscreenElement) setFullNow(false); };
     // In the Go to list, Escape closes the list
     const pressed = (e: KeyboardEvent) => { if (e.key === 'Escape' && !(e.target instanceof HTMLSelectElement)) setFullNow(false); };
@@ -166,7 +175,7 @@ export default function MapPage() {
     const before = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const giveBack = onlyThis(cover.current);
-    leave.current?.focus({ preventScroll: true });
+    toggle.current?.focus({ preventScroll: true });
     return () => {
       document.removeEventListener('fullscreenchange', changed);
       document.removeEventListener('keydown', pressed);
@@ -202,7 +211,7 @@ export default function MapPage() {
       )}
       {draw.show && mine && <button style={button} onClick={() => setSelected(null)}>Back to the whole map</button>}
       {draw.show && (draw.moving || still) && <button style={button} onClick={() => stop(!still)}>{still ? 'Let it move' : 'Stand still'}</button>}
-      {full ? <button ref={leave} style={button} onClick={() => setFullNow(false)}>Leave full screen</button> : <button style={button} onClick={openFull}>Full screen</button>}
+      {full ? <button ref={toggle} style={button} onClick={() => setFullNow(false)}>Leave full screen</button> : <button ref={toggle} style={button} onClick={openFull}>Full screen</button>}
     </>
   );
   const lists = map && (
@@ -271,7 +280,7 @@ export default function MapPage() {
             <>
               {lists}
               <p style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.6, maxWidth: '85ch', margin: '12px 0 0' }}>
-                Traffic is counted from what APEX wrote down in the last {map.hours} hours. Not everything says who asked for it, and jobs that run many times a day only write down a failure, so a module can be busier than its lines show. A line has 24 dots at most, and the ball in the middle holds the day’s events, 600 at most.
+                Traffic is counted from what APEX wrote down in the last {map.hours} hours. Not everything says who asked for it, and jobs that run many times a day only write down a failure, so a module can be busier than its lines show. A line has a dot for each event of the last 15 minutes, 24 at most, and ten more while work runs there. The ball in the middle holds the day’s events, 600 at most.
                 {map.projects_left_out > 0 && ` ${map.projects_left_out} ${map.projects_left_out === 1 ? 'project' : 'projects'} that changed the longest ago ${map.projects_left_out === 1 ? 'is' : 'are'} left out.`}
               </p>
             </>

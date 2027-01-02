@@ -499,19 +499,22 @@ describe('the scene', () => {
   });
   test('tilted by hand, nothing leaves the picture either', () => {
     const projects = Array.from({ length: 12 }, (_, i) => project(`P${i}`, { color: i }));
-    for (const pull of [-400, 400]) {
+    for (const [pull, moving] of [[-400, false], [400, false], [-400, true], [400, true]]) {
       const h = still(mapOf({ modules: Object.keys(nexus.SPOTS).map(id => mod(id)), projects }));
       Object.assign(h.box, { clientWidth: 3840, clientHeight: 2160 });
       h.resize();
       h.run();
       const before = h.scene.view.far;
+      h.scene.setMoving(moving);
+      h.run(40);
       send(h, 'pointerdown', 500, 280);
       send(h, 'pointermove', 500, 280 + pull);
-      h.run();
+      h.run(moving ? 40 : 200); // moving, already in the first frame
       for (const [id, node] of h.scene.nodes) {
         const at = node.at.clone().project(h.scene.camera);
-        assert.ok(Math.abs(at.x) < 1 && Math.abs(at.y) < 1, `${id} pulled by ${pull}`);
+        assert.ok(Math.abs(at.x) < 1 && Math.abs(at.y) < 1, `${id} pulled by ${pull}${moving ? ', moving' : ''}`);
       }
+      h.scene.setMoving(false);
       h.scene.select('core');
       h.scene.select(null);
       h.run();
@@ -766,7 +769,7 @@ describe('the scene', () => {
     h.resize();
     h.run();
     const shown = [...h.scene.nodes.values()].filter(n => n.box.shown);
-    assert.ok(shown.length < 3 && shown.every(n => n.label.style.opacity === '1'));
+    assert.ok(shown.length > 0 && shown.length < 3 && shown.every(n => n.label.style.opacity === '1'));
   });
   test('numbers at the sides push the camera back', () => {
     const h = still();

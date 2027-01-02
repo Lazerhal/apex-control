@@ -574,7 +574,12 @@ export class NexusScene {
       this.goal.turn = this.goal.tilt = null; // your hand wins
       this.view.turn -= dx * 0.006;
       this.view.tilt = Math.min(TILT.max, Math.max(TILT.min, this.view.tilt + dy * 0.005));
-      if (!this.selected) this.goal.far = this.wholeFar();
+      if (!this.selected) {
+        // At once, as the tilt is. What is left of a flight back goes on
+        const far = this.wholeFar();
+        this.view.far += far - this.goal.far;
+        this.goal.far = far;
+      }
       this.ask();
     });
     const end = (e: Event) => {
