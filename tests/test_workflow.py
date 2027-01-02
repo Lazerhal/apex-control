@@ -328,9 +328,17 @@ async def test_apex_itself_is_live_once_its_folder_has_the_change(client, db, sh
     assert await only(client, "state", "now") == ("live", "Live: it is in the version that runs on this PC.")
     # A deploy under way: what it brings isn't live yet, what was there before still is
     note, live = tmp_path / "live" / ".git" / "apex-deploy-unfinished", tmp_path / "live"
-    for version, state in (("HEAD~1", "waiting"), ("HEAD", "live"), (None, "waiting")):
+    for version, state in (("HEAD~1", "waiting"), ("HEAD", "live"), (None, "merged")):
         note.write_text(git(live, "rev-parse", version) + "\n" if version else "damaged")
         assert await only(client, "state") == (state,)
+    # Git that doesn't say whether one is under way is no deploy under way
+    async def half(folder, *arguments, timeout):
+        if "--git-path" in arguments:
+            raise workflow.GitFailed("no answer in time")
+        return await real(folder, *arguments, timeout=timeout)
+    real = workflow.git
+    monkeypatch.setattr(workflow, "git", half)
+    assert await only(client, "state", "now") == ("merged", "Merged. APEX can’t tell whether it is deployed.")
 
 
 async def test_a_project_with_no_record_of_its_deploys(client, db, shop):
@@ -396,6 +404,15 @@ async def test_a_project_with_two_services(client, db, shop, tmp_path):
         "live", "Live: worker on Railway runs it. web on Railway ran an older version when APEX last looked.")
     await db.execute("update service_reads set status = 'FAILED' where name = 'web'")
     assert await only(client, "state", "now") == ("trouble", "Merged, and the newest deploy of web on Railway failed.")
+    # Taken back, and one of the two still runs the version that has it
+    gone, = commits(tmp_path / "shop", 'Revert "Widen (#12)" (#13)')
+    await db.execute("delete from service_reads")
+    await host(db, shop, new, name="worker")
+    await host(db, shop, f"SUCCESS {gone} x", name="web")
+    assert await only(client, "state", "now") == (
+        "live", "Live: worker on Railway runs it. web on Railway ran one it was taken out of.")
+    await db.execute("delete from service_reads where name = 'worker'")
+    assert await only(client, "state", "now") == ("merged", "Merged, and reverted since.")
 
 
 async def test_a_service_read_long_ago_is_not_called_older(client, db, shop, tmp_path):

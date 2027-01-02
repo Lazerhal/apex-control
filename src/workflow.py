@@ -198,7 +198,7 @@ async def _look_up(repos: Repos, folder: Path, commit: str, cr: ChangeRequest, p
 
 async def _left_from(repos: Repos, folder: Path) -> str | None:
     """While a deploy is at work, or stopped halfway: the version from before it, which
-    infra/pc/apex-deploy notes until all is done. Empty: the note can't be read."""
+    infra/pc/apex-deploy notes until all is done. Empty: it can't be told."""
     path = (await repos.ask(folder, "rev-parse", "--git-path", "apex-deploy-unfinished") or "").strip()
     if not path:
         return ""
@@ -229,7 +229,10 @@ async def _merged(cr: ChangeRequest, project: Project, known: "Known") -> tuple[
         if there == OUT:
             return YOURS, f"Merged, not deployed yet. “deploy {project.key}” puts it live."
         before = await _left_from(repos, ROOT)
-        if before is not None and not (before and await _look_up(repos, ROOT, before, cr, project) == IN):
+        was = IN if before is None else await _look_up(repos, ROOT, before, cr, project) if before else None
+        if was is None:
+            return MERGED, "Merged. APEX can’t tell whether it is deployed."
+        if was != IN:
             return WAITING, "Merged. The deploy that brings it isn’t finished."
         return LIVE, "Live: it is in the version that runs on this PC."
     if not hosts:
@@ -246,14 +249,14 @@ async def _merged(cr: ChangeRequest, project: Project, known: "Known") -> tuple[
             return IN
         return await _look_up(repos, folder, found[1], cr, project) if folder and folder.is_dir() else None
 
-    runs, ran, older, failed = [], [], [], []
+    runs, ran, older, failed, rid = [], [], [], [], []
     for row in hosts:
         feed = feed_from_row(row, known.now)
         name = f"{feed.name} on {feed.source_name}" if len(hosts) > 1 and feed.name else feed.source_name
         there = await has(feed, "Live")
         if there == REVERTED:
-            return back
-        if there == IN:
+            rid.append(name)
+        elif there == IN:
             (runs if feed.state == "ok" else ran).append(name)  # a read that failed keeps the last good one
         elif feed.state == "ok":
             # Only a deploy that had it: one that failed before the merge, or after, says nothing about it
@@ -265,7 +268,10 @@ async def _merged(cr: ChangeRequest, project: Project, known: "Known") -> tuple[
         return TROUBLE, f"Merged, and the newest deploy of {' and '.join(failed)} failed."
     if runs:
         rest = f" {' and '.join(older)} ran an older version when APEX last looked." if older else ""
+        rest += f" {' and '.join(rid)} ran one it was taken out of." if rid else ""
         return LIVE, f"Live: {' and '.join(runs)} {'runs' if len(runs) == 1 else 'run'} it.{rest}"
+    if rid:
+        return back
     if ran:
         return MERGED, f"Merged. {' and '.join(ran)} ran it, but APEX couldn’t look again lately."
     if older:

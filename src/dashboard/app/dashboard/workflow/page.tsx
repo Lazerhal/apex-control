@@ -21,7 +21,7 @@ const STATUS: Record<WatchStatus, { text: string; color: string }> = {
   hidden: { text: 'Paused', color: '#9CA3AF' },
 };
 
-const SHOWN = 6; // of a stage's jobs, until he asks for all
+const SHOWN = 6; // of a stage's jobs, and each one that needs a look, until he asks for all
 const GLIDE_MS = 700;
 
 const cards = (route: HTMLElement | null) => Array.from(route?.querySelectorAll<HTMLElement>('[data-job]') ?? []);
@@ -147,7 +147,7 @@ export default function WorkflowPage() {
             <ol className={styles.stages}>
               {board.stages.map((stage, i) => {
                 const jobs = board.jobs.filter(job => job.stage === stage.id);
-                const list = all.has(stage.id) ? jobs : jobs.slice(0, SHOWN);
+                const list = all.has(stage.id) ? jobs : jobs.filter((job, n) => n < SHOWN || job.state === 'trouble');
                 return (
                   <li key={stage.id} className={styles.stage} data-gate={stage.id === 'approval'}
                     data-moving={jobs.some(job => job.state === 'moving')} data-waits={jobs.some(job => job.state === 'approval')}>
