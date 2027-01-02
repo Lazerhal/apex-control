@@ -876,6 +876,9 @@ To choose something yourself, ask again with it; the new request replaces the on
 
     /build 3fa2c1 repo key=QTR name=Quote tracker type=saas folder=quote-tracker
 
+No project can have `GROK`, `LITE`, `HIDE` or `TODAY` as its key: Austin reads those as words of a command
+(`/forge grok ...`), so the project could not be named there.
+
 What you read is what is made: the job works it out again and compares it with the text you approved.
 When the spec, the templates or anything else changed since, it makes nothing and says so, in Telegram and
 on the Ideas page. It never
@@ -1516,7 +1519,8 @@ By hand, whatever the hour:
 .venv/bin/python -m src.gpu_backlog run     # its work now; it still gives way, Ctrl+C stops it
 ```
 
-`GPU_BACKLOG=false` turns all of it off.
+`GPU_BACKLOG=false` turns all of it off, `run` too. To run it once all the same, put the setting in front:
+`GPU_BACKLOG=true .venv/bin/python -m src.gpu_backlog run`. `check` still asks each model its one question.
 
 **Comparing with Claude (paid, off).** It asks `claude-sonnet-5-6` each sample once and keeps the answer,
 so the whole comparison is one cost of about $0.25, not one a night. Only kinds of work that a model

@@ -124,6 +124,11 @@ describe('statusOptions', () => {
     const list = [idea(1, { status: 'scored' }), idea(2), idea(3, { status: 'backlog' }), idea(4, { status: 'scored' })];
     assert.deepEqual(ideas.statusOptions(list), ['new', 'backlog', 'scored']);
   });
+  test('keeps the picked one when no idea has it any more', () => {
+    assert.deepEqual(ideas.statusOptions([idea(1)], 'spec_ready'), ['new', 'spec_ready']);
+    assert.deepEqual(ideas.statusOptions([idea(1)], 'new'), ['new']);
+    assert.deepEqual(ideas.statusOptions([idea(1)], 'all'), ['new']);
+  });
   test('is empty with no ideas', () => {
     assert.deepEqual(ideas.statusOptions([]), []);
   });

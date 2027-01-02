@@ -495,7 +495,7 @@ def _in_own_words(text: str) -> Understood | None:
     # "idea 3fa2c1 money ...": about one that is there. known_idea in bot.py looks whether it is. Said
     # any other way ("an idea for 2027 reach goals") it is a new one
     about = re.fullmatch(r"idea\s+(.+)", text, re.IGNORECASE | re.DOTALL)
-    if about and intake.names_an_idea(about.group(1), intake.REF_NO_WORD):
+    if about and intake.names_an_idea(about.group(1), intake.REF_SAID):
         return Understood(ASK, f"/idea {about.group(1)}")
     m = _IDEA.fullmatch(text)
     command = idea_command(m.group("rest").strip(" \t\r\n,:;")) if m else None
