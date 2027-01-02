@@ -4,7 +4,6 @@ import { ApiError, api, apiFetch } from '@/lib/api';
 import { ago } from '@/lib/findings';
 import {
   MAX_LIMIT,
-  MAX_PROMPT,
   MOST_AT_ONCE,
   PAGE,
   SHAPES,
@@ -286,7 +285,6 @@ export default function ImagesPage() {
           onChange={e => setForm(f => ({ ...f, prompt: e.target.value }))}
           placeholder="What should be in the image? Say what it shows, where, the light and the style"
           aria-label="What should be in the image"
-          maxLength={MAX_PROMPT}
           rows={3}
           style={{ ...field, width: '100%', resize: 'vertical' }}
         />

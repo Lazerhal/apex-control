@@ -572,11 +572,14 @@ async def test_one_that_fails_does_not_keep_the_rest(maker, comfyui):
     assert now(maker, second).status == "made"
 
 
-@pytest.mark.parametrize("times, status", [(1, "made"), (3, "failed")])
-async def test_one_that_runs_out_of_memory_is_made_again_three_times_at_most(maker, comfyui, times, status):
+@pytest.mark.parametrize("times, status, kind, message", [
+    (1, "made", "torch.OutOfMemoryError", "Allocation failed"), (3, "failed", "torch.OutOfMemoryError", None),
+    (1, "made", "RuntimeError", "CUDA error: Out of memory")])
+async def test_one_that_runs_out_of_memory_is_made_again_three_times_at_most(
+        maker, comfyui, times, status, kind, message):
     async def full():
         comfyui.fail = {"status_str": "error", "messages": [["execution_error", {
-            "node_type": "VAEDecode", "exception_type": "torch.OutOfMemoryError"}]]} \
+            "node_type": "VAEDecode", "exception_type": kind, "exception_message": message}]]} \
             if len(comfyui.graphs) <= times else None
     comfyui.during = full
     picture, = await ask(maker)

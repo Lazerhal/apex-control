@@ -226,7 +226,8 @@ def _failure(status: dict) -> ComfyError:
                 return ComfyError("The image was stopped")
             if kind == "execution_error":
                 error = _short(about.get("exception_type") or "error")
-                if "OutOfMemory" in error:
+                # Not every part of PyTorch has a kind of its own for it
+                if "OutOfMemory" in error or "out of memory" in str(about.get("exception_message")).lower():
                     return NoMemory("The graphics card ran out of memory")
                 return ComfyError(f"ComfyUI failed in {_short(about.get('node_type') or 'a step')} ({error})")
     return ComfyError("ComfyUI failed without saying why")
