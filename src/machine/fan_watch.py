@@ -186,12 +186,13 @@ async def unused_plugs(db: AsyncSession, now: datetime) -> set[str]:
         newest = await db.scalar(select(func.max(hourly.hour)).where(fans))
         found = await db.scalars(select(hourly.sensor).where(fans).group_by(hourly.sensor)
                                  .having(func.max(hourly.max_value) <= STOPPED, func.count() >= UNUSED_AFTER))
-        _unused = (now, set(found) - _own(await fan_check.load_state(db)), newest or now)
+        _unused = (now, set(found), newest or now)
     if not _unused[1]:
         return set()
+    unused = _unused[1] - _own(await fan_check.load_state(db))
     raw = MachineReading  # what came after the newest hour that is summed up
-    return _unused[1] - set(await db.scalars(select(raw.sensor).where(
-        raw.sensor.in_(_unused[1]), raw.taken_at >= _unused[2], raw.value > STOPPED).distinct()))
+    return unused - set(await db.scalars(select(raw.sensor).where(
+        raw.sensor.in_(unused), raw.taken_at >= _unused[2], raw.value > STOPPED).distinct()))
 
 
 async def silent(db: AsyncSession, fans: set[str], now: datetime, runs: bool | None,

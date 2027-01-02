@@ -290,6 +290,10 @@ def test_the_speeds_are_given_also_when_none_is_sent(make):
     assert fans_of(make(lambda: fan_speeds.sensors(none)))["fan_control.speeds"] == 0
 
 
+def test_a_pc_without_such_fans_says_nothing_of_them(make):
+    assert "fan_control.speeds" not in fans_of(make(lambda: []))
+
+
 def test_without_their_names_it_is_one_thing(make, tmp_path):
     agent = make()
     (tmp_path / "logs" / "fans.json").write_text("{nope")

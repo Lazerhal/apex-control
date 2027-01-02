@@ -17,7 +17,8 @@ from .server import make_server
 
 # 1 while Fan Control runs, else 0. Sent only once fan_control.configs lists a config
 FAN_CONTROL_SENSOR = "fan_control.running"
-# 1 when Fan Control gave the speed of any fan only it sees this round, else 0. Not sent while it is closed
+# 1 when Fan Control gave the speed of any fan only it sees this round, else 0. Not sent while
+# it is closed or has no such fan
 SPEEDS_SENSOR = "fan_control.speeds"
 MAX_READINGS = 200  # APEX takes at most this many in one request
 logger = logging.getLogger("morpheus")
@@ -86,18 +87,18 @@ class Agent:
             found.append((FAN_CONTROL_SENSOR, float(exe in running)))
             if exe in running:
                 speeds: list[tuple[str, float]] = []
-                given = False
+                given: bool | None = False
                 try:
                     fans = fan_speeds.fans(self.read_speeds())
                     # Also when none of them is sent, as with all of them in ignore_fans
-                    given = any(fan["rpm"] is not None for fan in fans.values())
+                    given = any(fan["rpm"] is not None for fan in fans.values()) if fans else None
                     speeds = self._speeds(fans, {name for name, _ in found}, board_read)
                     if self._fan_names.problem:
                         problems.append(self._fan_names.problem)
                 except fan_speeds.SpeedsError as e:
                     given = False  # also without their names: APEX says it once, not for each fan
                     problems.append(str(e))
-                found += [(SPEEDS_SENSOR, float(given))] + speeds
+                found += ([] if given is None else [(SPEEDS_SENSOR, float(given))]) + speeds
         timers: list[tuple[str, float]] = []
         try:
             # The never-sleep guard: every power plan's sleep and hibernate timers, and how many
