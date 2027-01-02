@@ -89,9 +89,14 @@ async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
     """Files the idea's spec request (idea.to_spec), unless it has a spec, or a request for one
     waits or is under way. Hunter's own request (automatic) takes an idea out of the backlog. idea must
     be locked, so two /build at once file one request."""
-    if automatic and idea.status == idea_aside.BACKLOG and idea_aside.before(idea) not in WITH_SPEC:
-        idea_aside.bring_back(idea)
-    if idea.status in NO_NEW_SPEC | idea_aside.ASIDE:
+    resumes = automatic and idea.status == idea_aside.BACKLOG and idea_aside.before(idea) not in WITH_SPEC
+    if resumes:
+        # At L1 it is only a suggestion: APEX drafts nothing, so the idea stays where he put it. Held, in
+        # create()'s order, so that the level can't drop between here and the filing
+        await approvals.control_state(db, share=True)
+        if (await approvals.type_level(db, KIND, share=True)).level != "L1":
+            idea_aside.bring_back(idea)
+    elif idea.status in NO_NEW_SPEC | idea_aside.ASIDE:
         name = ref(idea.id)
         detail = (f"its spec is ready: /build {name} shows it" if idea.status in WITH_SPEC
                   else f"it is {idea.status}" + (f". /build {name} resume picks it up again"

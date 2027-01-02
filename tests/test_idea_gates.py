@@ -344,6 +344,19 @@ async def test_asking_for_a_spec_takes_an_idea_out_of_the_backlog(bot, client, i
     assert await db.fetchval("select status from ideas") == "new"
 
 
+async def test_a_mere_suggestion_leaves_it_in_the_backlog(bot, client, idea, db):
+    """At L1 nothing is drafted, so the idea stays where he put it until he can really ask."""
+    await move(client, idea, "backlog")
+    await db.execute("insert into action_levels (type, level, clean_runs) values ('idea.to_spec', 'L1', 0)")
+    name = ref(idea["id"])
+    assert "/promote idea.to_spec moves it back to L2" in await send(bot, f"/build {name}")
+    assert (await gate(client, idea))["stage"] == "backlog"
+    await db.execute("update action_levels set level = 'L2' where type = 'idea.to_spec'")
+    assert "filed (L2)" in await send(bot, f"/build {name}")
+    now = await gate(client, idea)
+    assert (now["stage"], now["waits_for"]) == ("spec", "you") and now["request"]
+
+
 async def test_an_approved_spec_comes_back_as_it_was(bot, client, ready, db):
     name = ref(ready["id"])
     done = await move(client, ready, "backlog")
