@@ -322,6 +322,14 @@ class Settings(BaseSettings):
     posthog_url: str = "https://us.posthog.com"
     posthog_key: str = ""
     posthog_projects: str = ""
+    # The Claude connector (src/connector): Claude sessions on this PC read APEX with the first key and
+    # propose changes, each waiting for Hunter's approval, with the second. Two keys of their own,
+    # which open nothing else. Empty: that half is off
+    apex_connector_read_key: str = ""
+    apex_connector_propose_key: str = ""
+    # Projects it says nothing about, by key, comma separated: at first those whose questions Scout
+    # too keeps on this PC (src/scout/pipeline.py LOCAL_ONLY_KEYS)
+    apex_connector_leave_out: str = "VLF,BAT"
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -335,7 +343,8 @@ class Settings(BaseSettings):
         return value
 
     @field_validator("apex_internal_key", "apex_owner_bot_key", "apex_morpheus_key",
-                     "apex_claude_otel_key", "litellm_claude_key")
+                     "apex_claude_otel_key", "litellm_claude_key", "apex_connector_read_key",
+                     "apex_connector_propose_key")
     @classmethod
     def internal_key_is_long_enough(cls, value: str, info) -> str:
         name = info.field_name.upper()
@@ -391,6 +400,24 @@ class Settings(BaseSettings):
         if key and key in others:
             raise ValueError("LITELLM_CLAUDE_KEY must be a new key of its own, not another setting's")
         return self
+
+    @model_validator(mode="after")
+    def connector_keys_are_their_own(self):
+        """Claude Code keeps these in its own settings, so each opens its half and nothing else."""
+        for mine in ("apex_connector_read_key", "apex_connector_propose_key"):
+            key = getattr(self, mine).strip()
+            others = {str(getattr(self, name)).strip() for name in type(self).model_fields if name != mine}
+            if key and key in others:
+                raise ValueError(f"{mine.upper()} must be a new key of its own, not another setting's")
+        return self
+
+    @field_validator("apex_connector_leave_out")
+    @classmethod
+    def left_out_projects_are_keys(cls, value: str) -> str:
+        keys = [key.strip().upper() for key in value.split(",") if key.strip()]
+        if not all(re.fullmatch(PROJECT_KEY_PATTERN, key) for key in keys):
+            raise ValueError("APEX_CONNECTOR_LEAVE_OUT must be project keys, comma separated, e.g. VLF,BAT")
+        return ",".join(keys)
 
     @field_validator("morpheus_url")
     @classmethod
@@ -679,6 +706,11 @@ class Settings(BaseSettings):
             seen.add(project_id)
             keys.add(key.upper())
         return value
+
+    @property
+    def connector_left_out(self) -> list[str]:
+        """APEX_CONNECTOR_LEAVE_OUT as a list of project keys."""
+        return [key for key in self.apex_connector_leave_out.split(",") if key]
 
     @property
     def gpu_backlog_window(self) -> tuple[int, int]:

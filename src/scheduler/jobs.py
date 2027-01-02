@@ -172,6 +172,11 @@ async def idea_scaffolds() -> None:
         await first_build.run_job()
 
 
+async def connector_proposals() -> None:
+    from src.connector.proposals import do_approved
+    await do_approved()
+
+
 async def ledger_income() -> None:
     # Every account is read and saved first; then a failed read makes the job fail, so the
     # supervisor says so
@@ -493,4 +498,10 @@ JOBS = (
                     "Forge a project's first build once he approved it. Waits while APEX is paused.",
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
         run=idea_scaffolds, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
+    JobSpec(
+        id="connector-proposals", name="Claude's proposals",
+        description="Makes the notes, tasks and change requests that Claude sessions proposed through "
+                    "the connector and Hunter approved. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        run=connector_proposals, timeout_seconds=120, grace_seconds=10 * 60, quiet=True),
 )
