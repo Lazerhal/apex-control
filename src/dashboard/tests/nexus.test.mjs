@@ -122,12 +122,18 @@ describe('the words', () => {
     assert.deepEqual(all(), [false, false, false, false, false, true, false]);
   });
   test('a full screen that was left before the browser answered ends at once', async () => {
-    const ask = async (covers, answer) => {
-      const calls = [];
-      await nexus.wholeScreen({
-        documentElement: { requestFullscreen: answer ?? (async () => { calls.push('enter'); }) },
+    let calls;
+    // The map covers the page when it asks, and `covers` says whether it still does when the answer comes
+    const ask = async (covers, answer = async () => { calls.push('enter'); }) => {
+      calls = [];
+      let now = true, reply;
+      const asked = nexus.wholeScreen({
+        documentElement: { requestFullscreen: () => new Promise(done => { reply = done; }).then(answer) },
         exitFullscreen: async () => { calls.push('leave'); },
-      }, () => covers);
+      }, () => now);
+      now = covers;
+      reply();
+      await asked;
       return calls;
     };
     assert.deepEqual(await ask(true), ['enter']);
