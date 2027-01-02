@@ -191,7 +191,8 @@ def send_signal() -> int:
     try:
         answer = post(config, "/signal", {"boot": boot_id(), "supervisor_late": supervisor_late()})
         codes = answer.get("trouble")
-        troubles = [code for code in codes if code in TROUBLE] if isinstance(codes, list) else []
+        troubles = [code for code in (codes if isinstance(codes, list) else [])
+                    if isinstance(code, str) and code in TROUBLE]
         failed = False
     except CheckFailed as e:
         logger.error("The outside check didn't take the signal: %s", e)
@@ -428,7 +429,7 @@ def wait_for_test(config: dict) -> None:
             troubles = post(config, "/test", {}).get("trouble")
             if not troubles:
                 return
-            why = "; ".join(TROUBLE.get(code, str(code)) for code in troubles)
+            why = "; ".join(TROUBLE.get(str(code), str(code)) for code in troubles)
         except CheckFailed as e:
             why = f"the check {'refuses the key' if e.code == 'refused' else 'does not answer'} ({e})"
         if time.monotonic() >= deadline:

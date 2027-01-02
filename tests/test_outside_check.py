@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from src import outside_check, supervisor
@@ -244,7 +245,7 @@ def test_a_trouble_seen_once_doesnt_grow_old_while_the_check_is_away(pc, austin)
 
 
 def test_an_unknown_trouble_or_a_broken_state_is_no_crash(pc, check, austin):
-    check.answer = {"trouble": ["something-new", 5]}
+    check.answer = {"trouble": ["something-new", 5, ["token"], {"token": 1}, None]}
     outside_check.STATE.write_text('{"since": 5}')
     assert outside_check.main(["signal"]) == 0
     check.answer = {"trouble": "schedule"}
@@ -286,6 +287,25 @@ async def test_a_shutdown_that_may_be_on_its_way_is_announced_too(pc, check, cli
         await carry_out()
         assert len(check.got) == announced
         agent.not_added = None
+
+
+@pytest.mark.parametrize("error, announced", [
+    (httpx.ReadTimeout, 1), (httpx.ReadError, 1), (httpx.RemoteProtocolError, 1),
+    (httpx.ConnectError, 0), (httpx.ConnectTimeout, 0)])
+async def test_a_shutdown_whose_answer_never_came_is_announced(
+        pc, check, client, agent, told, monkeypatch, error, announced):  # noqa: F811
+    req = await file(client)
+    await approve_and_confirm(client, req["key"])
+    answer = type(agent).__call__
+
+    def lost(self, request):
+        if request.url.path == "/actions":
+            raise error("lost", request=request)
+        return answer(self, request)
+    monkeypatch.setattr(type(agent), "__call__", lost)
+    assert (await carry_out())["waiting"] == 1  # asked again in the next round
+    notices = [body["shutdown_in"] for _, _, body in check.got]
+    assert notices == [outside_check.LONGEST_NOTICE] * announced
 
 
 async def test_a_lookup_that_hangs_doesnt_hold_up_the_shutdown(pc, monkeypatch, caplog):
@@ -509,6 +529,8 @@ def test_the_units_send_a_signal_every_five_minutes():
     assert service["Service"]["ExecStart"].endswith("/.venv/bin/python -m src.outside_check signal")
     assert service["Service"]["Type"] == "oneshot"
     assert timer["Timer"]["OnUnitActiveSec"] == "5min"
+    # Without it, enabling the timer on a PC that is already on would never send a first signal
+    assert timer["Timer"]["OnBootSec"] == "1min"
     assert set(outside_check.UNITS) == {path.name for path in FOLDER.glob("apex-signal.*")}
 
 

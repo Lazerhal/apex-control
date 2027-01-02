@@ -79,6 +79,8 @@ POWER_WITHIN = timedelta(minutes=5)
 TIMEOUT = httpx.Timeout(60, connect=5)
 # /health answers at once: a status check never ties up the API waiting on a stalled host
 HEALTH_TIMEOUT = httpx.Timeout(5, connect=3)
+# No connection to the agent, so the call never reached it
+NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol)
 # The agent's answers that mean "try again later", not "refused"
 RETRY_STATUSES = frozenset({429, 503})
 # The agent ran it, or refused this action or value: the only answers that count for or
@@ -90,6 +92,10 @@ UNSURE_STATUSES = frozenset({409, 500})
 
 class AgentError(Exception):
     """The agent could not be reached, or did not answer in time."""
+
+
+class AgentSilent(AgentError):
+    """The call may have reached the agent, but its answer didn't come: it may have been done."""
 
 
 class AgentRefused(Exception):
@@ -131,8 +137,8 @@ async def call(method: str, path: str, body: dict | None = None,
             res = await client.request(method, path, json=body,
                                        headers={"X-Morpheus-Key": settings.apex_morpheus_key})
     except httpx.HTTPError as e:
-        raise AgentError(f"Morpheus did not answer at {settings.morpheus_url} "
-                         f"({type(e).__name__})") from None
+        raise (AgentError if isinstance(e, NOT_SENT) else AgentSilent)(
+            f"Morpheus did not answer at {settings.morpheus_url} ({type(e).__name__})") from None
     try:
         data = res.json()
     except ValueError:
@@ -544,6 +550,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
         logger.warning("%s waits: %s", name, e)
+        if req.type == SHUTDOWN_KIND and isinstance(e, AgentSilent):
+            # It may be on its way, and the PC may be off before the next round asks again
+            await outside_check.announce_shutdown()
         return None
     except AgentNotAdded as e:
         logger.warning("%s not added: %s", name, e)

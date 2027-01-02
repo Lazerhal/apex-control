@@ -2,6 +2,7 @@
 Description=Send APEX's sign of life every 5 minutes
 
 [Timer]
+# Also what starts the first signal at the setup: a boot time already past fires at once
 OnBootSec=1min
 OnUnitActiveSec=5min
 AccuracySec=10s
