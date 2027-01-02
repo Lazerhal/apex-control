@@ -37,6 +37,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -132,7 +133,9 @@ def post(config: dict, path: str, body: dict, timeout: float = TIMEOUT) -> dict:
         code = "refused" if e.code < 500 and e.code != 429 else "unreachable"
         raise CheckFailed(code, f"it answered {e.code}") from None
     except (OSError, ValueError, http.client.HTTPException) as e:
-        raise CheckFailed("unreachable", type(e).__name__) from None
+        # A URLError wraps what went wrong: its kind tells a name that isn't found from a refusal
+        why = e.reason if isinstance(getattr(e, "reason", None), Exception) else e
+        raise CheckFailed("unreachable", type(why).__name__) from None
     if not isinstance(answer, dict) or not isinstance(answer.get("trouble"), list):
         raise CheckFailed("unreachable", "not the check's answer")
     return answer
@@ -418,25 +421,47 @@ def setup(device: bool = False) -> int:
         if subprocess.run(command).returncode:
             raise SetupStopped(f"`{' '.join(command[:3])}` failed. The check is ready, but gets no signal yet: "
                                "run the setup again, and press Enter at the token.")
-    if send_signal():
-        raise SetupStopped("The test message worked, but the signal didn't. Run the setup again.")
+    if why := wait_for_signal(config):
+        print(f"\nEverything is set up, but the first signal didn't get through yet: {why}. The timer tries again "
+              "every 5 minutes, so don't run the setup again. To see whether it gets through, in a while:\n"
+              f"cd {FOLDER.parent.parent} && .venv/bin/python -m src.outside_check signal")
+        return 1
     print("\nDone. APEX signals every 5 minutes, and 15 minutes of silence gets you a message.")
     return 0
 
 
-def wait_for_test(config: dict) -> None:
+def _keep_trying(attempt: Callable[[], str]) -> str:
+    """Runs attempt, which says what is wrong or "", until it works or NEW_ADDRESS_WAIT is over: a
+    new address can answer one call and not the next. Returns what was wrong the last time, or ""."""
     deadline = time.monotonic() + NEW_ADDRESS_WAIT
-    while True:
-        try:
-            troubles = post(config, "/test", {}).get("trouble")
-            if not troubles:
-                return
-            why = "; ".join(TROUBLE.get(str(code), str(code)) for code in troubles)
-        except CheckFailed as e:
-            why = f"the check {'refuses the key' if e.code == 'refused' else 'does not answer'} ({e})"
-        if time.monotonic() >= deadline:
-            raise SetupStopped(f"The test message didn't get through: {why}. Run the setup again in a while.")
+    while (why := attempt()) and time.monotonic() < deadline:
         time.sleep(10)
+    return why
+
+
+def _what_failed(e: CheckFailed) -> str:
+    return f"the check {'refuses the key' if e.code == 'refused' else 'does not answer'} ({e})"
+
+
+def wait_for_test(config: dict) -> None:
+    def attempt() -> str:
+        try:
+            return "; ".join(TROUBLE.get(str(code), str(code)) for code in post(config, "/test", {})["trouble"])
+        except CheckFailed as e:
+            return _what_failed(e)
+    if why := _keep_trying(attempt):
+        raise SetupStopped(f"The test message didn't get through: {why}. Run the setup again in a while.")
+
+
+def wait_for_signal(config: dict) -> str:
+    """What is wrong if no signal got through, else ""."""
+    def attempt() -> str:
+        try:
+            post(config, "/signal", {"boot": boot_id(), "supervisor_late": supervisor_late()})
+            return ""
+        except CheckFailed as e:
+            return _what_failed(e)
+    return _keep_trying(attempt)
 
 
 def main(argv: list[str] | None = None) -> int:
