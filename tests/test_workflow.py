@@ -1,6 +1,7 @@
 """The Workflow page's data (src/workflow.py): where every job is, whose turn it is, and what is said about a
 merged one."""
 import json
+import os
 import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -77,15 +78,18 @@ def hours_ago(hours):
     return datetime.now(timezone.utc) - timedelta(hours=hours)
 
 
-def git(folder, *args):
+def git(folder, *args, at=None):
     return subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@example.com", "-C", str(folder), *args],
-                          check=True, capture_output=True, text=True).stdout.strip()
+                          check=True, capture_output=True, text=True,
+                          env={**os.environ, **({"GIT_COMMITTER_DATE": at} if at else {})}).stdout.strip()
 
 
 def commits(folder, *subjects):
-    """A repo with these commits. Returns their short hashes."""
-    folder.mkdir(exist_ok=True)
-    git(folder, "init", "-q")
+    """A repo that began long ago, with these commits since. Returns their short hashes."""
+    if not folder.exists():
+        folder.mkdir()
+        git(folder, "init", "-q")
+        git(folder, "commit", "-q", "--allow-empty", "-m", "Start", at="2026-01-01T00:00:00Z")
     found = []
     for subject in subjects:
         git(folder, "commit", "-q", "--allow-empty", "-m", subject)
@@ -265,6 +269,18 @@ async def test_what_is_over_hidden_or_parked_is_not_there(client, db, shop):
     assert (await board(client))["jobs"] == []
 
 
+async def test_the_limit_never_hides_one_under_way(client, db, shop, monkeypatch):
+    monkeypatch.setattr(workflow, "MAX_REQUESTS", 2)
+    await ask(client, db, text="Mine", status="review")
+    for status in ("merged", "failed"):
+        await ask(client, db, text=status, status=status, hidden_at=datetime.now(timezone.utc))
+    await ask(client, db, text="Older", status="merged")
+    for text in ("Newer", "Newest"):
+        assert [job["title"] for job in (await board(client))["jobs"]][0] == "Mine"
+        await ask(client, db, text=text, status="merged")
+    assert [job["title"] for job in (await board(client))["jobs"]] == ["Mine", "Newest"]
+
+
 async def test_his_turn_comes_first_then_what_went_wrong(client, db, shop):
     for status in ("merged", "queued", "building", "failed", "review"):
         await ask(client, db, text=status, status=status)
@@ -386,6 +402,18 @@ async def test_a_service_read_long_ago_is_not_called_older(client, db, shop, tmp
     assert await only(client, "state") == ("merged",)
 
 
+async def test_a_service_read_long_ago_is_not_called_live(client, db, shop):
+    await ask(client, db, status="merged", **pr(12))
+    await host(db, shop, "SUCCESS 0123456 Widen (#12)")
+    assert await only(client, "state") == ("live",)
+    once = ("merged", "Merged. Railway ran it, but APEX couldn’t look again lately.")
+    await db.execute("update service_reads set error = 'HTTP 500'")  # a failed read keeps what the last good one said
+    assert await only(client, "state", "now") == once
+    await db.execute("delete from service_reads")
+    await host(db, shop, "SUCCESS 0123456 Widen (#12)", minutes=60 * 24)
+    assert await only(client, "state", "now") == once
+
+
 async def looked_up(folder, number, commit="HEAD", asked=None):
     workflow._kept.clear()
     return await workflow._look_up(folder, commit, ChangeRequest(pr_number=number, created_at=asked or hours_ago(1)),
@@ -402,6 +430,15 @@ async def test_one_that_is_missing_may_be_there_where_not_every_merge_has_its_nu
     # Until main is seen to have got it later
     git(folder, "update-ref", "refs/remotes/origin/main", "HEAD")
     assert await looked_up(folder, 13, live) == "out"
+
+
+async def test_one_from_before_what_was_read_may_be_there(tmp_path, monkeypatch):
+    folder = tmp_path / "shop"
+    commits(folder, "Widen (#12)", "Later (#13)", "Last (#14)")
+    monkeypatch.setattr(workflow, "MAX_LOG", 2)
+    assert await looked_up(folder, 12) is None  # it is there, but further back
+    monkeypatch.setattr(workflow, "MAX_LOG", 4)
+    assert (await looked_up(folder, 12), await looked_up(folder, 11)) == ("in", "out")
 
 
 async def test_a_change_that_came_in_through_another_branch_is_there(tmp_path):
@@ -435,7 +472,7 @@ async def test_a_change_that_was_taken_back_is_not_live(client, db, shop, tmp_pa
 async def test_the_history_is_read_once_a_minute(tmp_path, monkeypatch):
     commits(tmp_path / "shop", "Widen (#12)")
     first = await workflow.pulls_in(tmp_path / "shop", "HEAD")
-    assert (first.numbers, len(first.main)) == ({12}, 1)
+    assert (first.numbers, len(first.main)) == ({12}, 2)
 
     async def never(*args, **kwargs):
         raise AssertionError("read again")

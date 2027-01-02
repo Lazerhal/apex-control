@@ -104,8 +104,10 @@ class History:
     main: tuple[tuple[datetime, int | None], ...]
 
     def named_since(self, at: datetime) -> bool:
-        """Whether every commit on main since then names its pull request, so one not found isn't in it."""
-        return all(number is not None for when, number in self.main if when >= at)
+        """Whether every commit on main since then is here and names its pull request, so one not found isn't
+        in it. Only what was read can say so: it has to reach back past that time."""
+        return self.main[-1][0] < at and all(
+            number is not None for when, number in self.main if when >= at)
 
 
 def pull_number(subject: str) -> int | None:
@@ -219,7 +221,7 @@ async def _merged(cr: ChangeRequest, project: Project, hosts: list[ServiceRead],
             return IN
         return await _look_up(folder, found[1], cr, project) if folder and folder.is_dir() else None
 
-    runs, older, failed = [], [], []
+    runs, ran, older, failed = [], [], [], []
     for row in hosts:
         feed = feed_from_row(row, now)
         name = f"{feed.name} on {feed.source_name}" if len(hosts) > 1 and feed.name else feed.source_name
@@ -227,7 +229,7 @@ async def _merged(cr: ChangeRequest, project: Project, hosts: list[ServiceRead],
         if there == REVERTED:
             return back
         if there == IN:
-            runs.append(name)
+            (runs if feed.state == "ok" else ran).append(name)  # a read that failed keeps the last good one
         elif feed.state == "ok":
             # Only a deploy that had it: one that failed before the merge, or after, says nothing about it
             if feed.status in railway.FAILED | render.FAILED and await has(feed, "Latest") == IN:
@@ -239,6 +241,8 @@ async def _merged(cr: ChangeRequest, project: Project, hosts: list[ServiceRead],
     if runs:
         rest = f" {' and '.join(older)} ran an older version when APEX last looked." if older else ""
         return LIVE, f"Live: {' and '.join(runs)} {'runs' if len(runs) == 1 else 'run'} it.{rest}"
+    if ran:
+        return MERGED, f"Merged. {' and '.join(ran)} ran it, but APEX couldn’t look again lately."
     if older:
         return WAITING, f"Merged. {' and '.join(older)} ran an older version when APEX last looked."
     return MERGED, "Merged. APEX can’t tell whether the version that runs has it."
@@ -331,14 +335,16 @@ async def _others_waiting(db: AsyncSession, shown: set[str], now: datetime) -> i
 
 
 async def _requests(db: AsyncSession, now: datetime, *which) -> dict[str, tuple[ChangeRequest, Project]]:
-    """The change requests under way, and those merged or failed lately."""
+    """The change requests under way, and those merged or failed lately, without the hidden ones."""
+    over = ChangeRequest.status.in_(("merged", "failed"))
     ended = func.coalesce(ChangeRequest.finished_at, ChangeRequest.updated_at)
     return {cr.key: (cr, project) for cr, project in await db.execute(
         select(ChangeRequest, Project).join(Project, Project.id == ChangeRequest.project_id)
-        .where(Project.deleted_at.is_(None), not_parked(), *which,
+        .where(Project.deleted_at.is_(None), not_parked(), ChangeRequest.hidden_at.is_(None), *which,
                or_(ChangeRequest.status.not_in(("merged", "failed", "rejected", "cancelled")),
-                   and_(ChangeRequest.status.in_(("merged", "failed")), ended >= now - timedelta(days=DAYS))))
-        .order_by(ChangeRequest.created_at.desc(), ChangeRequest.number.desc()).limit(MAX_REQUESTS))}
+                   and_(over, ended >= now - timedelta(days=DAYS))))
+        # Those under way first: the limit never leaves one out for the sake of one that is over
+        .order_by(over, ChangeRequest.created_at.desc(), ChangeRequest.number.desc()).limit(MAX_REQUESTS))}
 
 
 async def build(db: AsyncSession) -> dict:
@@ -369,16 +375,15 @@ async def build(db: AsyncSession) -> dict:
         claimed |= {at.build, *at.lost}
         if not at.build:
             last = requests.get(at.lost[-1]) if at.lost else None
-            failed = last is not None and last[0].status == "failed" and last[0].hidden_at is None
+            failed = last is not None and last[0].status == "failed"
             jobs.append(_of_idea(idea, at, known.paused, hold is not None, failed))
-        elif at.build in requests:  # else it was merged too long ago
+        elif at.build in requests:  # else it is hidden, or was merged too long ago
             cr, project = requests[at.build]
-            if cr.hidden_at is None:
-                job = await _of_request(cr, project, known)
-                job.id, job.kind, job.title = f"idea:{idea.id}", "idea", one_line(idea.title, TITLE_CHARS)
-                jobs.append(job)
+            job = await _of_request(cr, project, known)
+            job.id, job.kind, job.title = f"idea:{idea.id}", "idea", one_line(idea.title, TITLE_CHARS)
+            jobs.append(job)
     for key, (cr, project) in requests.items():
-        if key not in claimed and cr.hidden_at is None:
+        if key not in claimed:
             jobs.append(await _of_request(cr, project, known))
     jobs.sort(key=lambda job: (STATES.index(job.state), -(job.changed_at.timestamp() if job.changed_at else 0), job.id))
 
