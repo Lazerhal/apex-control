@@ -327,6 +327,9 @@ class Settings(BaseSettings):
     # Ventures' promotion suggestions (src/ventures/promotion.py): the local model drafts how a live
     # project could be promoted, one a week each at most, for Hunter's OK. Nothing is sent. false: none
     ventures_promotion: bool = True
+    # The machine shop's facts for Ventures' CRO role (src/ventures/shop.py), written on the Ventures
+    # page: what it makes, its machines, its area and how Hunter signs. On this PC only, never in the repo
+    ventures_shop_file: str = "~/.local/state/apex/shop.json"
     # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
     # traffic into findings, read only. false: none. Each source is off until its settings are set
     findings_ingest: bool = True

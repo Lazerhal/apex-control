@@ -29,10 +29,24 @@ def _draft(req: ApprovalRequest, project_key: str | None, draft: drafts.Stored) 
     return VentureDraft(
         id=req.id, key=rules.key(req.number), state=drafts.state(req), status=req.status, level=req.level,
         role=role.id, role_name=role.name, kind_name=drafts.kind_name(draft), project_key=project_key,
-        after=role.after, created_at=req.created_at, expires_at=req.expires_at,
+        private=role.private, after=role.after, created_at=req.created_at, expires_at=req.expires_at,
         responded_at=req.responded_at, response_note=req.response_note,
         **draft.model_dump(include={"kind", "where", "subject", "text", "why", "sources", "version",
                                     "filed_text", "filed_subject"}))
+
+
+def _is_hunter(request: Request, user: dict) -> bool:
+    try:
+        owner(request, user)
+    except HTTPException:
+        return False
+    return True
+
+
+def _for(request: Request, user: dict, found: list[VentureDraft]) -> list[VentureDraft]:
+    """The drafts there are for who asks: the private ones are Hunter's alone."""
+    hunter = _is_hunter(request, user)
+    return [draft for draft in found if hunter or not draft.private]
 
 
 async def _lines(role: Role) -> tuple[list[Line], bool]:
@@ -48,7 +62,8 @@ async def _lines(role: Role) -> tuple[list[Line], bool]:
 
 
 @router.get("", response_model=Ventures)
-async def get_ventures(db: AsyncSession = Depends(get_db)):
+async def get_ventures(request: Request, db: AsyncSession = Depends(get_db),
+                       user: dict = Depends(get_current_user_or_bot)):
     await approvals.expire_due(db)
     found = [_draft(*one) for one in await drafts.listed(db)]
     waiting = [(req, key) for req, key in (await db.execute(
@@ -65,14 +80,15 @@ async def get_ventures(db: AsyncSession = Depends(get_db)):
             requests=[VentureRequest(key=rules.key(req.number), type=req.type, level=req.level, title=req.title,
                                      project_key=key, created_at=req.created_at)
                       for req, key in waiting if role.takes(req.type)]))
-    return Ventures(roles=roles, drafts=found)
+    return Ventures(roles=roles, drafts=_for(request, user, found))
 
 
 @router.get("/drafts", response_model=list[VentureDraft])
-async def list_drafts(db: AsyncSession = Depends(get_db)):
+async def list_drafts(request: Request, db: AsyncSession = Depends(get_db),
+                      user: dict = Depends(get_current_user_or_bot)):
     """The drafts alone, in the page's order."""
     await approvals.expire_due(db)
-    return [_draft(*one) for one in await drafts.listed(db)]
+    return _for(request, user, [_draft(*one) for one in await drafts.listed(db)])
 
 
 async def _one(db: AsyncSession, ref: str, lock: bool = False):
@@ -83,9 +99,13 @@ async def _one(db: AsyncSession, ref: str, lock: bool = False):
 
 
 @router.get("/drafts/{ref}", response_model=VentureDraft)
-async def get_draft(ref: SafeText, db: AsyncSession = Depends(get_db)):
+async def get_draft(ref: SafeText, request: Request, db: AsyncSession = Depends(get_db),
+                    user: dict = Depends(get_current_user_or_bot)):
     await approvals.expire_due(db)
-    return _draft(*await _one(db, ref))
+    req, key, draft = await _one(db, ref)
+    if drafts.is_private(draft) and not _is_hunter(request, user):
+        raise HTTPException(status_code=403, detail="Only Hunter may read this draft")
+    return _draft(req, key, draft)
 
 
 @router.patch("/drafts/{ref}", response_model=VentureDraft)

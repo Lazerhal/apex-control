@@ -51,7 +51,7 @@ def role_of(body, role_id) -> dict:
 # ── The roles ─────────────────────────────────────────────────────
 
 def test_the_roles_fit_the_requests_they_file():
-    assert [role.name for role in ROLES] == ["CEO", "CFO", "COO", "CMO"]
+    assert [role.name for role in ROLES] == ["CEO", "CFO", "COO", "CMO", "CRO"]
     assert len(BY_ID) == len(ROLES)
     for role in ROLES:
         for kind in role.kinds:
@@ -245,7 +245,7 @@ async def test_turning_a_draft_down_is_no_friction(client, apx):
 
 async def test_with_nothing_stored_every_role_still_says_something(client):
     body = await page(client)
-    assert [r["id"] for r in body["roles"]] == ["ceo", "cfo", "coo", "cmo"] and body["drafts"] == []
+    assert [r["id"] for r in body["roles"]] == ["ceo", "cfo", "coo", "cmo", "cro"] and body["drafts"] == []
     assert not any(r["unread"] for r in body["roles"])
     assert role_of(body, "ceo")["lines"][0]["text"] == "Oracle has made no daily list yet."
     assert [line["text"] for line in role_of(body, "cfo")["lines"]] == [
@@ -353,7 +353,7 @@ async def test_waiting_requests_stand_under_their_role(client, apx):
     mine = await filed(apx)
     body = await page(client)
     assert {r["id"]: [q["key"] for q in r["requests"]] for r in body["roles"]} == {
-        "ceo": [keys["idea.to_spec_x"]], "cfo": [keys["ledger.register_change"]], "coo": [keys["deploy.site"]], "cmo": []}
+        "ceo": [keys["idea.to_spec_x"]], "cfo": [keys["ledger.register_change"]], "coo": [keys["deploy.site"]], "cmo": [], "cro": []}
     assert [d["key"] for d in body["drafts"]] == [mine["key"]]
 
 

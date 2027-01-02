@@ -14,6 +14,7 @@ work on it like on any other:
 A role files one with file(). Only Hunter changes the words after that (change()), and only while it
 waits, so what he approved is what is there to copy.
 """
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -96,13 +97,44 @@ def kind_name(draft: Draft) -> str:
 
 # ── What the request says ─────────────────────────────────────────
 
+# A place the writer left for Hunter: [fill in: the price], or [check: We can do that.]
+MARK = re.compile(r"\[(?:fill in|check): [^\[\]]+\]")
+
+
+# The requests whose words are for Hunter alone. By their type, so that it holds for one whose draft
+# can't be read any more as well
+PRIVATE_TYPES = frozenset(f"{TYPE}.{kind}" for role in BY_ID.values() if role.private for kind in role.kinds)
+
+
+def is_private(draft: Draft) -> bool:
+    return BY_ID[draft.role].private
+
+
+def for_everyone(req: ApprovalRequest) -> dict:
+    """The request's action as anyone signed in may read it: a private draft's words are left out."""
+    if req.type not in PRIVATE_TYPES:
+        return req.proposed_action
+    draft = of(req)
+    return {"draft": {"kind": req.type.removeprefix(f"{TYPE}."), "private": True,
+                      "version": draft.version if draft else 1}}
+
+
 def _title(draft: Draft, project: str | None) -> str:
     what = f"{BY_ID[draft.role].name}: {kind_name(draft)}" + (f" for {project}" if project else "")
+    if is_private(draft):
+        return what
     return one_line(f"{what}: {draft.subject or draft.text}", 200)
 
 
 def describe(draft: Draft) -> str:
-    """The request's description. The words themselves come first: they are what Hunter approves."""
+    """The request's description. The words themselves come first: they are what Hunter approves.
+    But for a private one, which only says where they are."""
+    if is_private(draft):
+        open_marks = len(MARK.findall(f"{draft.subject or ''}\n{draft.text}"))
+        left = ([f"It has {open_marks} place{'' if open_marks == 1 else 's'} for you to fill in or check."]
+                if open_marks else [])
+        return "\n".join(["Its words are for you alone, so they aren't shown here. Read them on the Ventures page "
+                          "before you approve.", *left, BY_ID[draft.role].after])
     lines = [draft.text, ""]
     if draft.subject:
         lines = [f"Subject: {draft.subject}", "", *lines]

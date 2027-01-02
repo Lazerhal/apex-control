@@ -20,6 +20,8 @@ def is_draft(req: dict) -> bool:
 def in_notice(req: dict) -> str:
     """The description of a draft's request for its notice: whole, or cut with where the rest is."""
     text = (req.get("description") or "").strip()
+    if req["proposed_action"]["draft"].get("private"):  # the API says only that it is there
+        return f"{text}\nOr here in Telegram: /ventures {req['key']}"
     if len(text) <= NOTICE_CHARS:
         return text
     return f"{text[:NOTICE_CHARS].rstrip()}…\n\nThere is more. Read all of it first: /ventures {req['key']}"
@@ -35,10 +37,11 @@ def approved(req: dict) -> str:
 
 
 def _line(draft: dict) -> str:
-    said = " ".join((draft["subject"] or draft["text"]).split())
+    # A private one's words are shown only when he asks for that one
+    said = "" if draft["private"] else " ".join((draft["subject"] or draft["text"]).split())
     return (f"{draft['key']} {draft['role_name']}: {draft['kind_name']}"
             + (f" for {draft['project_key']}" if draft["project_key"] else "")
-            + f"\n  {said[:100].rstrip()}{'…' if len(said) > 100 else ''}")
+            + (f"\n  {said[:100].rstrip()}{'…' if len(said) > 100 else ''}" if said else ""))
 
 
 def listed(drafts: list[dict]) -> str:
@@ -62,7 +65,7 @@ def one(draft: dict) -> tuple[str, str]:
              f"Where: {draft['where']}"]
     if draft["why"]:
         lines.append(f"Why: {draft['why']}")
-    lines += [f"From {s['label']}" + (f": {s['text']}" if s["text"] else "") for s in draft["sources"]]
+    lines += [f"From {s['label']}" + (f": {s['text']}" if s["text"] and not draft["private"] else "") for s in draft["sources"]]
     if draft["version"] > 1:
         lines.append("You changed its words.")
     if draft["subject"]:
