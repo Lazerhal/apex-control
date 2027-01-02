@@ -56,6 +56,7 @@ class Agent:
         self._problems: dict[str, str | None] = {}
         self._last_game: str | None = None
         self._fan_ids: dict[str, str] = {}  # lhm.fan_ids of the last round
+        self._cpu_sensor: str | None = None  # and its lhm.cpu_temp_id
 
     def readings(self) -> tuple[list[tuple[str, float]], list[str]]:
         """The readings to send, and what could not be read. Each source on its own: one that
@@ -66,6 +67,7 @@ class Agent:
             tree = self.read_tree()
             found += lhm.readings(tree, self.cfg.drive_letters, self.cfg.ignore_fans)
             self._fan_ids = lhm.fan_ids(tree, self.cfg.ignore_fans)
+            self._cpu_sensor = lhm.cpu_temp_id(tree)
         except lhm.LhmError as e:
             problems.append(str(e))
         try:
@@ -110,7 +112,7 @@ class Agent:
     def fans(self) -> dict:
         """What the listed Fan Control configs hold (GET /fans). Reads files only."""
         return {**fan_control.read_all(self.cfg.fan_configs, self._fan_ids),
-                "booted_at": power.booted_at()}
+                "cpu_sensor": self._cpu_sensor, "booted_at": power.booted_at()}
 
     def _say(self, part: str, problems: list[str]) -> None:
         """A problem goes in the log once, not every round; its end is logged too. The readings

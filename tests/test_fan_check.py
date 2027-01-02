@@ -135,6 +135,11 @@ def test_the_same_curves_have_the_same_fingerprint():
 HIGH, QUIET = TARGETS["high_performance"], TARGETS["quiet_build"]
 
 
+def test_the_same_figures_in_another_unit_are_other_curves():
+    one = config(CPU_CURVE)
+    assert fan_curves.fingerprint(one) != fan_curves.fingerprint(one | {"fahrenheit": True})
+
+
 def test_too_hot_asks_for_more_than_it_had_and_already_at_the_target():
     found = judge(heat(cpu={"heavy": 84, "hot": 84}, gpu={"heavy": 70}), profile(CPU_CURVE, GPU_CURVE), HIGH)
     assert found.state == "change" and found.hot == ["cpu"]
@@ -224,6 +229,44 @@ def test_a_fan_s_own_offset_and_minimum_count():
     assert quieter()["to"] == 35 and quieter(offset=-15) is None and quieter(minimum=50) is None
 
 
+def test_each_fan_keeps_its_own_offset():
+    """Two fans on a curve APEX can't read, one with more Offset than the other: both go up."""
+    water = {"name": "Water", "kind": "graph", "sensors": [{"id": "CorsairLink/0", "name": "Liquid"}],
+             "points": [[30, 40]]}
+    fans = [fan("Top 1", "Water"), fan("Top 2", "Water", offset=20.0)]
+    p = profile(water, fans=fans)
+    change = fan_curves.more_offset(list(p.fans), 10)
+    text = fan_curves.words(change)
+    assert "card of Top 1, set Offset from 0% to 10%" in text and "card of Top 2, set Offset from 20% to 30%" in text
+    assert not fan_curves.kept(change, p)
+    half = profile(water, fans=[fan("Top 1", "Water", offset=10.0), fans[1]])
+    both = profile(water, fans=[fan("Top 1", "Water", offset=10.0), fan("Top 2", "Water", offset=30.0)])
+    assert not fan_curves.kept(change, half) and fan_curves.kept(change, both)
+
+
+def test_only_the_cpu_temperature_apex_takes_counts_as_it():
+    core = {"id": "/amdcpu/0/temperature/5", "name": "CCD1 (Tdie)"}
+    whole = {"id": "/amdcpu/0/temperature/2", "name": ""}  # Fan Control's files don't always name them
+    reads = fan_curves.reading_of
+    assert reads(CPU_ID[0]) == CPU and reads(core) is None and reads(whole) is None
+    assert reads(whole, "/amdcpu/0/temperature/2") == CPU and reads(core, "/amdcpu/0/temperature/2") is None
+    assert parse_cpu(whole).curves["CPU"].reading == CPU
+
+
+def parse_cpu(sensor):
+    return fan_curves.parse(config(curve("CPU", [sensor], (40, 30))) | {"cpu_sensor": "/amdcpu/0/temperature/2"})
+
+
+def test_a_curve_in_an_average_is_no_proof_of_the_fan_s_speed():
+    full = curve("CPU", CPU_ID, (40, 30), (80, 100))
+    def mixed(highest):
+        mix = {"name": "Both", "kind": "mix", "sensors": [], "of": ["CPU", "GPU"], "max": highest}
+        return profile(full, GPU_CURVE, mix, fans=[fan("Top", "Both")])
+    hot = heat(cpu={"hot": 84})
+    assert [c["how"] for c in judge(hot, mixed(True), QUIET).changes] == ["full"]
+    assert [c["how"] for c in judge(hot, mixed(False), QUIET).changes] == ["offset"]
+
+
 def test_idle_fans_are_slowed_last():
     loud = profile(curve("CPU", CPU_ID, (40, 60), (68, 30.0), *SAFE_TOP), GPU_CURVE)
     found = judge(heat(cpu={"heavy": 68, "idle": 40}, gpu={"heavy": 42, "idle": 38}), loud, QUIET)
@@ -264,11 +307,12 @@ class Agent:
     def __init__(self):
         self.configs = {name: config(CPU_CURVE, GPU_CURVE) for name in TARGETS}
         self.last_closed, self.booted_at, self.status, self.asked = None, None, 200, []
+        self.cpu_sensor = None
 
     def __call__(self, request):
         self.asked.append((request.method, request.url.path))
         return httpx.Response(self.status, json={"configs": self.configs, "last_closed": self.last_closed,
-                                                 "booted_at": self.booted_at})
+                                                 "booted_at": self.booted_at, "cpu_sensor": self.cpu_sensor})
 
 
 @pytest.fixture
@@ -396,6 +440,36 @@ async def test_a_change_made_before_its_message_went_out_is_not_asked_for(sessio
     agent.configs["normal"] = config(curve("CPU", CPU_ID, (40, 25), (84, 90), (100, 90)), GPU_CURVE)
     state = await fan_check.look(session, NOW)
     assert state["advice"][0]["state"] == "made" and state["to_send"] == []
+
+
+async def test_a_looks_good_that_waits_is_dropped_when_the_curves_change(session, db, agent, sent):
+    await switched(db, "normal", 130)
+    await settled(db, 120)
+    state = await fan_check.look(session, NOW - timedelta(minutes=20))
+    assert [(m["kind"], m["about"]) for m in state["to_send"]] == [("good", ["normal"])]
+    agent.configs["normal"] = config(curve("CPU", CPU_ID, (40, 30), (70, 50), (84, 92), (88, 100)), GPU_CURVE)
+    state = await fan_check.look(session, NOW)
+    assert state["to_send"] == [] and state["profiles"]["normal"]["verdict"] == "watching"
+
+
+async def test_a_config_no_longer_listed_leaves_nothing_open(session, db, agent, sent):
+    agent.configs["normal"] = config(curve("CPU", CPU_ID, (40, 25), (100, 40)), GPU_CURVE)
+    await fan_check.look(session, NOW)
+    del agent.configs["normal"]
+    state = await fan_check.look(session, NOW)
+    assert state["to_send"] == [] and [a["state"] for a in state["advice"]] == ["over"]
+
+
+async def test_the_sensor_the_agent_named_is_remembered(session, db, agent):
+    bare = [{"id": "/amdcpu/0/temperature/2", "name": ""}]
+    agent.configs = {"normal": config(curve("CPU", bare, (40, 25), (100, 40)), GPU_CURVE)}
+    agent.cpu_sensor = "/amdcpu/0/temperature/2"
+    state = await fan_check.look(session, NOW)
+    assert state["advice"][0]["changes"][0]["curve"] == "CPU"
+    agent.cpu_sensor = None  # LibreHardwareMonitor was closed for a while
+    state = await fan_check.look(session, NOW)
+    assert state["profiles"]["normal"]["config"]["cpu_sensor"] == "/amdcpu/0/temperature/2"
+    assert len(state["advice"]) == 1
 
 
 async def test_said_to_be_made_but_not_saved(session, db, agent, sent):
@@ -543,6 +617,25 @@ async def test_while_paused_austin_s_notice_is_the_message(session, db, agent, s
     await db.execute("update control_state set paused = false")
 
 
+async def test_a_notice_that_never_went_out_isn_t_forgotten(session, db, agent, sent):
+    agent.configs["normal"] = config(curve("CPU", CPU_ID, (40, 25), (100, 40)), GPU_CURVE)
+    await db.execute("insert into control_state (id, paused) values (1, true) on conflict (id) do update set paused = true")
+    await fan_check.look(session, NOW)
+    for _ in range(2):
+        assert await fan_check.send_waiting(session, NOW) == 0
+    assert [r["status"] for r in await db.fetch("select status from approval_requests")] == ["pending"]
+    # It expired unseen: filed again
+    await db.execute("update approval_requests set status = 'expired'")
+    await fan_check.send_waiting(session, NOW)
+    found = await db.fetch("select id, status from approval_requests order by number")
+    assert [r["status"] for r in found] == ["expired", "pending"] and not sent
+    # And made meanwhile: no notice about it any more
+    agent.configs["normal"] = config(curve("CPU", CPU_ID, (40, 25), (84, 90), (100, 90)), GPU_CURVE)
+    await fan_check.look(session, NOW)
+    assert await db.fetchval("select status from approval_requests where id = $1", found[1]["id"]) == "cancelled"
+    await db.execute("update control_state set paused = false")
+
+
 async def test_the_job(db, agent, sent, monkeypatch):
     assert await fan_check.run_job() is None
     monkeypatch.setattr(get_settings(), "fan_check", False)
@@ -609,6 +702,7 @@ async def test_austin_s_fans(bot, client, session, db, agent, sent):  # noqa: F8
     assert await send(bot, "/fans skip quiet") == ("Skipped. I won't suggest that again for Quiet Build until its "
                                                    "curves change.")
     assert "No open change for Quiet Build" in await send(bot, "/fans done quiet build")
+    assert "Last changes:\n• Quiet Build: Skipped." in await send(bot, "/fans")
 
 
 async def test_nothing_looked_at_yet(client):

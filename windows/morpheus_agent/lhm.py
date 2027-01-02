@@ -193,6 +193,24 @@ def fan_ids(tree: dict, ignore_fans: tuple[str, ...] = ()) -> dict[str, str]:
     return {plain_id(fan["id"]): name for name, fan in _named_fans(scan(tree)[0], ignore) if fan["id"]}
 
 
+def _cpu_temp(all_sensors: list[dict]) -> tuple[dict | None, bool]:
+    """The CPU's temperature as APEX takes it, and whether that is always this one sensor: without
+    one for the whole CPU it is the hottest core, whichever that is."""
+    cpu = next((s["key"] for s in all_sensors if s["kind"] == "cpu"), None)
+    temps = [s for s in all_sensors if s["kind"] == "cpu" and s["type"] == "temperature" and s["key"] == cpu]
+    if temp := _pick(temps, CPU_TEMPS):
+        return temp, True
+    cores = [t for t in temps if t["name"].lower().startswith(("core", "ccd"))]
+    return (max(cores, key=lambda t: t["value"]) if cores else None), False
+
+
+def cpu_temp_id(tree: dict) -> str | None:
+    """The id of the sensor cpu.temp_c comes from, which Fan Control's files name the same way. A
+    CPU has several, and a curve on another one doesn't follow what APEX sees."""
+    temp, always = _cpu_temp(scan(tree)[0])
+    return temp["id"].lower() if temp is not None and always and temp["id"] else None
+
+
 def readings(tree: dict, drive_letters: dict[str, str] | None = None,
              ignore_fans: tuple[str, ...] = ()) -> list[tuple[str, float]]:
     """The readings to send, as (sensor, value), in a steady order."""
@@ -210,11 +228,7 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
 
     cpu = first_hardware("cpu")
     if cpu is not None:
-        temps = of("cpu", "temperature", cpu)
-        temp = _pick(temps, CPU_TEMPS)
-        if temp is None:
-            cores = [t for t in temps if t["name"].lower().startswith(("core", "ccd"))]
-            temp = max(cores, key=lambda t: t["value"]) if cores else None
+        temp, _ = _cpu_temp(all_sensors)
         if temp is not None:
             out["cpu.temp_c"] = temp["value"]
         if power := _pick(of("cpu", "power", cpu), CPU_POWER):

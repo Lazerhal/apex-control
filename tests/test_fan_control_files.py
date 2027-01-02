@@ -61,6 +61,13 @@ def test_the_fans_and_their_curves_are_read():
                               "sensors": [{"id": "/amdcpu/0/temperature/2", "name": "Core (Tctl/Tdie)"}]}]
 
 
+def test_the_sensor_the_cpu_s_temperature_comes_from():
+    assert lhm.cpu_temp_id(NEW_TREE) == CPU_SENSOR["Identifier"]
+    # Without one for the whole CPU it is the hottest core, which changes: none to name
+    cores = json.loads(json.dumps(NEW_TREE).replace("Core (Tctl/Tdie)", "Core #1"))
+    assert lhm.cpu_temp_id(cores) is None and "cpu.temp_c" in dict(lhm.readings(cores))
+
+
 def test_a_mix_an_average_and_a_curve_only_named_by_its_fan():
     both = {"Name": "Both", "CommandMode": 0, "SelectedMixFunction": 0,
             "SelectedFanCurves": [CPU_CURVE, {"Name": "GPU"}]}
@@ -148,6 +155,7 @@ def test_apex_gets_them_with_the_key_only(cfg, agent):  # noqa: F811
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"X-Morpheus-Key": KEY}), timeout=5) as res:
             got = json.loads(res.read())
+        assert got["cpu_sensor"] == "/amdcpu/0/temperature/2"
         assert list(got["configs"]) == ["quiet"] and got["configs"]["quiet"]["curves"][0]["name"] == "CPU"
         with pytest.raises(urllib.error.HTTPError, match="401"):
             urllib.request.urlopen(url, timeout=5)

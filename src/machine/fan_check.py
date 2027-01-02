@@ -263,6 +263,10 @@ def _cooler(part: Part, heat: Heat, profile: Profile | None, target: Target) -> 
         if runs is not None and runs >= fan_curves.FULL:
             full = True
             continue
+        if not any(profile.reaches(f.curve, curve.name) for f in profile.on(curve.name)):
+            # Through an average or another mix, more on this curve is less than that on the fan
+            changes.append(fan_curves.more_offset(profile.on(curve.name), step))
+            continue
         # The speed it had while too hot wasn't enough, so more than that, and already at the target.
         # A hot spot curve gets there as many degrees higher as the hot spot runs
         at = limit + (reached - worst)
@@ -300,7 +304,8 @@ def _top(part: Part, profile: Profile) -> dict | None:
     best = max(curves, key=lambda c: profile.best(c, at))
     if (runs := profile.best(best, at)) >= NEARLY_ENOUGH:
         return None
-    fan = max(profile.on(best.name), key=lambda f: f.offset)
+    fan = max((f for f in profile.on(best.name) if profile.reaches(f.curve, best.name)),
+              key=lambda f: f.offset)
     return fan_curves.raised(profile, best, at, NEARLY_SPEED - fan.offset) \
         or fan_curves.more_offset([fan], fan_curves.up(NEARLY_SPEED - runs))
 
@@ -546,15 +551,19 @@ def offer_message(offers: dict[str, list[str]]) -> str:
 def _say(state: dict, kind: str, about: list[str], message: str, now: datetime) -> None:
     """Puts a message in line. An older one about the same profiles that hasn't gone out yet makes
     way: only what holds now is worth sending."""
-    state["to_send"] = [m for m in state["to_send"] if m.get("request_id") or not set(m["about"]) & set(about)
-                        or m["kind"] == "offer"]
+    state["to_send"] = [m for m in state["to_send"] if not set(m["about"]) & set(about) or m["kind"] == "offer"]
     state["to_send"].append({"kind": kind, "about": about, "text": message, "at": now.isoformat()})
 
 
 def _unsay(state: dict, profile: str) -> None:
-    """Drops a change still waiting to be sent: it is made or answered already."""
-    state["to_send"] = [m for m in state.get("to_send", [])
-                        if m["kind"] != "change" or profile not in m["about"]]
+    """Drops what still waits to be sent about a profile whose curves are others now, or that is
+    gone. An offer of the test may be about more of them: those get it again when it is due."""
+    for m in state["to_send"]:
+        if m["kind"] == "offer" and profile in m["about"]:
+            for name in m["about"]:
+                if name in state["profiles"]:
+                    state["profiles"][name]["offered"] = False
+    state["to_send"] = [m for m in state["to_send"] if profile not in m["about"]]
 
 
 def update(state: dict, answer: dict | None, minutes_of, now: datetime) -> dict:
@@ -565,8 +574,13 @@ def update(state: dict, answer: dict | None, minutes_of, now: datetime) -> dict:
     state.setdefault("to_send", [])
     configs = (answer or {}).get("configs") or {}
     if answer is not None:
+        if answer.get("cpu_sensor"):  # not known while LibreHardwareMonitor is closed: the last one holds
+            state["cpu_sensor"] = answer["cpu_sensor"]
         for gone in set(state["profiles"]) - set(configs):
+            _unsay(state, gone)
             del state["profiles"][gone]
+            if (advice := _open(state, gone)) is not None:
+                _close(advice, "over", now)
     offers: dict[str, list[str]] = {}
     for name in [*configs] if answer is not None else [*state["profiles"]]:
         config = configs.get(name)
@@ -580,18 +594,20 @@ def update(state: dict, answer: dict | None, minutes_of, now: datetime) -> dict:
                 first = kept.get("fingerprint") is None
                 # Readings from before these curves say nothing about them
                 since = min(saved or now, now)
+                _unsay(state, name)
                 looked = _time(state.get("at"))
                 if not first and looked is not None:
                     since = max(since, looked)
-                profile = fan_curves.parse(config)
+                profile = fan_curves.parse(config | {"cpu_sensor": state.get("cpu_sensor")})
                 if (advice := _open(state, name)) is not None and not first:
                     asked = [c for c in advice["changes"] if c["how"] not in ("full", "none")]
                     done = asked and all(fan_curves.kept(c, profile) for c in asked)
                     _close(advice, "made" if done else "changed", now)
-                    _unsay(state, name)
                 kept |= {"fingerprint": print_now, "since": since.isoformat(), "told_good": False,
                          "offered": False, "skipped": [], "said_made": [], "usual": {}}
             kept["config"] = {k: config.get(k) for k in ("controls", "curves", "fahrenheit")}
+        if kept.get("config"):
+            kept["config"]["cpu_sensor"] = state.get("cpu_sensor")
         config = kept.get("config")
         profile = fan_curves.parse(config) if config else None
         target = TARGETS.get(name, TARGETS["normal"])
@@ -706,6 +722,7 @@ async def look(db: AsyncSession, now: datetime | None = None, transport=None, sa
     if save:
         await _take_turns(db)
     state = await load_state(db)
+    waited = state.get("to_send", [])
     state["problem"] = problem
     if answer is not None and not answer.get("configs"):
         state["problem"] = "No Fan Control config is listed in the Windows agent's settings yet."
@@ -729,7 +746,21 @@ async def look(db: AsyncSession, now: datetime | None = None, transport=None, sa
             kept["usual"] = usual([m for m in by_profile.get(name, []) if since <= m.at < now - RECENT])
     if save:
         await _keep(db, state)
+        await _withdraw(db, waited, state["to_send"])
     return state
+
+
+async def _withdraw(db: AsyncSession, before: list[dict], after: list[dict]) -> None:
+    """Cancels the requests of messages that are no longer to be sent, where Austin's notice hasn't
+    gone out: nothing would stop it otherwise."""
+    from src.machine.alerts import _request
+    left = {m.get("request_id") for m in after}
+    for number in {m["request_id"] for m in before if m.get("request_id")} - left:
+        req = await _request(db, uuid.UUID(number), lock=True)
+        if req is not None and req.status == "pending" and req.telegram_message_id is None:
+            await approvals.cancel(db, req, REQUESTED_BY)
+        else:
+            await db.rollback()
 
 
 def may_send(now: datetime) -> bool:
@@ -744,34 +775,36 @@ async def _gaming(db: AsyncSession, now: datetime) -> bool:
 
 async def send_waiting(db: AsyncSession, now: datetime | None = None) -> int:
     """Sends what waits, in the day and not while he is gaming. Returns how many could not be sent;
-    they go out at a later round. Each is filed as an approval request of its own first, as the
-    alerts' messages are (src/machine/alerts.py)."""
-    from src.machine.alerts import _send, can_send
+    they go out at a later round. Each is filed as an approval request of its own first, and what
+    becomes of that is read as for the alerts' messages (tell() in src/machine/alerts.py)."""
+    from src.machine.alerts import _request, _send, can_send
     now = now or store.now()
     if not can_send() or not may_send(now) or await _gaming(db, now):
         return 0
     unsent = 0
     for item in (await load_state(db)).get("to_send", []):
-        req = await db.get(ApprovalRequest, uuid.UUID(item["request_id"])) if item.get("request_id") else None
-        if req is None:
+        req = await _request(db, uuid.UUID(item["request_id"])) if item.get("request_id") else None
+        if req is None or (req.status == "expired" and not req.telegram_message_id):
+            # New, or it expired before it reached him: filed (again)
             req = await approvals.create(
                 db, kind=TELL_TYPE, title=item["text"].split("\n")[0][:200], description=item["text"],
                 requested_by=REQUESTED_BY, proposed_action={"notify_only": True, "about": item["about"]},
                 expires_in_minutes=REQUEST_EXPIRES_MINUTES)
             await _mark(db, item, str(req.id))
-        # Not L4 (APEX is paused, or the type was lowered): Austin's approval notice is the message
-        sent = True
+        done = True
         if req.status == "approved" and req.level == "L4" and req.outcome is None:
             number = req.id
             await db.commit()  # nothing stays held while Telegram answers
-            sent = await _send(item["text"])
-            if sent and (req := await db.get(ApprovalRequest, number, with_for_update=True,
-                                             populate_existing=True)) and req.outcome is None:
+            done = await _send(item["text"])
+            unsent += not done
+            if done and (req := await _request(db, number, lock=True)) and req.outcome is None:
                 await approvals.record_outcome(db, req, "ok", REQUESTED_BY)
-        if sent:
+        elif req.status in approval_rules.OPEN and not req.telegram_message_id:
+            # Not L4 (APEX is paused, or the type was lowered): Austin's notice is the message, and it
+            # hasn't gone out yet. If it never does, the request expires and is filed again
+            done = False
+        if done:
             await _mark(db, item, None)
-        else:
-            unsent += 1
     return unsent
 
 
@@ -814,8 +847,10 @@ async def answer_advice(db: AsyncSession, profile: str, done: bool, now: datetim
         else:
             kept["skipped"] = [*(kept.get("skipped") or []), *(_sig(c) for c in advice["changes"])]
             kept["verdict"] = "skipped"
-    _unsay(state, profile)
+    waited = state.get("to_send", [])
+    state["to_send"] = [m for m in waited if m["kind"] != "change" or profile not in m["about"]]
     await _keep(db, state)
+    await _withdraw(db, waited, state["to_send"])
     return state
 
 

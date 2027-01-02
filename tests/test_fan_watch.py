@@ -159,6 +159,16 @@ async def test_a_sensor_or_windows_going_silent(session, db, agent):
     assert not any(s.startswith("watch.silent") for s in await watched(session))
 
 
+async def test_after_a_gap_the_minutes_count_again(session, db, agent):
+    """Four minutes of standing still before the PC slept and one after it aren't five in a row."""
+    await turned(db, FAN)
+    await ran(db, 40, 5, cpu=(72, 85, 95), **{FAN: 0})
+    await ran(db, 0, 1, cpu=(72, 85, 95), **{FAN: 0})
+    assert (await watched(session))["watch.stopped.cpu_fan.at_c"] == 0
+    await ran(db, 5, 5, cpu=(72, 85, 95), **{FAN: 0})
+    assert (await watched(session))["watch.stopped.cpu_fan.at_c"] == 72
+
+
 async def test_an_unseen_pump_or_fan_shows_as_heat(session, db, agent):
     await switched(db, "normal", 600)
     await ran(db, 500, 200, cpu=(66, 85, 95))

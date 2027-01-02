@@ -1830,6 +1830,8 @@ from what to what, and why:
 - A profile with a lot of room is made quieter, except High Performance: at most 10 points at a time,
   never under 30%, never a pump, and never a fan whose own temperature APEX can't see.
 - A fan's own Offset and Minimum in Fan Control count: what matters is how fast the fan runs.
+- A curve on a temperature APEX doesn't take (the cooler's water, one part of the CPU), or one that
+  reaches the fan only through an average, can't be worked out. Its fans get more through their Offset.
 
 Austin sends one message per profile with a change, one when a profile looks good, and nothing more
 until something new comes up. They go out between 8 AM and 10 PM and not while the GPU is held for

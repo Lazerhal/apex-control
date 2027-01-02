@@ -23,12 +23,17 @@ PUMP = re.compile(r"pump|\baio\b|liquid|water", re.IGNORECASE)
 CPU, GPU, HOTSPOT = "cpu.temp_c", "gpu0.temp_c", "gpu0.hotspot_c"
 
 
-def reading_of(sensor: dict) -> str | None:
+# What the agent calls the whole CPU's temperature (CPU_TEMPS in windows/morpheus_agent/lhm.py)
+CPU_NAMES = ("cpu package", "package", "core (tctl/tdie)", "tctl/tdie", "core (tctl)", "tdie", "tctl")
+
+
+def reading_of(sensor: dict, cpu: str | None = None) -> str | None:
     """APEX's own reading for one of Fan Control's temperature sensors; None for one it doesn't
-    see, like a cooler's water."""
+    see, like a cooler's water or one part of the CPU. cpu: the id of the sensor cpu.temp_c comes
+    from, where the agent knows it; else its name has to tell."""
     ident, name = str(sensor.get("id", "")).lower(), str(sensor.get("name", "")).lower()
     if ident.startswith(("/amdcpu/", "/intelcpu/")):
-        return CPU
+        return CPU if (ident == cpu if cpu else name in CPU_NAMES) else None
     if ident.startswith(("/gpu-nvidia/0/", "nvapiwrapper/0")):
         if "hot" in name:
             return HOTSPOT
@@ -128,12 +133,22 @@ class Profile:
         return min(100.0, max(fan.minimum, base + fan.offset, 0.0))
 
     def best(self, curve: Curve, at: float) -> float | None:
-        """How fast the fastest fan on a curve runs when the curve's temperature is at, by this
-        curve alone, with the fan's own Offset and Minimum. None where the curve doesn't say."""
+        """How fast the fastest fan on a curve runs, at least, when the curve's temperature is at,
+        with the fan's own Offset and Minimum. None where the curve doesn't say, or reaches its fans
+        only through a mix that isn't the highest of its parts: then they can run slower."""
         base = curve.at(at)
-        speeds = [min(100.0, max(f.minimum, base + f.offset, 0.0)) for f in self.on(curve.name)] \
-            if base is not None else []
+        speeds = [min(100.0, max(f.minimum, base + f.offset, 0.0)) for f in self.on(curve.name)
+                  if self.reaches(f.curve, curve.name)] if base is not None else []
         return max(speeds) if speeds else None
+
+    def reaches(self, name: str | None, curve: str, depth: int = 0) -> bool:
+        """Whether what this curve asks for is the least that name asks for: it is the curve, or the
+        highest of some with it among them."""
+        if name == curve:
+            return True
+        mix = self.curves.get(name or "")
+        return mix is not None and depth <= 5 and mix.takes_max \
+            and any(self.reaches(part, curve, depth + 1) for part in mix.of)
 
     def on(self, curve: str) -> list[Fan]:
         """The fans a curve drives, on its own or in a mix."""
@@ -147,7 +162,8 @@ class Profile:
 
 
 def parse(config: dict) -> Profile:
-    """One config of the agent's answer (windows/morpheus_agent/fan_control.py, parse)."""
+    """One config of the agent's answer (windows/morpheus_agent/fan_control.py, parse), with the
+    answer's cpu_sensor in it."""
     fahrenheit = config.get("fahrenheit") is True
     curves = {}
     for raw in config.get("curves") or []:
@@ -155,7 +171,7 @@ def parse(config: dict) -> Profile:
         if fahrenheit and points:
             kind, points = "other", ()  # which unit the file's figures are in isn't known
         curves[raw["name"]] = Curve(raw["name"], kind, points,
-                                    tuple(reading_of(s) for s in raw.get("sensors") or []),
+                                    tuple(reading_of(s, config.get("cpu_sensor")) for s in raw.get("sensors") or []),
                                     tuple(raw.get("of") or ()), raw.get("max") is True)
     fans = tuple(Fan(c.get("name") or "a fan", c.get("id") or "", c.get("curve"), c.get("manual"),
                      float(c.get("offset") or 0), float(c.get("minimum") or 0), c.get("rpm_sensor"))
@@ -166,7 +182,8 @@ def parse(config: dict) -> Profile:
 def fingerprint(config: dict) -> str:
     """The same for the same fans on the same curves, however often Fan Control saves the file.
     Which fan's speed APEX sees isn't part of it: LibreHardwareMonitor can be closed for a while."""
-    what = {"curves": sorted(config.get("curves") or [], key=lambda c: c["name"]),
+    what = {"fahrenheit": config.get("fahrenheit") is True,  # whether the figures can be used at all
+            "curves": sorted(config.get("curves") or [], key=lambda c: c["name"]),
             "controls": [{k: v for k, v in c.items() if k != "rpm_sensor"}
                          for c in config.get("controls") or []]}
     return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:16]
@@ -231,9 +248,10 @@ def raised(profile: Profile, curve: Curve, at: float, to: float) -> dict | None:
 
 
 def more_offset(fans: list[Fan], step: int) -> dict:
-    """For a fan whose curve APEX can't read: its own Offset lifts the whole of it."""
+    """For fans whose curve can't be told what to do: each one's own Offset lifts the whole of it,
+    from where that fan has it now."""
     return {"how": "offset", "fans": [f.name for f in fans], "from": fans[0].offset,
-            "to": fans[0].offset + step}
+            "to": fans[0].offset + step, "each": [[f.name, f.offset, f.offset + step] for f in fans]}
 
 
 def lowered(profile: Profile, curve: Curve, at: float, to: float) -> dict | None:
@@ -258,7 +276,10 @@ def lowered(profile: Profile, curve: Curve, at: float, to: float) -> dict | None
 def kept(change: dict, profile: Profile) -> bool:
     """Whether a config now has the change in it, whoever made it and however."""
     if change["how"] == "offset":
-        return any(f.name in change["fans"] and f.offset >= change["to"] - 1 for f in profile.fans)
+        least: dict[str, float] = {}
+        for f in profile.fans:
+            least[f.name] = min(f.offset, least.get(f.name, f.offset))
+        return all(name in least and least[name] >= to - 1 for name, _, to in change["each"])
     curve = profile.curves.get(change.get("curve") or "")
     if curve is None or not curve.points:
         return False
@@ -280,8 +301,12 @@ def words(change: dict) -> str:
     """One change, as what to do in Fan Control."""
     n, how = number, change["how"]
     if how == "offset":
-        return (f"On the card of {_list(change['fans'])}: set Offset from {n(change['from'])}% to "
-                f"{n(change['to'])}% (APEX can't read what its curve follows, and this lifts all of it)")
+        groups: dict[tuple, list[str]] = {}
+        for name, was, to in change["each"]:
+            groups.setdefault((was, to), []).append(name)
+        text = "; ".join(f"on the card of {_list(names)}, set Offset from {n(was)}% to {n(to)}%"
+                         for (was, to), names in groups.items())
+        return text[0].upper() + text[1:] + (" (its curve alone can't be used for this, and Offset lifts all of it)")
     if how in ("full", "none"):
         return change["text"]
     who = f"Curve \"{change['curve']}\" ({_list(change['fans'])}): "

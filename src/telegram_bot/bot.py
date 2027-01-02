@@ -1353,6 +1353,12 @@ def fans_reply(state: dict) -> str:
         for advice in state["advice"]:
             if advice["profile"] == profile["name"] and advice["state"] == "open":
                 lines += [f"{n}. {text}" for n, text in enumerate(advice["changes"], 1)]
+    # What came of the last few, as on the Machine page
+    past = [a for a in state["advice"] if a["state"] != "open"][:3]
+    for n, advice in enumerate(past):
+        lines.append(("\nLast changes:\n" if n == 0 else "") + f"• {advice['label']}: {advice['state_words']}."
+                     + (f" {advice['after']}." if advice["after"] else
+                        " I measure it once the PC has been under load again." if advice["checking"] else ""))
     if not state["profiles"] and not state.get("problem"):
         lines.append("Nothing looked at yet: the first look comes within 15 minutes.")
     return "\n".join(lines).strip()

@@ -194,17 +194,18 @@ async def watch(db: AsyncSession, now: datetime | None = None) -> list[Reading]:
     minutes = _by_minute(recent)
     since = int(on["at"].timestamp() // 60) if on else 0
     newest = int(now.timestamp() // 60)
-    # Only minutes with this profile on, and only recent ones at the front
-    mine = [minutes[m] for m in sorted(minutes, reverse=True) if m > since]
     values: dict[str, float | None] = {}
     for sensor in sorted(fans):
         if newest - max((m for m in minutes if sensor in minutes[m]), default=0) > FRESH:
             continue  # silent: said as that
         # The Windows side sends at its own moment, so the newest minute may not have it yet
-        its = [m for m in mine if sensor in m]
+        its = [(m, minutes[m]) for m in sorted(minutes, reverse=True) if m > since and sensor in minutes[m]]
+        # Minutes in a row: after a gap (the PC asleep, the agent stopped) the count starts again
+        row = [v for n, (m, v) in enumerate(its) if its[0][0] - m <= n + FRESH]
         fan, name = by_rpm.get(sensor), part_of(sensor)
-        values[f"watch.stopped.{name}.at_c"] = stopped(sensor, its, fan, profile)
-        values[f"watch.slow.{name}.at_c"] = slow(sensor, its, fan, profile)
+        values[f"watch.stopped.{name}.at_c"] = stopped(sensor, row, fan, profile)
+        values[f"watch.slow.{name}.at_c"] = slow(sensor, [v for _, v in its], fan, profile) \
+            if len(row) >= 3 else None
     for part, about in PARTS.items():
         temp, power = about.readings[0], f"{'gpu0' if part == 'gpu' else part}.power_w"
         steady = [Minute(datetime.fromtimestamp(m * 60, now.tzinfo), on["profile"],
