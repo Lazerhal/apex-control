@@ -94,3 +94,11 @@ def test_the_database_container_is_the_restore_tests():
     default = re.compile(r"\$\{APEX_DB_CONTAINER:-(\w+)\}")
     script = (ROOT / "infra/backup/apex-restore-test").read_text(encoding="utf-8")
     assert set(default.findall(TEXT)) == set(default.findall(script))
+
+
+def test_what_a_deploy_says_is_what_the_script_prints():
+    script = (ROOT / "infra/pc/apex-deploy").read_text(encoding="utf-8")
+    steps = re.findall(r"`(== [^`]+)`", TEXT)
+    assert len(steps) >= 4
+    for said in [*steps, "The last deploy stopped before it was done", "-earlier-"]:
+        assert said in TEXT and said in script, said

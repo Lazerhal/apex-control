@@ -209,9 +209,13 @@ image: the data could go with it. The way back is a [restore](#restores).
 cd ~/repos/apex-control && git reflog --date=format:'%b %d %H:%M' -30
 ```
 
-The newest line that says `pull` (or `merge`) is this deploy, with its time. The line **under** it starts
-with the version from before. One exception: when that line says `checkout`, you went back a version
-earlier. Then take the newest line that says `checkout: moving from main to`.
+The newest line that says `merge` (or `pull`) is this deploy, with its time. The line **under** it starts
+with the version from before, with two exceptions:
+
+- **That line says `checkout`:** you went back a version earlier. Take the newest line that says
+  `checkout: moving from main to`.
+- **The deploy before this one stopped halfway:** its version never fully ran. Take the line under that
+  deploy's own line.
 
 Put it in place of `put-it-here`, and do this again in every new window:
 
@@ -224,8 +228,9 @@ It names the older version. If nothing follows, there was **no migration**. Each
 one migration.
 
 **Then keep the backup from before.** `apex-deploy` made it just before the deploy, but files are named by
-the day, so another deploy or backup that day overwrites it. In the list, take the newest one that is
-**older than the deploy**, and put its day in place of `put-the-day-here`:
+the day, so the next good backup that day replaces it. In the list, take the newest one that is **older
+than the deploy**, and put its day in place of `put-the-day-here`. After a deploy that stopped, that can be
+one like `apex-2027-01-31-earlier-1.dump`: then put `2027-01-31-earlier-1` there.
 
 ```sh
 ls -lt --time-style='+%b %d %H:%M' /mnt/f/APEX-backups/apex-*.dump | head -14
@@ -233,17 +238,16 @@ export GOOD=/mnt/f/APEX-backups/apex-put-the-day-here.dump
 mkdir -p /mnt/f/APEX-backups/keep && cp "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M%S).dump && echo KEPT
 ```
 
-**The deploy itself stopped with an error?** Leave it, don't restart anything, and give Claude the last
-lines. The last one that starts with `==` says what runs now:
+**The deploy itself stopped with an error?** Don't restart anything, and give Claude the last lines. The
+last one that starts with `==` says what runs now:
 
 - **Up to `== Migrate`:** the old version, everywhere. A migration that stopped halfway has undone itself.
 - **`== Restart` or `== Build dashboard`:** the new version, in the API and Austin. The dashboard is still
   the old one, or doesn't open.
-- **`== Status`:** the new version, everywhere, but something didn't start: run the
-  [check of everything](#one-command-that-checks-everything).
+- **`== Status`:** the new version, everywhere, but a service doesn't run. The lines under it name which.
 
-Running the deploy again isn't enough: the new code is already in the folder, so it says "Already up to
-date" and restarts nothing.
+Once the cause is fixed, say "deploy APX" again. It says "The last deploy stopped before it was done", and
+does every step after the backup again, with whatever was merged since.
 
 ### Back to the version before, without a migration
 
@@ -286,6 +290,9 @@ cd ~/repos/apex-control/src/dashboard && npm ci && npm run build \
 
 Without `ALL NEW`, ask Claude. The supervisor is then still off, as above.
 
+You don't need this block when the deploy you went back from had stopped with an error: the next one then
+does every step again by itself.
+
 ### Back to the version before, when a migration already ran
 
 **Don't press Revert on GitHub for this one.** It takes the migration's file away while the database
@@ -325,7 +332,7 @@ Take these in order, and stop at the first that works:
 3. **The migration damaged what was there.** Restore the kept backup
    ([the database](#the-database)), with the older version in place. In its step 1, set `DUMP` to the
    `before-deploy-` file in `/mnt/f/APEX-backups/keep`, not to the day's own file: a later backup that day
-   has overwritten that one. Everything since the deploy is lost.
+   may have replaced that one. Everything since the deploy is lost.
 
 ### A bad .env
 
@@ -514,7 +521,7 @@ ollama list
 - **`C:` is full and `/` isn't:** WSL's file doesn't shrink when you delete things in it. Free space
   in Windows (Settings, System, Storage) and ask Claude about making WSL's file smaller.
 - **`F:` is full:** the nightly backups remove their own after 14 days. Look in
-  `/mnt/f/APEX-backups/keep` for copies you made by hand.
+  `/mnt/f/APEX-backups/keep` for the copies made by the steps here: nothing but you deletes those.
 
 **It worked** when `df` shows under 85%, which also ends Austin's alert. Then restart what stopped: the
 database first ([3](#3-the-database-or-the-api-is-down)), then the API.
@@ -563,20 +570,16 @@ cat /var/lib/apex-backup/offsite.json; echo
 **Fix.** If `F:` can't be read, `sudo mount -t drvfs F: /mnt/f` brings it back when it dropped out of
 WSL. Then run both again.
 
-**Warning: the backup empties today's dump and writes it again.** If it fails halfway, today's is lost. So
-the first two lines keep a copy of today's, if there is one:
+**Warning: a good backup replaces today's earlier one** (one that fails leaves it as it was). So don't run
+this when the data itself looks wrong: today's dump may be the last one from before. Ask Claude first.
 
 ```sh
-cd /mnt/f/APEX-backups && mkdir -p keep && TODAY=$(date +%F) \
-  && { test ! -s apex-$TODAY.dump || cp apex-$TODAY.dump keep/before-backup-$TODAY-$(date +%H%M%S).dump; } \
-  && sudo systemctl start apex-backup && sudo systemctl start apex-backup-offsite && echo BOTH RAN
+sudo systemctl start apex-backup && sudo systemctl start apex-backup-offsite && echo BOTH RAN
 ```
 
-**It worked** when it says `BOTH RAN` and the check above shows two things: a newest dump with the time of
-just now, and `"result": "ok"`. Look at both, because the off-site copy also takes yesterday's dump, and
-then says `ok` while the new backup failed. A dump much smaller than the one before is a
-failed one. What the off-site messages mean is in
-[its README](infra/backup/README.md).
+**It worked** when it says `BOTH RAN`, and the check above shows a newest dump with the time of just now and
+`"result": "ok"`. Look at the dump's time as well: the off-site copy also takes yesterday's, and then says
+`ok` too. What the off-site messages mean is in [its README](infra/backup/README.md).
 
 ## Restores
 
@@ -637,8 +640,7 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
    `export APEX_DB_CONTAINER=` with that name, and start this step again.
 
    Pick a dump and put its day in place of `put-the-day-here`. This also keeps a copy that no later backup
-   overwrites. The copy gets another name on purpose: the nightly clean-up deletes every `apex-….dump`
-   older than 14 days, in `keep` too.
+   replaces:
 
    ```sh
    export DUMP=/mnt/f/APEX-backups/apex-put-the-day-here.dump
@@ -892,8 +894,8 @@ five migrations undone one by one; and a migration that stops halfway, which lea
 was. Not tried:
 
 - **Any of it with the real backup.** The second [drill](#drills) is for that.
-- **`apex-deploy` and the nightly backup's script.** What is said of them was read in the scripts, not
-  tried.
+- **A deploy that stops, and the next one that finishes it.** Read in the script and its tests.
+- **The steps for a lost PC.** The block that makes `apex-local` ran on a made-up `rclone.conf` only.
 - **The older version running on the newer database,** and the Coolify restore.
 - **Plausible's restore** ran only in part. Listmonk's ran once, live.
 - **The restarts and the Windows steps.** The names are checked against the code.
