@@ -83,7 +83,8 @@ class Backup:
         self.log = tmp / "calls.log"
         self.bin = tmp / "bin"
         for name, text in {"docker": FAKE_BACKUP_DOCKER, "mv": FAKE_MV, "dd": FAKE_DD, "find": FAKE_FIND,
-                           "sleep": ":"}.items():
+                           # The day these tests started on: they may run past midnight
+                           "date": f"echo {DAY}", "sleep": ":"}.items():
             stand_in(self.bin / name, text)
         self.script = copy_script("apex-backup.sh", tmp / "apex-backup.sh",
                                   {"/mnt/f/APEX-backups": str(self.dest)})
@@ -206,7 +207,7 @@ def test_the_offsite_copy_never_takes_an_unfinished_dump(tmp_path):
     half.write_text("PGDMP half")
     later = time.time() + 60  # newer than the good one
     os.utime(half, (later, later))
-    done = box.run(OFFSITE)
+    done = box.run(OFFSITE, BACKUP_DAY=DAY)  # also when midnight has passed
     assert done.returncode == 0, done.stderr
     sent = [p.name for p in (box.drive / DAY).iterdir()]
     assert DUMP in sent and half.name not in sent
