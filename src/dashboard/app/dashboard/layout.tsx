@@ -37,14 +37,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }
 
   return (
-    <div style={{ display: 'flex', minHeight: '100vh' }}>
+    <div className="app-frame">
       <Sidebar />
-      <main style={{
-        flex: 1,
-        padding: '28px 32px',
-        overflow: 'auto',
-        background: 'var(--bg-base)',
-      }}>
+      <main className="app-main">
         {children}
       </main>
     </div>

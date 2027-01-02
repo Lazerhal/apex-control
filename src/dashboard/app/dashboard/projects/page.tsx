@@ -56,7 +56,7 @@ export default function ProjectsPage() {
         ))}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '14px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(300px, 100%), 1fr))', gap: '14px' }}>
         {filtered.map(p => {
           const stageColor = STAGE_COLORS[p.stage] || '#6B7280';
           return (
