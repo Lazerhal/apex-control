@@ -45,6 +45,11 @@ export function askError(ask: ShopAsk): string | null {
   return null;
 }
 
+// Whether the form holds something he typed, which another message would write over
+export function typed(ask: ShopAsk): boolean {
+  return [ask.who, ask.theirs, ask.say].some(text => text.trim() !== '');
+}
+
 // What POST /api/ventures/shop/drafts takes. Only a follow-up names an earlier draft
 export function askBody(ask: ShopAsk): ShopAsk {
   return {
@@ -67,7 +72,7 @@ export function factsBody(facts: ShopFacts): ShopFacts {
 export function followable(drafts: Pick<VentureDraft, 'key' | 'role' | 'state' | 'kind_name' | 'where'>[]): { key: string; label: string }[] {
   return drafts
     .filter(d => d.role === 'cro' && (d.state === 'ready' || d.state === 'posted'))
-    .map(d => ({ key: d.key, label: `${d.kind_name}. ${d.where.split('. ')[0]}` }));
+    .map(d => ({ key: d.key, label: `${d.kind_name}. ${d.where.replace(/\. You send it yourself[^]*$/, '')}` }));
 }
 
 // The places in a draft that wait for him: [fill in: the price], [check: We can do that.]

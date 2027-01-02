@@ -7,6 +7,7 @@ import {
   type Shop,
   type ShopAsk,
   type ShopFacts,
+  type ShopJob,
   ASK_KINDS,
   FACT_FIELDS,
   NO_ASK,
@@ -17,6 +18,7 @@ import {
   factsError,
   followable,
   shopError,
+  typed,
 } from '@/lib/venture-shop';
 
 // While a draft is being written, it is looked for this often
@@ -114,6 +116,12 @@ export function ShopDesk({ drafts, onDraft }: { drafts: VentureDraft[]; onDraft:
     }
   };
 
+  const putBack = (job: ShopJob) => {
+    if (typed(ask) && !window.confirm('Put this one in the form? What you have typed there now would be gone.')) return;
+    setAsk(job.ask);
+    void act('take it off', `/api/ventures/shop/jobs/${job.id}`, { method: 'DELETE' });
+  };
+
   const earlier = followable(drafts);
   return (
     <section id="shop" aria-label="The machine shop" style={{
@@ -202,7 +210,7 @@ export function ShopDesk({ drafts, onDraft }: { drafts: VentureDraft[]; onDraft:
               {job.problem === null ? <span>{job.kind_name}: being written, asked for {ago(job.since)}.</span> : (
                 <>
                   <span style={red}>{job.kind_name}: not written, {job.problem}.</span>
-                  <button disabled={busy} onClick={() => { setAsk(job.ask); void act('take it off', `/api/ventures/shop/jobs/${job.id}`, { method: 'DELETE' }); }}
+                  <button disabled={busy} onClick={() => putBack(job)}
                     style={button}>Put it back in the form</button>
                 </>
               )}

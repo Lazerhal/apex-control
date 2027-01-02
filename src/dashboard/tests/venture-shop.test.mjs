@@ -61,6 +61,19 @@ test('a follow-up can name the shop\'s approved drafts', () => {
     [{ key: 'A-1', label: 'Reply to a lead. To Dana' }, { key: 'A-4', label: 'Reply to a lead. To Dana' }]);
 });
 
+test('a name with a dot in it stays whole in the list, as the API writes it', () => {
+  const where = "To Dr. Dana St. Example. You send it yourself: APEX has no address of theirs";
+  assert.ok(python('shop_words').includes(". You send it yourself: APEX has no address of theirs"));
+  const [found] = lib.followable([{ key: 'A-1', role: 'cro', state: 'ready', kind_name: 'Reply to a lead', where }]);
+  assert.equal(found.label, 'Reply to a lead. To Dr. Dana St. Example');
+});
+
+test('a form with something typed in it is not written over unasked', () => {
+  assert.equal(lib.typed(lib.NO_ASK), false);
+  assert.equal(lib.typed({ ...lib.NO_ASK, kind: 'intro', say: ' ' }), false);
+  for (const name of ['who', 'theirs', 'say']) assert.equal(lib.typed({ ...lib.NO_ASK, [name]: 'x' }), true);
+});
+
 test('the places to fill in are counted as the API marks them', () => {
   assert.ok(python('drafts').includes(String.raw`MARK = re.compile(r"\[(?:fill in|check): [^\[\]]+\]")`));
   assert.equal(lib.openPlaces({ subject: null, text: 'It is [fill in: the price]. [check: We can (fill in: how).] See [1].' }), 2);
