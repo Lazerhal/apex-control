@@ -99,6 +99,11 @@ async def machine_readings() -> None:
     await take_readings()
 
 
+async def fan_check() -> str | None:
+    from src.machine.fan_check import run_job
+    return await run_job()
+
+
 async def machine_history() -> None:
     from src.machine.jobs import keep_history
     await keep_history()
@@ -134,6 +139,11 @@ async def kill_scores() -> None:
     await run_job()
 
 
+async def ventures_promotion() -> str | None:
+    from src.ventures.promotion import run_job
+    return await run_job()
+
+
 async def semantic_index() -> str | None:
     from src.semantic.index import run_job
     return await run_job()
@@ -159,9 +169,22 @@ async def idea_specs() -> None:
     await draft_specs()
 
 
+async def idea_scores() -> None:
+    from src.idea_score import score_ideas
+    await score_ideas()
+
+
 async def idea_scaffolds() -> None:
-    from src.scaffold import run_job
-    await run_job()
+    from src import first_build, scaffold
+    try:
+        await scaffold.run_job()
+    finally:  # one that keeps failing doesn't keep the other from running
+        await first_build.run_job()
+
+
+async def connector_proposals() -> None:
+    from src.connector.proposals import do_approved
+    await do_approved()
 
 
 async def ledger_income() -> None:
@@ -171,8 +194,18 @@ async def ledger_income() -> None:
     raise_if_failed(await sync_all())
 
 
+async def scout_scans() -> str | None:
+    from src.scout.scans import run_job
+    return await run_job()
+
+
 async def reuse_check() -> None:
     from src.reuse.check import run_job
+    await run_job()
+
+
+async def prototype_scores() -> None:
+    from src.prototype_score import run_job
     await run_job()
 
 
@@ -292,6 +325,14 @@ JOBS = (
         # A minute late is no longer this minute's reading
         run=machine_readings, timeout_seconds=50, grace_seconds=60, module="sentinel", quiet=True),
     JobSpec(
+        id="fan-check", name="Fan curve check",
+        description="Sets each Fan Control profile's temperatures against its targets and suggests "
+                    "what to change in its curves. It only suggests. Does nothing until "
+                    "APEX_MORPHEUS_KEY is set; off when FAN_CHECK is false.",
+        trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
+        # One call to the agent, a week of readings and at most a few messages
+        run=fan_check, timeout_seconds=120, grace_seconds=10 * 60, module="sentinel", quiet=True),
+    JobSpec(
         id="machine-history", name="Machine history",
         description="Keeps each hour of machine readings as one row per sensor, and deletes "
                     "readings, hours and ended alerts past their time.",
@@ -332,6 +373,16 @@ JOBS = (
         run=service_ingest, timeout_seconds=10 * 60, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
     JobSpec(
+        id="scout-scans", name="Scout's scans",
+        description="At most one scan a day: where a live project's audience is, or what its "
+                    "competitors do, each again after SCOUT_SCAN_DAYS. Reads public pages only, as "
+                    "their sites allow, and makes at most two findings a scan. Off when SCOUT_SCANS "
+                    "is false.",
+        # Away from the overnight batch (1:30) and the looks that start at 5:10
+        trigger=lambda tz: CronTrigger(hour=4, minute=40, timezone=tz),
+        # It begins nothing new after 35 minutes, and is given up after 55 (MOST_SECONDS)
+        run=scout_scans, timeout_seconds=3600, grace_seconds=2 * 3600, module="scout", quiet=True),
+    JobSpec(
         id="reuse-check", name="Reuse registry",
         description="Puts the known cross-project patterns in the reuse registry, finds where each "
                     "project has one, and checks that what the entries point to is still there. "
@@ -339,6 +390,16 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
         # A few seconds for a project whose code changed, almost nothing for the others
         run=reuse_check, timeout_seconds=600, module="oracle", quiet=True),
+    JobSpec(
+        id="prototype-scores", name="Prototype scorecard",
+        description="Finds which projects are new builds (a first commit at most 90 days ago) with "
+                    "git only, counts their code and test files, and has the local model put a new "
+                    "result into words. Changes no project.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A second for a project whose main branch moved. The model is asked only when a result is
+        # another one, for five builds at most (PER_ROUND in src/prototype_score.py)
+        run=prototype_scores, timeout_seconds=30 * 60, grace_seconds=30 * 60, module="oracle",
+        quiet=True),
     JobSpec(
         id="daily-findings", name="Daily findings",
         description="Looks once a day across everything APEX stores about each project, makes at most a "
@@ -410,6 +471,15 @@ JOBS = (
         trigger=lambda tz: CronTrigger(hour=6, minute=20, timezone=tz),
         run=kill_scores, timeout_seconds=300, module="oracle", quiet=True),
     JobSpec(
+        id="ventures-promotion", name="Promotion suggestions",
+        description="Has the local model draft how a live project could be promoted, one draft a week "
+                    "for each at most. A draft waits for Hunter's OK (outreach, L2) and nothing is sent. "
+                    "Waits for another day while APEX is paused or the GPU is held; off when "
+                    "VENTURES_PROMOTION is false.",
+        trigger=lambda tz: CronTrigger(hour=9, minute=0, timezone=tz),
+        # Two answers a project at most, each 185 s (src/llm.py) after its turn on the GPU
+        run=ventures_promotion, timeout_seconds=60 * 60, grace_seconds=6 * 3600, quiet=True),
+    JobSpec(
         id="semantic-index", name="Semantic search index",
         description="Indexes new and changed findings, notes, tasks and other items for semantic "
                     "search, with a local model on the GPU. Stops while the GPU is held (/gpu). "
@@ -457,10 +527,23 @@ JOBS = (
         # plus a minute's wait for the GPU)
         run=idea_specs, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
     JobSpec(
+        id="idea-scores", name="Idea scores",
+        description="Scores each idea on ten factors when it is new or its text changed, on the "
+                    "local model; your own values stay. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
+        # Three ideas a round, each as long as a spec at most (idea-specs, above)
+        run=idea_scores, timeout_seconds=900, grace_seconds=10 * 60, module="oracle", quiet=True),
+    JobSpec(
         id="idea-scaffolds", name="Idea scaffolds",
         description="Makes the repo and project of each approved spec Hunter confirmed with /build "
-                    "(idea.scaffold), or puts it on GitHub, private, when he confirmed that. Waits "
-                    "while APEX is paused.",
+                    "(idea.scaffold), or puts it on GitHub, private, when he confirmed that. Gives "
+                    "Forge a project's first build once he approved it. Waits while APEX is paused.",
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
         run=idea_scaffolds, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
+    JobSpec(
+        id="connector-proposals", name="Claude's proposals",
+        description="Makes the notes, tasks and change requests that Claude sessions proposed through "
+                    "the connector and Hunter approved. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        run=connector_proposals, timeout_seconds=120, grace_seconds=10 * 60, quiet=True),
 )

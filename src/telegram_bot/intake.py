@@ -11,7 +11,9 @@ import re
 ANSWER_SHOWN = 400  # of one field, in a summary
 _QUESTION = re.compile(r"\AQuestion (\d{1,3}) of \d{1,3} · idea ([0-9a-f]{6})\b")
 REF = re.compile(r"[0-9a-f]{4,12}")
-REF_NO_WORD = re.compile(r"(?=.*\d)" + REF.pattern)  # with a digit: not "cafe" or "facade"
+# In plain words: with a digit, or as long as the refs Austin shows. So not "cafe", and "facade" only
+# because known_idea in bot.py takes it for a word when no idea has it
+REF_SAID = re.compile(r"(?=.*\d|.{6})" + REF.pattern)
 # As idea_intake.MOVED_ON
 MOVED_ON = ("promoted", "archived", "rejected", "killed")
 ASK, STOP = "ask", "stop"
@@ -24,7 +26,7 @@ USAGE = (
     "out coolant mixes for small shops\n"
     "/idea <title> | <description> — the same, with a title of its own\n"
     "I then ask about what it leaves out. Reply to a question to answer it, or reply skip or stop.\n"
-    "/idea <ref> — what is known of an idea (/build lists the refs)\n"
+    "/idea <ref> — what is known of an idea (/build lists the refs, and where each stands)\n"
     "/idea <ref> ask — ask me about what is still open\n"
     "/idea <ref> stop — no more questions\n"
     "/idea <ref> <word> <text> — set one part yourself. The words: " + ", ".join(WORDS))
@@ -96,8 +98,12 @@ def summary_text(item: dict) -> str:
     spec = ("The build spec was drafted before the questions were over, so it may miss your later "
             f"answers: /build {item['ref']} redo drafts it again with them.\n\n"
             if item["has_spec"] else "")
-    return (f"{start} about {_line(item['title'])} ({item['ref']}). It is saved.\n\n"
-            + spec + fields_text(item["intake"], item["ref"]))
+    ref = item["ref"]
+    decide = "" if item["has_spec"] else (
+        f"\n\nNext, yours to decide: /build {ref} asks for a build spec, /build {ref} backlog keeps it for "
+        f"later, /build {ref} drop lets it go.")
+    return (f"{start} about {_line(item['title'])} ({ref}). It is saved.\n\n"
+            + spec + fields_text(item["intake"], ref) + decide)
 
 
 def idea_text(idea: dict, ref: str) -> str:

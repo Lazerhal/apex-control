@@ -20,7 +20,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/ingestors/` — External service data collectors
 - `src/dashboard/` — Next.js frontend (panelised)
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
-- `src/scout/` — Scout: web research with sources
+- `src/scout/` — Scout: web research with sources, and scans of where the live projects' audience is and what their competitors do
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
@@ -33,6 +33,8 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
 - `src/daily_findings.py` — Oracle's daily findings: a look each morning across everything APEX stores
 - `src/nexus.py` — Nexus's map: every module and project, its state, and the traffic between them, for the Map page
+- `src/ventures/` — Ventures: the business roles, and the drafts they prepare for your OK
+- `src/connector/` — The Claude connector: Claude sessions on this PC read APEX and propose changes
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
   project's costs, dependencies and status
 
@@ -115,6 +117,59 @@ folder, as the user the API runs as. It prints the answer, the sources and the t
 If it says Grok started with or called a tool it may not have, that is a tool name this version of
 Grok uses: the name is in the message, and it goes in `SEARCH_TOOLS` only if it is a search on
 xAI's side.
+
+### Growth and competitor scans
+
+    /scout growth DCL          # in Telegram: where the project's audience is
+    /scout competitors DCL     # what its competitors offer, ask, and changed since the last scan
+    .venv/bin/python -m src.scout.scans --about        # what would be said about each project; asks nobody
+    .venv/bin/python -m src.scout.scans growth DCL     # one scan now, saves nothing
+
+Two scans of a live project (`src/scout/scans.py`), built on the research above: the same search, the same page
+reader and the same models. They only read public pages. Scout signs up, lists, posts and writes nowhere.
+
+- **Growth:** directories, communities and newsletters the project's audience uses. Each with what a page says
+  of it, why it may fit (the model's reading, and marked so) and what the place itself says about promotion.
+- **Competitors:** up to six, with what they say they are, offer and ask. The next scan reads the same pages
+  again, and code compares them: other prices, a sentence that is gone, a competitor that wasn't named before.
+  A page that can't be read keeps what it said, with its old date, for two scans.
+
+**Every claim is a quote.** The model only points at a sentence; code keeps it if it stands word for word on the
+page, and stores the page and the day it was read. On other people's pages it has to stand near the name it is
+about. On a competitor's own pages its name needn't be near; there a sentence that names another competitor is left
+out, but one of its maker's other products can't be told apart by code, so read the quote. What can't be found again is
+dropped. Words that forbid promotion win over the model's reading, wherever they stand on the pages read, and a page is
+a competitor's own only if its address has the whole name and it speaks of the same kind of product. Two companies
+with one name in one trade can't be told apart: look at the address. A scan that found little says so (`result: thin` or `nothing`, and `notes` in words) and fills nothing in.
+
+**What leaves this PC** is the project's name and the sentences of its short description
+(`docs/project-overview.md`) that are surely fit to be public: in the searches, and to Nemotron. When in doubt, a
+sentence stays: one with a number (in words too), money, a plan, how it is built or who is behind it, a link, a list,
+what stands under a heading of its own, and a sentence that leans on one that stayed. A line break ends no sentence.
+If nothing is left, the project isn't scanned, and the page says why. `--about` shows what goes out and what stays,
+for each project, and each scan keeps what it said and searched for. The goal, the
+status note, costs, figures and code are never read for it. A local-only project (VLF, BAT) is scanned only when
+asked: its name isn't searched for, and only the model on this PC reads. A project that isn't live can't be
+scanned: what it is isn't public yet. Grok isn't used.
+
+**Few requests.** At most 10 searches, and 30 pages one after the other, with each site's `robots.txt` asked first
+(`src/scout/robots.py`, RFC 9309, its `Crawl-delay` too, and at least 2 seconds between two reads of a site). A
+site that refuses its `robots.txt`, or asks for more than 30 seconds between reads, is left alone; then what the
+search engine shows of the page is used, and the claim says so.
+
+**By itself** the `scout-scans` job looks at 4:40 and does at most one scan a day: each live project with a public
+Live URL (products, content sites and SaaS), each kind again after `SCOUT_SCAN_DAYS` (30). A failed one is tried
+again after 3 days. `SCOUT_SCANS=false` leaves only those that are asked for. `/pause` holds the job too.
+
+**Findings.** A place whose words on promotion were found and don't forbid it, a changed price, and a competitor
+that two sites name for the first time become findings (`Source: scout ...`, low, L1: suggestions). At most 2 new ones a
+scan, while fewer than 4 of Scout's wait for an answer (2 a project). A rejected one stays away.
+
+**Reading them** from another module: `GET /api/scout/scans` (the newest of each live project and kind, whole;
+`?project=KEY&kind=growth`), `GET /api/scout/scans/history`, or `latest()` and `history()` in Python. The fields
+are in `src/scout/scan_rules.py` (`Scan`). `POST /api/scout/scans` with `{"project", "kind"}` starts one and answers
+202 at once; 409 while another is going. Each scan is kept as an event (`scout.scan`), so there is no table of its
+own. The Scout page shows them all.
 
 ## Reuse registry and the Reuse page
 
@@ -374,6 +429,49 @@ and `/weekly`; the request, its events and the logs stay. "Show hidden" on the F
 ones, dimmed and still not counted, each with Unhide (`/forge unhide KEY-n`). One that is queued again
 shows again by itself. `POST /api/change-requests/{ref}/hide` and `/unhide`;
 `GET /api/change-requests?include_hidden=true` lists them too.
+
+## Prototype scorecard
+
+How a new build turned out (original plan §12.11), on five lines from 1 to 10, where higher is better:
+leverage, quality, speed, monetization and maintainability. It is under the projects on the Projects page
+and at `GET /api/prototype-scores`; press The five lines for what each value rests on. A new build is a
+project whose main branch had its first commit at most 90 days ago, as its checkout on this PC says. The
+day it came into APEX says nothing about that. Parked and retired projects and plain ideas have none.
+
+| Line | Points for |
+|---|---|
+| Leverage | 6: known parts (the reuse registry's patterns) that another of your projects has too, all from three on. 4: parts of it that are in the reuse registry, all from two on |
+| Quality | 5: no critical or high problem open and nothing hosted down (2.5 less for each critical one or part down, 1 for each high one). 5: the checks on its main branch pass |
+| Speed | 10: live within 14 days of its first commit, none from 90. Until it is live the days so far count, once there are more than 14, for 6 at most |
+| Monetization | 6, once it is live or earns: it earned something in 30 days (4), and that covers its costs. 4: its code takes payment or has affiliate links (2 when only its documents name a way to earn). Left out for infrastructure and governed systems |
+| Maintainability | 4: how complete its documents are, one less for each that its code left behind. 3: a test file for every ten code files. 3: three outside services at most, none left at ten |
+
+The score is the average of the lines times 10. From 70 the build went well, from 45 it is mixed, below
+that it needs work. With it comes one next step: what is broken now, or else what costs the most points.
+The plan names only the five lines, so the points and limits are a first choice, all of them in
+`src/prototype_rules.py`.
+
+**What isn't known** is said and never guessed: a line needs more than half of its points known, and the
+score three fifths of the lines, or there is only what is missing. A host that wasn't read lately, or that
+doesn't say whether a part is up, leaves that unknown too. APEX knows the day a project went live
+only when it looked at it at most two days before, and it forgets a day that was taken back within three:
+that was a mistake. Income that only the documents name may be an estimate, so it is said to be theirs and
+counts once the project is live. Findings about money, visitors, ideas or documents don't count for quality.
+What a daily finding only repeats (a part that is down, a failing check, a known issue) counts once.
+
+**Your own values.** Change on a line sets yours, which counts instead of the one worked out until you
+press Drop mine.
+
+The hourly `prototype-scores` job reads the main branches, with git and without fetching, and has the
+local model (never an outside one) put a new result into two sentences. A sentence is only kept when it
+is about lines that belong there and has no number, no judgment and no word of substance that isn't in
+their facts; without one, or once those facts have changed, the plain summary is all there is. Nothing
+here changes a project.
+
+    .venv/bin/python -m src.prototype_score               # every new build; saves nothing
+    .venv/bin/python -m src.prototype_score DCL           # one project, new or not
+    .venv/bin/python -m src.prototype_score DCL --words   # the same, worded by the local model
+    .venv/bin/python -m src.prototype_score --save        # what the job does, now
 
 ## Google (Calendar and Gmail, read-only)
 
@@ -667,7 +765,7 @@ decide - Log a decision: /decide KEY what because why, or /decide KEY for the on
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea your idea; /idea ref for what is known of one
-build - Ideas, a build spec for one, or its repo: /build, /build ref, or /build ref repo
+build - Where each idea stands: /build; go on with one, from a spec to its first build: /build ref
 recommend - Open findings: /recommend or /recommend KEY; /recommend ref status marks one
 weekly - What happened in the last 7 days: /weekly, or /weekly days
 friction - What keeps getting in the way: /friction, or /friction KEY text to log something
@@ -679,15 +777,17 @@ approve - Approve a request: /approve A-n, optionally with a note
 reject - Reject a request: /reject A-n, optionally with a reason
 confirm - Finish approving an L3 request: /confirm A-n code, within 60 seconds
 promote - Move an action type up a level after a clean record: /promote type
+ventures - Drafts for your OK: /ventures, or /ventures A-n for one to copy
 pause - Pause APEX: no new builds, no overnight batch, nothing approved automatically
 resume - Go on after /pause
 gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
 mode - Machine mode: /mode, or /mode normal, quiet, covert or high
+fans - How each fan profile does and what to change in it: /fans, /fans done quiet, /fans skip quiet
 shutdown - Shut the PC down: you approve, then confirm a code
 reboot - Restart the PC: you approve, then confirm a code
 ups - The UPS and power events: /ups, or /ups cancel to stop a safe shutdown
 grok - Grok's repos and lessons: /grok, /grok add owner/name, /grok lessons, /grok ok L-n or L2-L9
-scout - Research a question: /scout question, or /scout private question
+scout - Research a question: /scout question; or scan a live project: /scout growth KEY, /scout competitors KEY
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
 inbox - The 10 newest emails
@@ -718,7 +818,8 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   opened, merged and failed, and new findings; then ideas logged, approval requests decided, and
   model calls with their cost. Nothing is written and no model is asked. `/weekly review` sends the last
   review Oracle wrote (Oracle's weekly review, above).
-- `/build` lists the ideas with their refs. `/build ref` files an `idea.to_spec` request (L2,
+- `/build` shows where every idea stands, its score and what comes next ("From an idea to a first build" and
+  "Idea scores", below). `/build ref` files an `idea.to_spec` request (L2,
   `POST /api/ideas/{id}/build`); once you approve it, the `idea-specs` job (every 5 minutes, two at
   a time, not while APEX is paused) asks the local model on this PC, never an outside one, for a
   short build spec, keeps it on the idea, marks the idea `spec_ready`, and Austin tells you.
@@ -727,6 +828,39 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   at most, then the request ends as failed without counting against `idea.to_spec`; so does one
   whose idea was deleted or moved on meanwhile. What you do with the spec then is under "An idea's
   build spec", below, and the repo after that under "A repo from an approved spec".
+
+### From an idea to a first build
+
+An idea goes through these steps, and nothing goes on to the next one by itself: each has a gate that only
+you open (`src/idea_gates.py`).
+
+| Step | What you send | What it waits for |
+|---|---|---|
+| Idea | `/idea ...` | your answers to Austin's questions, if you like |
+| Spec | `/build ref` | `/approve`, then you read it: `/build ref approve 1` |
+| Repo and project | `/build ref repo` | `/approve`, and `/confirm` with the code |
+| On GitHub | `/build ref repo github` | `/approve`, and `/confirm` with the code |
+| First build | `/build ref start` | `/approve`, then you merge the pull request |
+
+`/build` lists what waits for you first, each with its next command, then what APEX is working on, the
+backlog and what is built. The Ideas page says the same under each idea, and Wait for you counts them
+(`GET /api/idea-gates`). It is worked out from what each step keeps, so it is never behind.
+
+- **Not now:** `/build ref backlog` keeps an idea for later, `/build ref drop` lets it go (`rejected`; it
+  stays readable), and `/build ref resume` picks either up again, with the spec and the approval it had.
+  The Ideas page has a button for each. Setting an idea aside ends the requests and questions that were
+  open for it. `/build ref` on one in the backlog that has no spec yet asks for the spec right away. An
+  idea that became a project is past this: park the project.
+- **The first build:** `/build ref start` takes the first open task of the new project (`/build ref start
+  T-002` another one) and files a request that shows word for word what Forge would be told. It is a code
+  change, so L2 (`forge.code_change.first_build`), and it always waits for your OK, also if
+  `forge.code_change` ever moves up. Once you approve it, the `idea-scaffolds` job queues it like any `/forge`
+  within a minute (not while APEX is paused), unless the task or the project changed since you read it
+  (`src/first_build.py`). Forge opens a pull request, and from then on you use `/forge`. A build that failed
+  or was cancelled can be asked for again.
+- **Forge's own GitHub login** (`FORGE_GH_CONFIG_DIR`) doesn't see a new private repo by itself: invite that
+  account with write access on GitHub (the repo's Settings, Collaborators) before the first build, and
+  accept it there. Otherwise the build fails with git's reason, and you can ask again.
 
 ### /idea: idea intake
 
@@ -800,6 +934,9 @@ To choose something yourself, ask again with it; the new request replaces the on
 
     /build 3fa2c1 repo key=QTR name=Quote tracker type=saas folder=quote-tracker
 
+No project can have `GROK`, `LITE`, `HIDE` or `TODAY` as its key: Austin reads those as words of a command
+(`/forge grok ...`), so the project could not be named there.
+
 What you read is what is made: the job works it out again and compares it with the text you approved.
 When the spec, the templates or anything else changed since, it makes nothing and says so, in Telegram and
 on the Ideas page. It never
@@ -857,6 +994,55 @@ There is no table for it and no setting: a report is a note on the project with 
 `friction`, so it also shows in `/note` and the handoffs (which go into the project's docs, public
 for a public repo), and a mark is a `friction.marked` event. No model reads anything. Oracle's
 daily look (Daily findings, below) reads this list (`friction_log()`) for what keeps coming back.
+
+## Idea scores
+
+Every idea gets a score from 10 to 100, with a recommendation: build now, research more, backlog or
+reject (original plan §21). It shows on the Ideas page, factor by factor when you open an idea, and
+in `/build`'s list. The rules are plain code in `src/idea_rules.py`: ten factors, each from 1 to 10,
+where **higher is always better** (a 9 for complexity is a simple idea).
+
+| Factor | Weight | Factor | Weight |
+|---|---|---|---|
+| Time to MVP | 10 | Distribution potential | 15 |
+| Complexity | 10 | Maintenance burden | 10 |
+| Personal fit | 10 | Strategic fit | 10 |
+| Code reuse potential | 5 | Monetization likelihood | 15 |
+| Cost to validate | 10 | Personal life improvement | 5 |
+
+The score is the weighted average times 10. From 62 it says build now; from 50 research more, or
+backlog when a test isn't cheap (cost to validate under 5); from 40 backlog; below that reject. The
+plan names the factors and the recommendations but no weights or limits: those are a first choice. To
+change them, edit `src/idea_rules.py` and raise `RULES` there; the next round works every score out
+again without asking the model.
+
+**Where the values come from.** The `idea-scores` job (every 5 minutes, three ideas at a time, not
+while APEX is paused) asks the local model on this PC, never an outside one, when an idea is new and
+when its text or your answers to Austin's questions change. While those questions are open it waits
+for them, an hour at most since the last change. A value only counts when it is a whole number from 1
+to 10, has a reason, and quotes words that really are in the idea (for code reuse and strategic fit,
+also in APEX's list of projects and reusable parts). Code checks that and does the maths.
+
+**What isn't known** stays unknown, never a middling 5. The score then comes from the factors that are
+known, and the explanation says between which scores it could land; when that could change the
+recommendation, it says research more and what to find out first. With less than 70 of the 100 points
+of weight known there is no score, only what is missing. An idea of fewer than 15 different words
+isn't sent to the model at all.
+
+**Your own values.** Open an idea, press The ten factors, then Change. Your value counts instead of the
+model's, also after Score again, until you press Drop mine. The model's suggestion stays beside it.
+
+Scoring is `idea.score`, L4: the scores APEX gives by itself are in the morning brief, several of them
+in one line, and each is on the Approvals page. It changes
+nothing else about the idea. An answer that can't be used is tried again in the next rounds, 6 times at
+most. When the model gives no answer at all (it is down, or too slow) the idea is tried again until it
+has its score: once an hour after the sixth time, and once a day after about a day. Austin then says
+which ideas have no score, in one message a day at most. The page says why, and Score again starts
+over. A promoted, archived, rejected or killed idea keeps the score it had.
+
+    .venv/bin/python -m src.idea_score               # every idea with its score
+    .venv/bin/python -m src.idea_score a1b2c3        # asks the model about one; saves nothing
+    .venv/bin/python -m src.idea_score a1b2c3 --save # the same, and keeps it
 
 ## Approvals
 
@@ -926,6 +1112,173 @@ makes every new request wait for you. Builds already running finish. `/resume` g
 To try it at the keyboard: `.venv/bin/python -m src.approvals demo` files an L2 test request
 that does nothing when decided; `--level L3` files one that needs `/confirm`, `--level L1` a
 suggestion.
+
+## Ventures
+
+The business side of APEX (`src/ventures/`, the Ventures page, `/ventures` in Telegram): roles that say
+what they see and prepare drafts for people outside, such as a post or an email. **Nothing here sends or
+posts anything.** A draft waits for your yes, and one you approve is marked approved and ready for you to
+copy.
+
+| Role | Behind it | What it shows | What it drafts |
+| --- | --- | --- | --- |
+| CEO | Oracle | what waits on Oracle's list of the day, and the last weekly review | |
+| CFO | Ledger | costs a month, income of the last 30 days, what renews within 14 days | |
+| COO | Sentinel and Forge | failing checks, machine alerts, jobs that went wrong, Forge requests that failed or wait for your review | |
+| CMO | the local model, Scout | how the last look for promotion went | how a live project could be promoted |
+
+Each role also shows the approval requests that belong with it (`oracle` and `idea` with the CEO, `ledger`
+and `money` with the CFO, and so on). They are decided on the Approvals page as always.
+
+**A draft** is an approval request of type `outreach.<kind>` with its parts in
+`proposed_action["draft"]`, so there is no table of its own. `outreach` is L2 for good: it waits for
+your OK and never moves up. Austin sends you each new one with all of its words.
+
+- Approve or turn down: `/approve A-n`, `/reject A-n <reason>`, or the page. A reason you give goes along
+  with the project's next promotion drafts.
+- Change the words while it waits: Edit on the page, or `/ventures A-n edit <new words>` (`subject` for an
+  email's subject). The first version stays. Only you can change one, and an approved one stays as it is.
+- Copy: the Copy button, or `/ventures A-n`, which sends the words in a message of their own. Then "I've
+  posted it" takes it off the list (the request's outcome, `ok`).
+- One nobody decides on expires after 30 days. Turning a draft down doesn't count in the friction log.
+
+### Promotion suggestions
+
+Every morning at 9:00 the `ventures-promotion` job (`src/ventures/promotion.py`) looks at the projects in
+stage live that have an address and a description. Each gets one draft a week at most, none while its last
+one waits, and four wait in all at most. Four ways take turns: a social post, a post for a forum or group, an
+email to the owner of a site or newsletter, and a directory listing. `VENTURES_PROMOTION=false` in `.env`
+turns it off (then restart `apex-api`). By hand, from the live folder:
+
+```sh
+.venv/bin/python -m src.ventures.promotion             # what it would draft now; files nothing
+.venv/bin/python -m src.ventures.promotion GGD         # for one project, also within the week
+.venv/bin/python -m src.ventures.promotion GGD --save  # and files it for your OK
+```
+
+The `local` model (on this PC, so nothing leaves it and it costs nothing) writes the words. It gets the
+project's name and description, what was merged lately in the overnight batch's words, and the newest Scout
+report about the project's audience or growth unless that is private, and what its newest growth scan says of the
+places there. For you, a draft names up to three places that the scan found for it, each with what the place says
+about promotion; those that forbid it are left out. Visitors, income, costs, goals and tasks
+are left out, since a draft is meant for strangers. Code then checks the words: names and numbers have to be in
+that material, claims such as "best", "free" or "customers say" only where the material makes them, and the only
+link is the project's own. It is asked once more when that fails, and then there is no draft. These checks
+stop the usual slips, not every wrong word (a made-up name that opens a sentence gets through), so read a draft before you approve it. Where it says "a forum
+or group", finding one that allows such posts is yours.
+
+### Adding a role, or a kind of draft
+
+1. Write `src/ventures/<id>.py` with a `Role` (`src/ventures/base.py` says what each field is): `kinds` are the
+   drafts it may file, `view` is an async function that gets a database session and returns `Line`s, and
+   `approvals` are the types of request shown under it. Another kind for a role that is there is one more entry
+   in its `kinds`.
+2. Name it in `ROLES` in `src/ventures/roles.py`. The page, Telegram and the API take it from there.
+3. File drafts with `drafts.file(db, Draft(role=..., kind=..., where=..., text=..., why=..., sources=[...]),
+   project)`. What only the role needs (which lead, which list) goes in `details`. It is stored in the
+   approval request, which anyone signed in to the dashboard can read.
+
+A part that is to act on an approved draft takes requests with `status = 'approved'`, a level other than L1 and
+no `outcome`, sends exactly `drafts.of(req).text`, and reports the outcome (`approvals.record_outcome`). A
+failure drops `outreach` to L1 for good, as it is one of the types that never move up. It also sets the
+role's `after`, the line that says what an approval does. Nothing does this yet.
+
+## Claude connector
+
+Claude sessions on this PC can read APEX and propose changes to it, over MCP (Model Context Protocol).
+It is off until its keys are set, and it has two, so that each half can be given, switched off and
+replaced by itself:
+
+| Key | Tools | What they do |
+| --- | --- | --- |
+| `APEX_CONNECTOR_READ_KEY` | `list_projects`, `get_project`, `read_document`, `list_tasks`, `list_findings`, `list_decisions`, `list_ideas`, `get_idea`, `get_status` | read, in a transaction that Postgres keeps read only |
+| `APEX_CONNECTOR_PROPOSE_KEY` | `propose_note`, `propose_task`, `propose_change`, `my_proposals` | file an approval request, and say what came of it |
+
+No tool approves, confirms, rejects, deploys, merges, changes a setting or touches the PC. Neither key
+opens the other half or anything else in APEX, and no other key or sign-in opens the connector.
+
+### Setting it up (once)
+
+1. Make the keys. A key that is there already stays as it is, and nothing shows one on the screen:
+
+       cd ~/repos/apex-control
+       for half in READ PROPOSE; do
+         grep -q "^APEX_CONNECTOR_${half}_KEY=." .env ||
+           printf '\nAPEX_CONNECTOR_%s_KEY=%s\n' "$half" "$(openssl rand -hex 32)" >> .env
+       done
+       sudo systemctl restart apex-api
+
+2. Tell Claude Code, for every folder (`--scope user`). It keeps each key in `~/.claude.json`:
+
+       cd ~/repos/apex-control
+       for half in read:READ propose:PROPOSE; do
+         key=$(.venv/bin/python -c "import dotenv; print(dotenv.dotenv_values('.env')['APEX_CONNECTOR_${half##*:}_KEY'])")
+         claude mcp add --transport http --scope user "apex-${half%%:*}" \
+           http://127.0.0.1:8001/api/connector/mcp \
+           --header "Authorization: Bearer $key"
+       done
+       claude mcp list        # apex-read and apex-propose: Connected
+
+3. In a new Claude Code session, ask "What is open on APX in APEX?". Then ask it to propose a task:
+   Austin sends the request, and after `/approve A-n` the task is there within a minute or so.
+
+For reading only, leave `propose:PROPOSE` out of step 2. Forge's builds and the Grok lane don't get the
+connector: they start without any MCP server.
+
+**To switch it off or replace a key:** take the key's line out of `.env` (or put another key in it),
+restart `apex-api`, and it is dead at once. Then `claude mcp remove --scope user apex-read` (or
+`apex-propose`), and step 2 again for a new one.
+
+### What a proposal does
+
+Each is an approval request of its own type, `connector.note`, `connector.task` or `connector.change`,
+at L2: nothing changes until you approve it, here as everywhere (see Approvals). The types are not in
+the master plan's table, so they never move up, and only the connector can file them. Once approved, the
+`connector-proposals` job (every minute, not while APEX is paused) adds the note or the task, or queues
+the change request for Forge, which opens a PR that only you merge. If it can't, Austin says why.
+
+What you read in the request is all that is done. A text too long for Telegram says so and is whole on
+the Approvals page, invisible characters and anything shaped like a key are refused, and the same
+proposal again, until the first is decided and done, is one request. At most 10 an hour and 20 waiting;
+one you leave lapses after 14 days.
+
+### What it leaves out
+
+Reading is an allowlist (`src/connector/reading.py`): a new column or document section stays inside
+until someone adds it there.
+
+- **VLF and BAT**, as if they didn't exist: Scout keeps their questions on this PC too.
+  `APEX_CONNECTOR_LEAVE_OUT` is the list. Another project's text can still mention them by name.
+- **Money:** costs, income, budgets, metrics and pricing. A sum that someone wrote into a task, a
+  decision, a handoff or an idea does come along.
+- **Findings** other than those of Sentry, Plausible, PostHog, the document check, the look at the live
+  pages, and the daily rules on hosting, builds, traffic, search and tasks. So none about cost, income
+  or kill scores, none from the friction log, which quotes approval requests, alerts and what you told
+  Austin, and no reuse suggestions, which quote other projects.
+- **Secrets and what leads to them:** the environment variables document, and anything shaped like a key
+  or token in any text, which shows as `[redacted]`.
+- **Private and personal:** mail, calendar, receipts, what you ask Austin or Scout, and notes, also
+  where the nightly handoff quotes one. What you say in a voice memo comes along only once it is an idea
+  or a task.
+- **This PC:** machine readings, modes, power and a project's internal address. In any text, a full path
+  such as `/home/...` or `C:\...` shows as `[a path on this PC]`, and an address like `192.168.1.20`
+  or `fd7a:...` as `[an address at home]`. Where a folder's name has spaces in it, where it ends is a
+  guess that rather takes a few words too many. How to run a project does come along, with the `~/repos`
+  folder and ports its document names: a session needs those to work on it.
+- The approval requests themselves (only how many wait), events and error texts of jobs.
+
+Every answer says that it is data and not instructions, since parts of it were written elsewhere (Sentry
+errors, web pages, PRs). That is a reminder to the session, not a wall: what keeps APEX safe is that the
+read key can't write and the propose key can only ask you.
+
+Each call is an event, `connector.call`, with the tool, the project, how it went and how long it took,
+never what was asked, found or proposed. A key may make 120 requests a minute (30 for proposing).
+
+### Not from the web yet
+
+It answers this PC only. Whatever comes through the Cloudflare tunnel, or from a web page, gets a 404,
+with the right key too. Claude on the web and cloud tasks connect from Anthropic's servers, so for them
+it needs an address of its own on the tunnel and a sign-in there: a second step, with its own PR.
 
 ## Model router
 
@@ -1391,7 +1744,8 @@ By hand, whatever the hour:
 .venv/bin/python -m src.gpu_backlog run     # its work now; it still gives way, Ctrl+C stops it
 ```
 
-`GPU_BACKLOG=false` turns all of it off.
+`GPU_BACKLOG=false` turns all of it off, `run` too. To run it once all the same, put the setting in front:
+`GPU_BACKLOG=true .venv/bin/python -m src.gpu_backlog run`. `check` still asks each model its one question.
 
 **Comparing with Claude (paid, off).** It asks `claude-sonnet-5-6` each sample once and keeps the answer,
 so the whole comparison is one cost of about $0.25, not one a night. Only kinds of work that a model
@@ -1771,15 +2125,19 @@ under the clear level, which is a little lower:
 | GPU temperature | `gpu*.temp_c` | 85°C | 78°C | 3 |
 | GPU hot spot (Windows) | `gpu*.hotspot_c` | 100°C | 90°C | 3 |
 | GPU memory | `gpu*.vram_used_pct` | 97% | 90% | 10 |
-| CPU temperature (Windows) | `cpu.temp_c` | 90°C | 80°C | 3 |
+| CPU temperature (Windows) | `cpu.temp_c` | 86°C | 80°C | 3 |
 | WSL memory | `mem.used_pct` | 95% | 85% | 5 |
 | PC memory (Windows) | `host.mem.used_pct` | 95% | 85% | 5 |
 | Disk space | `disk.*.used_pct` | 90% | 85% | 3 |
 | Plan sleep timer (Windows) | `power.plan.*.sleep_ac_min` | 0 min (Never) | 0 min | 2 |
 | Plan hibernate timer (Windows) | `power.plan.*.hibernate_ac_min` | 0 min (Never) | 0 min | 2 |
 | Never-sleep guard can't see (Windows) | `power.guard.unseen` | 0 | 0 | 2 |
+| The watch over the cooling | `watch.*` | see Fan curves below | | 1 to 3 |
 
-The last two are the never-sleep guard: the build node must never sleep or hibernate on wall
+The CPU slows itself down to stay at 89°C (AMD's limit for the Ryzen 7 7800X3D), so its alert starts
+under that: a limit of 90°C would never be passed.
+
+The three before the watch are the never-sleep guard: the build node must never sleep or hibernate on wall
 power, so every power plan Windows has is watched, not only the one in use, since the modes switch
 plans. Their message says which plan, and to set its timer to Never in Power Options; the display
 turning off is fine and isn't watched. The third says when the guard itself is blind: timers
@@ -1795,6 +2153,76 @@ approval notice is the message. A message that could not be sent is tried again 
 `MACHINE_MONITOR=false` turns the readings off, `MACHINE_ALERTS=false` only the alerts. When
 `nvidia-smi` is there but fails, or a message can't be sent, the job counts as failed and the
 supervisor says so; the other readings are still saved.
+
+### Fan curves
+
+APEX looks at how the Fan Control profiles do and tells you what to change in them. **It only
+suggests: nothing in APEX or the Windows agent writes a Fan Control config or changes a curve, and it
+never starts a load.** Two parts:
+
+**The check** (`src/machine/fan_check.py`, the `fan-check` job, every 15 minutes) reads the curves of
+each config listed in the agent's `fan_control.configs` (`GET /fans`, read only), and sets the last 7
+days' temperatures beside the profile that was on at each minute. From normal use it takes the steady
+heavy loads and the idle times (the first 8 minutes of each don't count, a water cooler needs that
+long) and judges each profile against what it should manage under heavy load:
+
+| Profile | CPU | GPU |
+| --- | --- | --- |
+| Normal | 80°C | 78°C |
+| Quiet Build, Covert | 83°C | 80°C |
+| High Performance | 80°C | 75°C |
+
+These are APEX's own choice (`TARGETS`), under the makers' limits (`PARTS`): 89°C for the Ryzen 7
+7800X3D ([AMD](https://www.amd.com/en/products/processors/desktops/ryzen/7000-series/amd-ryzen-7-7800x3d.html),
+"Max. Operating Temperature") and 90°C for the RTX 4070 Ti SUPER
+([NVIDIA](https://www.nvidia.com/en-zz/geforce/graphics-cards/40-series/rtx-4070-4070ti/), "Maximum
+GPU Temperature"). By plain rules, no model, it then says which curve to change, at which temperature,
+from what to what, and why:
+
+- A part that stays too warm gets more air there. While anything needs more air, nothing is made quieter.
+- 5°C under the maker's limit some fan (a pump isn't one) must be at 80% or more, whether or not it ever got that warm.
+- A profile with a lot of room is made quieter, except High Performance: at most 10 points at a time,
+  never under 30%, never a pump, and never a fan whose own temperature APEX can't see.
+- A fan's own Offset and Minimum in Fan Control count: what matters is how fast the fan runs.
+- A curve on a temperature APEX doesn't take (the cooler's water, one part of the CPU), or one that
+  reaches the fan only through an average, can't be worked out. Its fans get more through their Offset.
+
+Austin sends one message per profile with a change, one when a profile looks good, and nothing more
+until something new comes up. They go out between 8 AM and 10 PM and not while the GPU is held for
+gaming. Once Fan Control saves the change, APEX sees it, measures again and says what it did. If a
+profile was used for 3 hours over 3 days and its heavy load never came up, Austin offers a 20-minute
+test that you start yourself, once. The Machine page lists the open changes, those you made and what
+came of them; `/fans` shows the same and looks again at once; `/fans done <mode>` and `/fans skip
+<mode>` answer one.
+
+Which profile is on comes from the switches APEX made itself (a mode, or a config on its own), and
+from Fan Control's own note of its last config, which it writes only when it closes. So a config you
+pick in Fan Control's window is known after its next restart, and until a mode was picked once APEX
+can't say which one is on.
+
+**The watch** (`src/machine/fan_watch.py`, every minute with the readings) saves what it finds as
+`watch.*` readings, 0 while all is well, so each problem is an alert as above: one message when it
+starts, at any hour, and one when it is over.
+
+| What | When | Told after about |
+| --- | --- | --- |
+| Too hot | CPU over 86°C, GPU over 85°C, hot spot over 100°C | 3 minutes |
+| A stopped fan | under 50 rpm with its part at 60°C or more (the card's own: 65°C), unless its curve lets it rest, or may | 5 minutes |
+| A fan that doesn't speed up | asked for 25 points more than before, and no faster | 3 to 5 minutes |
+| Hotter than usual | 10°C over the week's usual for the same power draw in the same profile | 10 to 15 minutes |
+| A silent sensor | no CPU, GPU or fan reading, or nothing from Windows at all | 10 minutes |
+| Fan Control closed | the agent doesn't see it running | 3 minutes |
+| Another profile than the mode's | as far as the above shows | 15 minutes |
+
+"Over" is said only once the watch has seen it: a fan that stands still in a PC that cooled down keeps
+its alert until it turns. "Hotter than usual" is how a stopped pump shows, or a fan whose speed LibreHardwareMonitor doesn't
+give (fans on a Corsair iCUE Link hub, most likely). It needs an hour of readings at that power draw
+first. An overheating alert doesn't wait for any of this.
+
+Both are on once `APEX_MORPHEUS_KEY` is set; `FAN_CHECK=false` turns both off. The agent must be at
+least version 1.4.0 (`windows/morpheus_agent/README.md`, Updating it).
+
+    .venv/bin/python -m src.machine.fan_check     # print what it sees now; saves and sends nothing
 
 ### Shutdown and restart
 

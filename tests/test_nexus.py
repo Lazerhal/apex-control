@@ -53,6 +53,9 @@ def nothing_kept(monkeypatch):
       "actor": "apex-telegram-bot"}, (None, "austin")),
     # A game: the Windows side holds the GPU work
     ({"kind": "gpu.hold.set", "source": "api", "module": "core", "actor": "morpheus"}, ("morpheus", "core")),
+    # What became of a fan step, for Sentinel's fan curve check
+    ({"kind": "machine.fan_step", "source": "morpheus", "module": "sentinel", "target": "machine.fan_config"},
+     ("morpheus", "sentinel")),
     # An approval request by "hunter" says who, not from where: Austin and the dashboard both write it
     ({"kind": "approval.requested", "source": "api", "module": "core", "actor": "tester"}, (None, "core")),
     ({"kind": "approval.outcome_failed", "source": "api", "module": "core", "actor": "morpheus (not counted)"},

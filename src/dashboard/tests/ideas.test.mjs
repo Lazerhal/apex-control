@@ -124,6 +124,11 @@ describe('statusOptions', () => {
     const list = [idea(1, { status: 'scored' }), idea(2), idea(3, { status: 'backlog' }), idea(4, { status: 'scored' })];
     assert.deepEqual(ideas.statusOptions(list), ['new', 'backlog', 'scored']);
   });
+  test('keeps the picked one when no idea has it any more', () => {
+    assert.deepEqual(ideas.statusOptions([idea(1)], 'spec_ready'), ['new', 'spec_ready']);
+    assert.deepEqual(ideas.statusOptions([idea(1)], 'new'), ['new']);
+    assert.deepEqual(ideas.statusOptions([idea(1)], 'all'), ['new']);
+  });
   test('is empty with no ideas', () => {
     assert.deepEqual(ideas.statusOptions([]), []);
   });
@@ -145,6 +150,16 @@ describe('filterIdeas', () => {
     assert.deepEqual(ideas.filterIdeas(list, { status: 'all', search: ' QUOTE ' }).map(i => i.id), ['idea-01']);
     assert.deepEqual(ideas.filterIdeas(list, { status: 'all', search: 'cnc' }).map(i => i.id), ['idea-02']);
     assert.deepEqual(ideas.filterIdeas(list, { status: 'all', search: 'build it' }).map(i => i.id), ['idea-03']);
+  });
+  test('finds ideas that hold every search word, in any order', () => {
+    const mixed = [
+      idea(1, { title: 'Quote tracker', raw_description: 'For CNC shops' }),
+      idea(2, { title: 'CNC quote tool' }),
+      idea(3, { title: 'Quote helper' }),
+    ];
+    assert.deepEqual(ideas.filterIdeas(mixed, { status: 'all', search: 'cnc quote' }).map(i => i.id), ['idea-01', 'idea-02']);
+    assert.deepEqual(ideas.filterIdeas(mixed, { status: 'all', search: 'quote cnc' }).map(i => i.id), ['idea-01', 'idea-02']);
+    assert.deepEqual(ideas.filterIdeas(mixed, { status: 'all', search: 'quote shops' }).map(i => i.id), ['idea-01']);
   });
   test('combines status and search', () => {
     assert.deepEqual(ideas.filterIdeas(list, { status: 'new', search: 'cnc' }), []);

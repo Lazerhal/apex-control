@@ -1057,6 +1057,24 @@ async def test_the_page(db, client, anon, settings, router, card):
     assert notes["models"][0]["mark"] == 1
 
 
+async def test_a_run_by_hand_keeps_to_the_off_switch(db, settings, router, card, capsys, monkeypatch):
+    monkeypatch.setattr(settings, "gpu_backlog", False)
+    monkeypatch.setattr(settings, "gpu_backlog_claude", True)
+    assert await cli._main(["run"]) == 1
+    shown = capsys.readouterr().out
+    assert "off (GPU_BACKLOG=false)" in shown and "GPU_BACKLOG=true .venv/bin/python -m src.gpu_backlog run" in shown
+    assert router.asked == []
+
+
+def test_the_setting_in_front_of_the_command_counts_more_than_the_one_in_env(tmp_path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text("GPU_BACKLOG=false\n")
+    monkeypatch.delenv("GPU_BACKLOG", raising=False)
+    assert Settings(_env_file=env).gpu_backlog is False
+    monkeypatch.setenv("GPU_BACKLOG", "true")
+    assert Settings(_env_file=env).gpu_backlog is True
+
+
 async def test_the_command(db, settings, router, card, capsys, monkeypatch):
     assert await cli._main(["run"]) == 0
     assert "All done." in capsys.readouterr().out

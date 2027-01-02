@@ -346,3 +346,25 @@ def test_the_worker_installs_it(isolated, monkeypatch):
         runpy.run_module("src.forge_worker.__main__", run_name="__main__")
     assert logging.getLogger("httpx").level == logging.WARNING
     assert logging.getLogRecordFactory().__name__ == "factory"
+
+
+# ── The database's echo ───────────────────────────────────────────
+
+async def test_what_is_saved_stays_out_of_the_database_echo(client, caplog, monkeypatch):
+    """DEBUG=true has SQLAlchemy log every statement: the statement may show, what it saves may not."""
+    from src.db.session import engine
+    monkeypatch.setattr(engine.sync_engine, "echo", True)
+    res = await client.post("/api/ideas", json={"title": "A private title", "raw_description": "My own words"})
+    assert res.status_code == 201
+    assert "INSERT INTO ideas" in caplog.text
+    assert "private title" not in caplog.text and "My own words" not in caplog.text
+
+
+async def test_what_is_saved_stays_out_of_database_errors(client):
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+    from src.db.session import engine
+    async with engine.connect() as connection:
+        with pytest.raises(DBAPIError) as failed:
+            await connection.execute(text("select cast(:said as text) from no_such_table"), {"said": "My own words"})
+    assert "no_such_table" in str(failed.value) and "My own words" not in str(failed.value)

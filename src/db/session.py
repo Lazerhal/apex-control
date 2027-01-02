@@ -10,6 +10,8 @@ db_url = settings.database_url.replace(
 engine = create_async_engine(
     db_url,
     echo=settings.debug,
+    # Values stay out of the echo and out of errors: a draft for the shop holds a customer's own words
+    hide_parameters=True,
     pool_pre_ping=True,
     pool_size=10,
     max_overflow=20,

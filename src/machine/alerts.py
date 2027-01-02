@@ -47,6 +47,10 @@ STALE_MINUTES = 30
 TELL_WITHIN = timedelta(hours=24)
 
 
+# Parts of a sensor's name that read better another way
+PART_WORDS = {"cpu": "CPU", "gpu": "GPU", "gpu_fan": "GPU fan", "covert_sleep": "covert"}
+
+
 @dataclass(frozen=True)
 class Rule:
     id: str
@@ -57,8 +61,8 @@ class Rule:
     minutes: int  # for this many readings in a row (one a minute)
     severity: str = "warning"
     # Its own wording for the start and the end (back under the limit), where the usual "is at
-    # 30 min: over 0 min" would say little. {name} is name_of, {value} the figure and {sensor}
-    # its name
+    # 30 min: over 0 min" would say little. {name} is name_of, {part} what * stood for, {value} the
+    # figure and {sensor} its name
     starts: str | None = None
     clears: str | None = None
 
@@ -68,19 +72,23 @@ class Rule:
     def like(self) -> str:
         return self.sensors.replace("_", r"\_").replace("*", "%")
 
-    def name_of(self, sensor: str) -> str:
+    def part_of(self, sensor: str) -> str:
         found = self.pattern().match(sensor)
         part = found.group(1) if found and found.groups() else ""
-        return self.label.format(part.replace("_", " ")) if "{}" in self.label else self.label
+        return PART_WORDS.get(part, part).replace("_", " ")
+
+    def name_of(self, sensor: str) -> str:
+        return self.label.format(self.part_of(sensor)) if "{}" in self.label else self.label
 
 
-# The GPU, CPU and disk limits are well under what the parts stand (most GPUs slow themselves down
-# at about 83 to 90°C). Sensors marked Windows come from the Windows side (windows.py)
+# The temperature limits are under the makers' own (fan_check.PARTS: 89°C for the CPU, 90°C for the
+# GPU). The CPU slows itself down to stay at 89°C, so a limit at or over that would never be passed.
+# Sensors marked Windows come from the Windows side (windows.py), and watch.* from fan_watch.py
 RULES = (
     Rule("gpu_temp", "gpu*.temp_c", "GPU {} temperature", over=85, clear=78, minutes=3),
     Rule("gpu_hotspot", "gpu*.hotspot_c", "GPU {} hot spot", over=100, clear=90, minutes=3),  # Windows
     Rule("gpu_vram", "gpu*.vram_used_pct", "GPU {} memory (VRAM)", over=97, clear=90, minutes=10),
-    Rule("cpu_temp", "cpu.temp_c", "CPU temperature", over=90, clear=80, minutes=3),  # Windows
+    Rule("cpu_temp", "cpu.temp_c", "CPU temperature", over=86, clear=80, minutes=3),  # Windows
     Rule("wsl_memory", "mem.used_pct", "WSL memory use", over=95, clear=85, minutes=5),
     Rule("pc_memory", "host.mem.used_pct", "PC memory use", over=95, clear=85, minutes=5),  # Windows
     Rule("disk_full", "disk.*.used_pct", "Disk {}", over=90, clear=85, minutes=3),
@@ -101,6 +109,48 @@ RULES = (
                 "plan could let the PC sleep without an alert. Morpheus's agent.log says why "
                 "({sensor})",
          clears="✅ The never-sleep guard sees every power plan's timers again"),  # Windows
+    # The standing watch over the cooling (fan_watch.py): 0 while all is well. It has waited its
+    # minutes before it says more, so these ask for few
+    Rule("fan_stopped", "watch.stopped.*.at_c", "Stopped fan: {}", over=0, clear=0, minutes=1,
+         starts="🌀 The {part} has stopped, with its temperature at {value}. Check that it turns and "
+                "that nothing blocks it ({sensor})",
+         clears="✅ The {part} turns again"),
+    Rule("fan_slow", "watch.slow.*.at_c", "Fan not speeding up: {}", over=0, clear=0, minutes=3,
+         starts="🌀 The {part} doesn't speed up as it gets hotter: it is at {value} and runs no faster "
+                "than when it was cool. Check its profile in Fan Control, and the fan ({sensor})",
+         clears="✅ The {part} follows its temperature again"),
+    Rule("fans_warm", "watch.warm.*.at_c", "Hotter than usual: {}", over=0, clear=0, minutes=3,
+         starts="🌡️ The {part} is at {value}, at least 10°C more than usual for this much work in this "
+                "profile. A fan or the pump may have stopped, or a filter is full: have a look "
+                "({sensor})",
+         clears="✅ The {part} is back to its usual temperature"),
+    Rule("silent_windows", "watch.silent.windows.for_min", "No readings from Windows", over=0, clear=0,
+         minutes=1,
+         starts="🔇 Windows has sent nothing for {value}, so I can't see the CPU's temperature or the "
+                "fans. Check the ApexMorpheus service on Windows ({sensor})",
+         clears="✅ Windows sends its readings again"),
+    Rule("silent_cpu", "watch.silent.cpu.for_min", "No CPU temperature", over=0, clear=0, minutes=1,
+         starts="🔇 The CPU's temperature hasn't come in for {value}, so I can't tell whether it gets "
+                "too hot. Check that LibreHardwareMonitor runs on Windows ({sensor})",
+         clears="✅ The CPU's temperature comes in again"),
+    Rule("silent_gpu", "watch.silent.gpu.for_min", "No GPU temperature", over=0, clear=0, minutes=1,
+         starts="🔇 The GPU's temperature hasn't come in for {value}, so I can't tell whether it gets "
+                "too hot. In WSL, check that nvidia-smi answers ({sensor})",
+         clears="✅ The GPU's temperature comes in again"),
+    Rule("silent_fan", "watch.silent.fan.*.for_min", "No fan speed: {}", over=0, clear=0, minutes=1,
+         starts="🔇 The speed of the {part} hasn't come in for {value}. Check it in "
+                "LibreHardwareMonitor ({sensor})",
+         clears="✅ The speed of the {part} comes in again"),
+    Rule("fan_control_closed", "watch.fan_control.closed", "Fan Control closed", over=0, clear=0,
+         minutes=3,
+         starts="🌀 Fan Control isn't running, so no profile drives the fans: the board and the "
+                "graphics card decide. Start it on Windows ({sensor})",
+         clears="✅ Fan Control runs again"),
+    Rule("fan_profile", "watch.profile.*.wrong", "Wrong fan profile: {}", over=0, clear=0, minutes=2,
+         starts="🌀 The PC is in {part} mode, but its fans run another profile, as far as Fan Control's "
+                "own files show. Pick the {part} one in Fan Control, or ask for the mode again with "
+                "/mode ({sensor})",
+         clears="✅ The fans run the profile they should again"),
 )
 
 
@@ -119,7 +169,7 @@ def duration(start: datetime, end: datetime) -> str:
 
 def start_text(rule: Rule, alert: MachineAlert) -> str:
     if rule.starts:
-        return rule.starts.format(name=rule.name_of(alert.sensor),
+        return rule.starts.format(name=rule.name_of(alert.sensor), part=rule.part_of(alert.sensor),
                                   value=fmt(alert.sensor, alert.value), sensor=alert.sensor)
     return (f"⚠️ {rule.name_of(alert.sensor)} is at {fmt(alert.sensor, alert.value)}: over "
             f"{fmt(alert.sensor, rule.over)} for {rule.minutes} minutes ({alert.sensor})")
@@ -131,7 +181,7 @@ def end_text(rule: Rule, alert: MachineAlert) -> str:
                 f"so its alert is closed (last {fmt(alert.sensor, alert.value)}, highest "
                 f"{fmt(alert.sensor, alert.peak)})")
     if rule.clears:
-        return rule.clears.format(name=rule.name_of(alert.sensor),
+        return rule.clears.format(name=rule.name_of(alert.sensor), part=rule.part_of(alert.sensor),
                                   value=fmt(alert.sensor, alert.value), sensor=alert.sensor)
     return (f"✅ {rule.name_of(alert.sensor)} is back to {fmt(alert.sensor, alert.value)} "
             f"(highest {fmt(alert.sensor, alert.peak)}, over the limit for "

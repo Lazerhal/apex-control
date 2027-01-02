@@ -4,8 +4,9 @@ whether APEX reaches it, and asking it for an action (src/machine/morpheus.py). 
 watch: the power event log, and Hunter's cancel of a safe shutdown (src/machine/power.py).
 """
 from datetime import timedelta
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +14,7 @@ from src import approval_rules, approvals
 from src.api.routers.approvals import owner
 from src.auth import get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.api.schemas import (
+    FanAnswer, FanOverview,
     MachineAlertItem, MachineHistoryResponse, MachineNowResponse, MachinePoint, MachineReadingNow,
     MachineReadingsIn, MachineReadingsStored, MachineRuleItem, MachineSensor, MachineSeries,
     MachineModeIn, MachineModes, MachinePowerIn, MachineSourceState, MorpheusActionFiled,
@@ -20,7 +22,7 @@ from src.api.schemas import (
 from src.config import get_settings
 from src.db.models import ApprovalRequest, MachineAlert
 from src.db.session import get_db
-from src.machine import alerts, modes, morpheus, power, store, windows
+from src.machine import alerts, fan_check, modes, morpheus, power, store, windows
 from src.machine.sensors import SOURCES, unit_of
 
 router = APIRouter(prefix="/api/machine", tags=["machine"])
@@ -185,6 +187,38 @@ async def ask_power(data: MachinePowerIn, request: Request,
         raise HTTPException(status_code=e.status, detail=e.detail) from None
     return MorpheusActionFiled(key=approval_rules.key(req.number), level=req.level,
                                status=req.status, outcome=req.outcome)
+
+
+@router.get("/fans", response_model=FanOverview)
+async def fans(db: AsyncSession = Depends(get_db)):
+    """The fan curve check (src/machine/fan_check.py): what each Fan Control profile let the PC
+    reach, and the changes it suggests, open ones first. As of its last look."""
+    return await fan_check.overview_now(db)
+
+
+@router.post("/fans/look", response_model=FanOverview)
+async def fans_look(db: AsyncSession = Depends(get_db)):
+    """Looks again now, as the fan-check job does every 15 minutes (/fans in Austin does this).
+    Nothing is changed on the PC, and what it finds is sent at the job's next round."""
+    if get_settings().fan_check:
+        await fan_check.look(db)
+    return await fan_check.overview_now(db)
+
+
+@router.post("/fans/{profile}", response_model=FanOverview)
+async def fans_answer(profile: Annotated[str, Path(max_length=40)], data: FanAnswer, request: Request,
+                      user: dict = Depends(get_current_user_or_bot), db: AsyncSession = Depends(get_db)):
+    """Hunter made the profile's open change, or won't. Made: only readings from now on count.
+    Usually not needed: a change is seen once Fan Control saves it. 404 when none is open, 409 when
+    another has taken the place of the one he saw."""
+    owner(request, user)
+    try:
+        await fan_check.answer_advice(db, profile, data.done, advice_id=data.advice_id)
+    except fan_check.NothingOpen as e:
+        raise HTTPException(status_code=404, detail=str(e)) from None
+    except fan_check.NewerOne as e:
+        raise HTTPException(status_code=409, detail=str(e)) from None
+    return await fan_check.overview_now(db)
 
 
 async def _power_status(db: AsyncSession) -> PowerStatus:
