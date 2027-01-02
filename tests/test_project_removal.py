@@ -138,7 +138,7 @@ async def test_it_is_on_no_page_and_comes_back_as_it_was(client, app, db):
         assert "EXS" in again[path] or shop["id"] in again[path], path
     for path in ("/api/projects", "/api/tasks", "/api/findings", "/api/ideas", "/api/decisions", "/api/prompts",
                  "/api/dashboard/summary", CRS):
-        assert again[path] == before[path], path
+        assert json.loads(again[path]) == json.loads(before[path]), path  # the order of its stages may differ
 
 
 async def test_what_waited_for_his_ok_ends_with_it(client, shop, told):  # noqa: F811
