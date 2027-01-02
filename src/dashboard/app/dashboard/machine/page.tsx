@@ -569,9 +569,9 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
         </svg>
       )}
       {hoverX !== null && hovered.length > 0 && (
-        <div role="status" style={{
-          position: 'absolute', top: '44px', left: `calc(${(hoverX / W) * 100}% ${hoverX > W / 2 ? '- 252px' : '+ 18px'})`,
-          width: '240px', background: 'var(--bg-elevated)', border: '1px solid var(--border-bright)', borderRadius: '8px',
+        <div role="status" className="chart-readings" style={{
+          left: `calc(${(hoverX / W) * 100}% ${hoverX > W / 2 ? '- 252px' : '+ 18px'})`,
+          background: 'var(--bg-elevated)', border: '1px solid var(--border-bright)', borderRadius: '8px',
           padding: '8px 10px', fontSize: '12px', pointerEvents: 'none', boxShadow: '0 4px 12px #0006',
         }}>
           <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>
@@ -594,22 +594,24 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
       {hasPoints && (
         <details style={{ marginTop: '6px' }}>
           <summary style={{ fontSize: '11px', color: 'var(--text-muted)', cursor: 'pointer' }}>As a table</summary>
-          <table style={{ ...table, marginTop: '6px', fontSize: '12px' }}>
-            <thead><tr><th style={th}>Sensor</th><th style={thNum}>Lowest</th><th style={thNum}>Average</th><th style={thNum}>Highest</th></tr></thead>
-            <tbody>
-              {series.map(s => {
-                const sum = summarize(s.points);
-                return (
-                  <tr key={s.sensor}>
-                    <td style={td}>{describeSensor(s.sensor).label}</td>
-                    <td style={num}>{fmtValue(sum?.min, chart.unit)}</td>
-                    <td style={num}>{fmtValue(sum?.avg, chart.unit)}</td>
-                    <td style={num}>{fmtValue(sum?.max, chart.unit)}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ ...table, marginTop: '6px', fontSize: '12px' }}>
+              <thead><tr><th style={th}>Sensor</th><th style={thNum}>Lowest</th><th style={thNum}>Average</th><th style={thNum}>Highest</th></tr></thead>
+              <tbody>
+                {series.map(s => {
+                  const sum = summarize(s.points);
+                  return (
+                    <tr key={s.sensor}>
+                      <td style={td}>{describeSensor(s.sensor).label}</td>
+                      <td style={num}>{fmtValue(sum?.min, chart.unit)}</td>
+                      <td style={num}>{fmtValue(sum?.avg, chart.unit)}</td>
+                      <td style={num}>{fmtValue(sum?.max, chart.unit)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </details>
       )}
     </div>
@@ -775,7 +777,7 @@ export default function MachinePage() {
 
       <Section title="Now" note="The newest reading of each sensor. Austin sends an alert when one stays over its limit.">
         {groups.length === 0 ? <Empty>No readings in the last day. The readings job runs every minute in apex-api.</Empty> : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '12px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(260px, 100%), 1fr))', gap: '12px' }}>
             {groups.map(g => (
               <div key={g.group} style={card}>
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '4px' }}>{GROUP_LABELS[g.group]}</div>
@@ -806,7 +808,7 @@ export default function MachinePage() {
           {rangeError && <span role="alert" style={{ fontSize: '12px', color: 'var(--danger)' }}>{rangeError}</span>}
         </div>
         {charts.length === 0 ? <Empty>Charts show once there are readings.</Empty> : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))', gap: '12px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(420px, 100%), 1fr))', gap: '12px' }}>
             {charts.map(c => history[c.id]
               ? <LineChart key={c.id} chart={c} history={history[c.id]!} rules={rules} loadedAt={loadedAt} />
               : <div key={c.id} style={card}><h3 style={{ fontSize: '13px', fontWeight: 600, margin: '0 0 6px' }}>{c.title}</h3><Empty>This chart could not be loaded.</Empty></div>)}
@@ -816,7 +818,7 @@ export default function MachinePage() {
 
       <Section title="GPU broker" note="Local model calls wait in one queue so the GPU never runs out of memory. Holds are set with /gpu in Austin.">
         {!gpu ? <Empty>The GPU broker could not be read.</Empty> : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '12px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(260px, 100%), 1fr))', gap: '12px' }}>
             <div style={card}>
               <div style={{ fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
                 {gpu.enabled ? `On, ${gpu.slots} ${gpu.slots === 1 ? 'job' : 'jobs'} at once` : 'Off (GPU_BROKER is not set)'}

@@ -78,6 +78,8 @@ os.environ.update(
     TELEGRAM_OWNER_CHAT_ID="1",
     SCRIBE_DOCS_DIR=tempfile.mkdtemp(prefix="apex-test-docs-"),  # never the real documents
     IMAGES_DIR=tempfile.mkdtemp(prefix="apex-test-images-"),  # never the real images
+    SCAFFOLD_DIR=tempfile.mkdtemp(prefix="apex-test-repos-"),  # nor the real repos
+    SCAFFOLD_TEMPLATES_DIR="/nonexistent/apex-project-templates",
     DEBUG="false",
     ENVIRONMENT="test",
 )

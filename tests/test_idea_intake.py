@@ -171,7 +171,9 @@ async def test_an_idea_is_kept_word_for_word_read_and_asked_about(asking, client
         "- Limits: Gmail only\n- How people find it: shop forums\n- Why you: shops like ours\n\n"
         "Only guessed by the local model:\n- How it could earn: $20 a month\n\n"
         f"/idea {ref} ask goes on with the questions, and /idea {ref} money <text> sets one "
-        "yourself (words: money).")
+        "yourself (words: money).\n\n"
+        f"Next, yours to decide: /build {ref} asks for a build spec, /build {ref} backlog keeps it for later, "
+        f"/build {ref} drop lets it go.")
     assert await asking.look() == []
     # The event tells that it ended, never what was said
     payload = await db.fetchval("select payload from events where kind = 'idea.intake_done'")

@@ -6,6 +6,7 @@ from src.db.session import get_db
 from src.db.models import Project, DocSyncState
 from src.api.schemas import ProjectCreate, ProjectUpdate, ProjectResponse, MessageResponse, SafeText
 from src.events import emit
+from src import scaffold
 from datetime import datetime, timezone
 from typing import NoReturn
 import uuid
@@ -132,6 +133,7 @@ async def delete_project(project_id: uuid.UUID, db: AsyncSession = Depends(get_d
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     project.deleted_at = datetime.now(timezone.utc)
+    await scaffold.release_idea(db, project.id)
     await db.commit()
     await emit("project.deleted", "api", module="core", project_id=project.id,
                payload={"apex_id": project.apex_id, "name": project.name})
