@@ -374,6 +374,15 @@ async def test_a_slip_after_a_ref_without_digits_or_letters(asking, client, db, 
     assert "Kept for A quote tracker." in await command(asking, f"/idea {ref[:4]} reach: forums")
 
 
+async def test_a_word_that_two_refs_begin_with_is_an_idea(asking, client, db):
+    for n in (1, 2):
+        await db.execute("insert into ideas (id, title, raw_description, status, source) values "
+                         f"('face000{n}-0000-4000-8000-000000000001', 'Other', 'x', 'new', 'telegram')")
+    assert "More than one idea starts with face" in await command(asking, "/idea face money a fee")
+    await command(asking, "/idea face shields for the shop")
+    assert "face shields for the shop" in [i["title"] for i in (await client.get("/api/ideas")).json()]
+
+
 async def test_an_ordinary_word_that_is_also_a_ref(asking, client, db):
     await db.execute("insert into ideas (id, title, raw_description, status, source) values "
                      "('facade00-0000-4000-8000-000000000001', 'Other', 'x', 'new', 'telegram')")

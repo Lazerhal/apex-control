@@ -104,9 +104,10 @@ export function saveError(status: number | null): string {
   return 'Could not save the idea. Try again.';
 }
 
-// The status chips: "new" first, since that is where ideas start, then the rest in A to Z order
-export function statusOptions(ideas: Pick<Idea, 'status'>[]): string[] {
-  const statuses = Array.from(new Set(ideas.map(i => i.status)));
+// The status chips: "new" first, since that is where ideas start, then the rest in A to Z order. The chip
+// that is picked stays when its last idea moved on, so that the list never filters without a word
+export function statusOptions(ideas: Pick<Idea, 'status'>[], picked = 'all'): string[] {
+  const statuses = Array.from(new Set([...ideas.map(i => i.status), ...(picked === 'all' ? [] : [picked])]));
   return statuses.sort((a, b) => {
     if (a === b) return 0;
     if (a === 'new') return -1;

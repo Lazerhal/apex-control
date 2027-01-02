@@ -419,6 +419,10 @@ async def known_idea(update: Update, text: str) -> str | None:
         if action is None or intake.names_an_idea(text) and not is_word:
             raise
         return None
+    except ManyHaveRef:
+        if is_word and action not in (None, intake.ASK, intake.STOP, *intake.WORDS):
+            return None  # it names no idea, so it is a word after all
+        raise
     ref, path = short_ref(idea["id"]), f"/api/ideas/{idea['id']}/intake"
     if action is None:
         return intake.idea_text(idea, ref)
@@ -1887,6 +1891,10 @@ class NoSuchRef(ApiProblem):
     """Nothing has the ref that was given."""
 
 
+class ManyHaveRef(ApiProblem):
+    """More than one item has the ref that was given."""
+
+
 async def api_json(method: str, path: str, what: str, owner: bool = False,
                    check_first: str | None = None, timeout: float = 10, **kwargs):
     """The API's answer as data. `what` says in the error what did not work: "add the note".
@@ -2260,7 +2268,7 @@ def by_ref(items: list[dict], ref: str, what: str) -> dict:
     if not found:
         raise NoSuchRef(f"No {what} {wanted}.")
     if len(found) > 1:
-        raise ApiProblem(f"More than one {what} starts with {wanted}: give more of its id.")
+        raise ManyHaveRef(f"More than one {what} starts with {wanted}: give more of its id.")
     return found[0]
 
 
