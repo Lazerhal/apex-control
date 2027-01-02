@@ -18,6 +18,7 @@ import {
   sortIdeas,
   statusOptions,
 } from '@/lib/ideas';
+import RepoSection from './repo-section';
 import SpecSection from './spec-section';
 
 const STATUS_COLORS: Record<string, string> = {
@@ -283,6 +284,7 @@ export default function IdeasPage() {
                       </div>
                     )}
                     <SpecSection ideaId={idea.id} refresh={refreshes} onStatus={showStatus} />
+                    <RepoSection ideaId={idea.id} status={idea.status} refresh={refreshes} onStatus={showStatus} />
                   </div>
                 )}
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)', marginTop: '8px' }}>
