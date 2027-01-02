@@ -133,7 +133,7 @@ def post(config: dict, path: str, body: dict, timeout: float = TIMEOUT) -> dict:
         raise CheckFailed(code, f"it answered {e.code}") from None
     except (OSError, ValueError, http.client.HTTPException) as e:
         raise CheckFailed("unreachable", type(e).__name__) from None
-    if not isinstance(answer, dict):
+    if not isinstance(answer, dict) or not isinstance(answer.get("trouble"), list):
         raise CheckFailed("unreachable", "not the check's answer")
     return answer
 
@@ -191,9 +191,7 @@ def send_signal() -> int:
             print("The outside check isn't set up on this PC: no signal sent")
             return 0
         answer = post(config, "/signal", {"boot": boot_id(), "supervisor_late": supervisor_late()})
-        codes = answer.get("trouble")
-        troubles = [code for code in (codes if isinstance(codes, list) else [])
-                    if isinstance(code, str) and code in TROUBLE]
+        troubles = [code for code in answer["trouble"] if isinstance(code, str) and code in TROUBLE]
         failed = False
     except CheckFailed as e:
         logger.error("The outside check didn't get the signal: %s", e)
@@ -271,7 +269,7 @@ def send_test() -> int:
         print(f"{TROUBLE[e.code]} ({e})")
         return 1
     if troubles:
-        print("\n".join(TROUBLE.get(code, str(code)) for code in troubles))
+        print("\n".join(TROUBLE.get(str(code), str(code)) for code in troubles))
         return 1
     print("Sent. It comes from the check's own bot, not from Austin")
     return 0

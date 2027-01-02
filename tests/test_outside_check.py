@@ -185,9 +185,10 @@ def test_what_an_error_means(pc, check, status, code):
 
 
 def test_nobody_there_or_nonsense_is_unreachable(pc, check):
-    check.answer = ["not", "the", "check"]
-    with pytest.raises(CheckFailed, match="not the check"):
-        outside_check.post(outside_check.read_config(), "/signal", {})
+    for answer in (["not", "the", "check"], {}, {"trouble": None}, {"trouble": "schedule"}):
+        check.answer = answer
+        with pytest.raises(CheckFailed, match="not the check"):
+            outside_check.post(outside_check.read_config(), "/signal", {})
     with pytest.raises(CheckFailed) as e:
         outside_check.post({"url": "http://127.0.0.1:1", "key": "k"}, "/signal", {})
     assert e.value.code == "unreachable"
@@ -261,8 +262,6 @@ def test_a_trouble_seen_once_doesnt_grow_old_while_the_check_is_away(pc, austin)
 def test_an_unknown_trouble_or_a_broken_state_is_no_crash(pc, check, austin):
     check.answer = {"trouble": ["something-new", 5, ["token"], {"token": 1}, None]}
     outside_check.STATE.write_text('{"since": 5}')
-    assert outside_check.main(["signal"]) == 0
-    check.answer = {"trouble": "schedule"}
     assert outside_check.main(["signal"]) == 0
     assert austin.sent == []
 
