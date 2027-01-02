@@ -219,8 +219,13 @@ async def test_an_old_page_that_was_changed_is_not_new():
 
 async def test_a_page_that_is_not_out_yet_waits():
     site = Site()
-    site.sitemap(("/a", 1, html("Next month", published_at=day(-30))), ("/b", 2, html("Out", published_at=day(2))), ("/old", 99, None))
+    site.sitemap(("/a", 1, html("Next month", published_at=day(-30))), ("/b", 2, html("Out", published_at=day(2))),
+                 ("/c", 0, html("Tonight", published_at=day(-0.2))), ("/old", 99, None))
     assert [i.title for i in await new_on(site)] == ["Out"]
+    site.pages["/feed.xml"] = "<rss><channel>" + "".join(
+        f"<item><title>{t}</title><link>{SITE}/{t}</link><pubDate>{day(ago)}</pubDate></item>"
+        for t, ago in (("Tonight", -0.2), ("Out", 1))) + "</channel></rss>"
+    assert [i.title for i in await new_on(site, source=f"{SITE}/feed.xml")] == ["Out"]
 
 
 async def test_the_newest_article_comes_before_older_ones_edited_since():
@@ -261,6 +266,11 @@ async def test_lists_of_articles_are_no_articles():
     site.sitemap(("/perch", 1, html("Perch under ice")), ("/category/fish", 1, html("Fish")), ("/authors/jane/", 1, html("Jane")),
                  ("/blog/page/2", 1, html("More")), ("/tag/ice", 1, html("Ice")), ("/old", 99, None))
     assert [i.title for i in await new_on(site)] == ["Perch under ice"]
+    # One with the date of an article it lists is still a list, and an article under it is none
+    site.sitemap(("/category/fish", 1, html("Fish", published_at=day(1))), ("/category/fish/pike", 1, html("Pike", published_at=day(1))),
+                 ("/author/jane/", 1, html("Jane", published_at=day(1))), ("/blog/page/2/", 1, html("More", published_at=day(1))),
+                 ("/old", 99, None))
+    assert [i.title for i in await new_on(site)] == ["Pike"]
 
 
 async def test_most_pages_dated_at_an_update_are_not_believed():
@@ -561,6 +571,17 @@ async def test_a_pause_or_another_run_meanwhile_stops_the_filing(client, db, on,
         await client.post(f"/api/approvals/{(await drafted(client))[0]['key']}/reject")
     result = await look(model=Slow())
     assert "was drafted meanwhile" in result.none["GGD"] and len(await drafted(client)) == 1
+
+
+async def test_an_issue_is_never_filed_under_another_project_with_the_key(client, db, on):
+    await live(client, db)
+
+    class Slow(Model):
+        async def complete(self, *args, **options):
+            await db.execute("update projects set deleted_at = now()")
+            await live(client, db)
+            return await super().complete(*args, **options)
+    assert (await look(model=Slow())).none == {"GGD": "it isn't live any more"} and await drafted(client) == []
 
 
 async def test_only_live_projects_with_a_list(client, db, on):

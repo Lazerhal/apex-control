@@ -47,6 +47,8 @@ MOST_A_DAY = 3           # of one day, before that looks like an update of the s
 MOST_ASKED = 60          # pages that are asked for their own date then
 MOST_TRIED = 3           # other pages, to see whether the site dates its articles
 LISTS = re.compile(r"/(?:category|categories|tags?|authors?|page)(?:/|$)", re.IGNORECASE)  # of articles
+# Without a doubt: a category's own page, not an article under it. One like that may hold an article's date
+A_LIST = re.compile(r"/(?:(?:category|categories|tags?|authors?)(?:/[^/]+)?|page/\d+)/?$", re.IGNORECASE)
 ONE_SECONDS = 20         # for one address, redirects and all
 TITLE, ABOUT, URL = 200, 400, 400
 HEADERS = {"User-Agent": "APEX-Ventures/1.0", "Accept-Encoding": "identity"}
@@ -271,7 +273,8 @@ class Reader:
             raise PublishedError(f"it lists no pages of {_host(live)}")
         if ours and not any(one.at for one in ours):
             raise PublishedError("it gives no dates, so what is new can't be told")
-        first, last = now - since, now + timedelta(days=1)
+        # A day more for when a page changed, as some sites give it in their own time. Not for when it is published
+        first, last = now - since, now if kind == "feed" else now + timedelta(days=1)
         new = sorted((one for one in ours if one.at and first <= one.at <= last),
                      key=lambda one: one.at, reverse=True)
         fresh = [one for one in new if one.url not in leave]
@@ -280,6 +283,7 @@ class Reader:
         else:
             # Some sites stamp their pages with the day of the last build, all of them or most. Then only a
             # page's own date says when it was published
+            fresh = [one for one in fresh if not A_LIST.search(urlsplit(one.url).path)]
             days = Counter(one.at.date() for one in new if not LISTS.search(urlsplit(one.url).path))
             trusted = len(new) <= MOST_TRUSTED and len(new) < len(ours) and max(days.values(), default=0) <= MOST_A_DAY
             unclear = PublishedError(f"it gives {len(fresh)} pages a new date, so what is new can't be told. "
@@ -300,7 +304,7 @@ class Reader:
             # Where articles have a date, a page without one is no article: an author's, a category's
             items = [self._item(project, one.url, title, about, at or one.at, at is not None)
                      for one, (title, about, at) in heads
-                     if (first <= at <= last if at else not dated and not LISTS.search(urlsplit(one.url).path))]
+                     if (first <= at <= now if at else not dated and not LISTS.search(urlsplit(one.url).path))]
         # By a page's own date, where it has one: an old page that was edited today is no newer for it
         items = sorted((item for item in items if item is not None), key=lambda item: item.at, reverse=True)
         if kind == "feed":

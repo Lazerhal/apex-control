@@ -371,7 +371,7 @@ async def look(model, reader: published.Reader, listmonk: Listmonk, key: str | N
                     result.stopped = "APEX was paused"
                     break
                 fresh = next(iter(await _projects(db, lists, project.key.upper())), None)
-                if fresh is None:
+                if fresh is None or fresh.id != project.id:  # its key may be another project's by now
                     result.none[name] = "it isn't live any more"
                 elif why_not := await waits(db, fresh):
                     result.none[name] = why_not
