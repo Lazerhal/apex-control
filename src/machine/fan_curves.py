@@ -133,12 +133,12 @@ class Profile:
         return min(100.0, max(fan.minimum, base + fan.offset, 0.0))
 
     def best(self, curve: Curve, at: float) -> float | None:
-        """How fast the fastest fan on a curve runs, at least, when the curve's temperature is at,
+        """How fast the fastest fan (no pump: that moves no air) on a curve runs, at least, when the curve's temperature is at,
         with the fan's own Offset and Minimum. None where the curve doesn't say, or reaches its fans
         only through a mix that isn't the highest of its parts: then they can run slower."""
         base = curve.at(at)
         speeds = [min(100.0, max(f.minimum, base + f.offset, 0.0)) for f in self.on(curve.name)
-                  if self.reaches(f.curve, curve.name)] if base is not None else []
+                  if self.reaches(f.curve, curve.name) and not PUMP.search(f.name)] if base is not None else []
         return max(speeds) if speeds else None
 
     def reaches(self, name: str | None, curve: str, depth: int = 0) -> bool:

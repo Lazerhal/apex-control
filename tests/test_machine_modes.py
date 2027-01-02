@@ -1,5 +1,7 @@
 """The four machine modes (src/machine/modes.py): one approval request each, carried out by the
 Windows agent step by step, from the API, Austin's /mode and the Machine page."""
+import json
+
 import httpx
 import pytest
 
@@ -216,6 +218,29 @@ async def test_a_mode_refused_halfway_says_what_was_set(client, agent, told):
     assert len(halfway) == 1 and key in halfway[0]
     assert "Switch the Windows power plan: balanced" in halfway[0]
     assert "Asking for the mode again does every step again." in halfway[0]
+
+
+@pytest.mark.parametrize("step, fans", [("power_plan", None), ("fan_config", None), ("rgb_profile", True)])
+async def test_a_failed_mode_says_what_became_of_its_fans(client, agent, db, step, fans):
+    """The fan curve check goes by it: after a mode that failed, which profile is on?"""
+    agent.choices |= {"fan_config": ["quiet_build"], "rgb_profile": ["quiet_build"]}
+    agent.refuse = step
+    key = (await client.post("/api/machine/mode", json={"mode": "quiet_build"})).json()["key"]
+    await approve(client, key)
+    assert (await carry_out())["failed"] == 1
+    said = await db.fetch("select payload from events where kind = $1", morpheus.FAN_STEP)
+    request = str(await db.fetchval("select id from approval_requests"))
+    assert [json.loads(r["payload"]) for r in said] == (
+        [{"request": request, "profile": "quiet_build", "done": True}] if fans else [])
+
+
+async def test_no_answer_to_the_fan_step_is_said_too(client, agent, db):
+    agent.choices |= {"fan_config": ["normal"]}
+    agent.busy = "fan_config"
+    key = (await client.post("/api/machine/mode", json={"mode": "normal"})).json()["key"]
+    await approve(client, key)
+    assert (await carry_out())["waiting"] == 1
+    assert json.loads(await db.fetchval("select payload from events where kind = $1", morpheus.FAN_STEP))["done"] is False
 
 
 async def test_a_busy_agent_halfway_gets_every_step_again(client, agent, db):

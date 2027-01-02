@@ -214,7 +214,8 @@ def measure(minutes: list[Minute], target: Target) -> dict[str, Heat]:
                     close()
                     same, kind = [], now
                 same.append(m)
-                if m.temps.get(sensor, 0) > target.hot[name]:
+                # The first minutes of a run are still the heat of what was on before it
+                if i >= SETTLE and m.temps.get(sensor, 0) > target.hot[name]:
                     streak.append(m.temps)
                     if len(streak) == HOT_STREAK:
                         heat[name].hot.extend(streak)
@@ -230,11 +231,21 @@ def measure(minutes: list[Minute], target: Target) -> dict[str, Heat]:
 
 @dataclass
 class Verdict:
+    """Each change carries its reasons (why) and the parts they are about, so that a change left out
+    takes its reasons along."""
     state: str  # change, good or watching
-    why: list[str] = field(default_factory=list)
-    changes: list[dict] = field(default_factory=list)
+    changes: list[dict] = field(default_factory=list)  # all of them, the first of each part first
     missing: list[str] = field(default_factory=list)  # loads not seen long enough yet
-    hot: list[str] = field(default_factory=list)  # the parts the changes cool
+
+    @property
+    def why(self) -> list[str]:
+        return list(dict.fromkeys(text for c in self.changes for text in c["why"]))
+
+    @property
+    def hot(self) -> list[str]:
+        """The parts that need more air, measured (cpu) or only in case they would (cpu, early)."""
+        return sorted({part + (", early" if c.get("early") else "") for c in self.changes
+                       if not c.get("lower") for part in c["parts"]})
 
 
 def temp(value: float) -> str:
@@ -245,7 +256,8 @@ def _cooler(part: Part, heat: Heat, profile: Profile | None, target: Target) -> 
     """A part that stays over its target: what to change, and why."""
     worst = high([t[part.readings[0]] for t in heat.hot])
     limit = target.hot[part.name]
-    why = (f"The {part.label} stayed at {temp(worst)} under load. This profile should keep it at "
+    load = " under load" if len(heat.heavy) >= ENOUGH_HEAVY else ""
+    why = (f"The {part.label} stayed at {temp(worst)}{load}. This profile should keep it at "
            f"{limit}°C or less ({part.maker}'s limit is {part.limit}°C).")
     over = worst - limit
     step = 5 if over <= 2 else 10 if over <= 5 else 15
@@ -259,6 +271,8 @@ def _cooler(part: Part, heat: Heat, profile: Profile | None, target: Target) -> 
         reached = high([t[curve.reading] for t in heat.hot if curve.reading in t])
         if reached is None:
             continue
+        if all(fan_curves.PUMP.search(f.name) for f in profile.on(curve.name)):
+            continue  # a pump moves no air: its speed says nothing about the fans'
         speed, runs = curve.at(reached), profile.best(curve, reached)
         if runs is not None and runs >= fan_curves.FULL:
             full = True
@@ -304,31 +318,32 @@ def _top(part: Part, profile: Profile) -> dict | None:
     best = max(curves, key=lambda c: profile.best(c, at))
     if (runs := profile.best(best, at)) >= NEARLY_ENOUGH:
         return None
-    fan = max((f for f in profile.on(best.name) if profile.reaches(f.curve, best.name)),
+    fan = max((f for f in profile.on(best.name) if profile.reaches(f.curve, best.name)
+               and not fan_curves.PUMP.search(f.name)),
               key=lambda f: f.offset)
     return fan_curves.raised(profile, best, at, NEARLY_SPEED - fan.offset) \
         or fan_curves.more_offset([fan], fan_curves.up(NEARLY_SPEED - runs))
 
 
-def _quieter(heat: dict[str, Heat], profile: Profile, target: Target) -> tuple[list[str], list[dict]]:
+def _quieter(heat: dict[str, Heat], profile: Profile, target: Target) -> list[dict]:
     """Where there is room for less noise: every part well under its target with enough seen."""
     if target.cool is None:
-        return [], []
+        return []
     loads = {name: high(heat[name].heavy) for name in target.needs}
     if any(len(heat[n].heavy) < ENOUGH_HEAVY or loads[n] > target.cool[n] for n in target.needs):
-        return [], []
-    why, changes, seen = [], [], set()
+        return []
+    changes, seen = [], set()
     for name in target.needs:
         for curve in profile.following((PARTS[name].readings[0],)):
             if curve.name in seen:
                 continue
             seen.add(curve.name)
             if change := fan_curves.lowered(profile, curve, loads[name], fan_curves.FLOOR):
-                why.append(f"The {PARTS[name].label} only reaches {temp(loads[name])} under load here, "
-                           f"and up to {target.hot[name]}°C is fine, so it can be quieter.")
-                changes.append(change)
+                changes.append(change | {"parts": [name], "why": [
+                    f"The {PARTS[name].label} only reaches {temp(loads[name])} under load here, and up "
+                    f"to {target.hot[name]}°C is fine, so it can be quieter."]})
     if changes or target.idle is None:
-        return why, changes
+        return changes
     for name in PARTS:
         idle = typical(heat[name].idle)
         if len(heat[name].idle) < ENOUGH_IDLE or idle > IDLE_COOL:
@@ -337,39 +352,44 @@ def _quieter(heat: dict[str, Heat], profile: Profile, target: Target) -> tuple[l
             speed = profile.best(curve, idle)
             if speed is not None and speed > target.idle + 5 and (
                     change := fan_curves.lowered(profile, curve, idle, target.idle)):
-                why.append(f"With the PC idle the {PARTS[name].label} sits at {temp(idle)}, so these "
-                           "fans can run slower there.")
-                changes.append(change)
-    return why, changes
+                changes.append(change | {"parts": [name], "why": [
+                    f"With the PC idle the {PARTS[name].label} sits at {temp(idle)}, so these fans can "
+                    "run slower there."]})
+    return changes
 
 
 def judge(heat: dict[str, Heat], profile: Profile | None, target: Target) -> Verdict:
     """One profile, by plain rules. Cooling first: while anything needs more air, nothing is made
     quieter."""
-    found = Verdict("watching")
+    each: list[list[dict]] = []  # per part
     for name, part in PARTS.items():
         if len(heat[name].hot) >= ENOUGH_HOT:
             why, changes = _cooler(part, heat[name], profile, target)
-            found.why.append(why)
-            found.hot.append(name)
-            found.changes += [c | {"part": name} for c in changes]
+            each.append([c | {"parts": [name], "why": [why]} for c in changes])
         elif profile is not None and (change := _top(part, profile)):
-            at = part.limit - NEARLY
-            found.why.append(f"Close to {part.maker}'s {part.limit}°C limit for the {part.label} the "
-                             f"fans should be near full speed, and at {at}°C this curve isn't.")
-            found.hot.append(name)
-            found.changes.append(change | {"part": name, "early": True})
-    found.missing = [name for name in target.needs if len(heat[name].heavy) < ENOUGH_HEAVY]
-    if not found.changes and profile is not None:
-        found.why, found.changes = _quieter(heat, profile, target)
+            each.append([change | {"parts": [name], "early": True, "why": [
+                f"Close to {part.maker}'s {part.limit}°C limit for the {part.label} the fans should be "
+                f"near full speed, and at {part.limit - NEARLY}°C this curve isn't."]}])
+    if not each and profile is not None:
+        each = [_quieter(heat, profile, target)]
+    merged: dict[tuple, dict] = {}
+    # A part's first change before the other's second: a message holds only so many. And what was
+    # measured before what would only be in case
+    for change in sorted((c | {"n": n} for changes in each for n, c in enumerate(changes)),
+                         key=lambda c: (c["n"], bool(c.get("early")))):
+        del change["n"]
+        at = (change["how"], change.get("curve"), change.get("at"), change.get("text"),
+              tuple(change.get("fans", ())) if change["how"] == "offset" else ())
+        if (other := merged.get(at)) is not None:  # two reasons for one point: the stronger one
+            stronger = change if change.get("to", 0) > other.get("to", 0) else other
+            change = {**stronger, "parts": sorted({*other["parts"], *change["parts"]}),
+                      "why": [*other["why"], *change["why"]],
+                      "early": bool(other.get("early") and change.get("early"))}
+        merged[at] = change
+    found = Verdict("watching", list(merged.values()),
+                    [name for name in target.needs if len(heat[name].heavy) < ENOUGH_HEAVY])
     if found.changes:
-        merged: dict[tuple, dict] = {}
-        for change in found.changes:  # two reasons for one point: the stronger one
-            at = (change["how"], change.get("curve"), change.get("at"), change.get("text"),
-                  tuple(change.get("fans", ())) if change["how"] == "offset" else ())
-            if at not in merged or change.get("to", 0) > merged[at].get("to", 0):
-                merged[at] = change
-        found.state, found.changes = "change", list(merged.values())[:MAX_CHANGES]
+        found.state = "change"
     elif not found.missing and any(len(h.idle) >= ENOUGH_IDLE for h in heat.values()):
         found.state = "good"
     return found
@@ -387,21 +407,26 @@ def _time(value) -> datetime | None:
 
 async def read_switches(db: AsyncSession, state: dict) -> list[dict]:
     """Every switch of the Fan Control config APEX knows of, oldest first: those it made itself
-    (a mode, or one config asked for by hand), and those the agent's files showed (noticed()). One
-    that failed may have got as far as the fans, so from then on no profile is known (None)."""
+    (a mode, or one config asked for by hand), and those the agent's files showed (noticed()). Of a
+    request that failed only what became of its fan step counts (morpheus.FAN_STEP): a mode can fail
+    before it, or after it. Where nobody knows, no profile is known from then on (None)."""
     rows = await db.execute(
-        select(ApprovalRequest.outcome_at, ApprovalRequest.proposed_action, ApprovalRequest.outcome)
+        select(ApprovalRequest.id, ApprovalRequest.outcome_at, ApprovalRequest.proposed_action,
+               ApprovalRequest.outcome)
         .where(ApprovalRequest.type.in_(morpheus.KINDS), ApprovalRequest.outcome.is_not(None),
                ApprovalRequest.outcome_at.is_not(None)).order_by(ApprovalRequest.outcome_at))
+    steps_done = {e.payload.get("request"): e.payload.get("done") is True for e in await db.scalars(
+        select(Event).where(Event.kind == morpheus.FAN_STEP).order_by(Event.seq))}
     found = []
-    for at, asked, outcome in rows:
+    for number, at, asked, outcome in rows:
         asked = asked if isinstance(asked, dict) else {}
         steps = asked.get("steps") if "mode" in asked else [asked]
-        for step in steps if isinstance(steps, list) else []:
+        done = True if outcome == "ok" else steps_done.get(str(number))
+        for step in steps if isinstance(steps, list) and done is not None else []:
             if isinstance(step, dict) and step.get("action") == "fan_config" \
                     and isinstance(step.get("value"), str):
-                found.append({"at": at, "profile": step["value"] if outcome == "ok" else None,
-                              "how": "failed" if outcome != "ok" else "mode" if "mode" in asked else "hand"})
+                found.append({"at": at, "profile": step["value"] if done else None,
+                              "how": "unsure" if not done else "mode" if "mode" in asked else "hand"})
     for seen in state.get("noticed", []):
         if at := _time(seen.get("at")):
             found.append({"at": at, "profile": seen.get("profile"), "how": "files"})
@@ -500,7 +525,7 @@ def _sig(change: dict) -> list:
     point = change["how"] in ("move", "add")
     return ["point" if point else change["how"], change.get("curve"),
             sorted(change["fans"]) if change["how"] == "offset" else None,
-            bool(change.get("lower")), change.get("part"), bool(change.get("early"))]
+            bool(change.get("lower")), change["parts"], bool(change.get("early"))]
 
 
 def change_message(name: str, verdict: dict, after: str | None) -> str:
@@ -622,7 +647,7 @@ def update(state: dict, answer: dict | None, minutes_of, now: datetime) -> dict:
             left = [c for c in verdict.changes if _sig(c) not in skipped and _sig(c) not in made]
             if not left:
                 verdict.state = "unsaved" if any(_sig(c) in made for c in verdict.changes) else "skipped"
-            verdict.changes = left
+            verdict.changes = left[:MAX_CHANGES]  # only now: one he turned down takes no other's place
         figures = {p: h.figures() for p, h in heat.items()}
         kept |= {"verdict": verdict.state, "missing": verdict.missing, "figures": figures,
                  "minutes": len(minutes)}
@@ -631,12 +656,13 @@ def update(state: dict, answer: dict | None, minutes_of, now: datetime) -> dict:
         if after:
             last["after"] = after[0].upper() + after[1:]
         if verdict.state == "change":
-            # One that is open stays as it was sent, unless another part got too hot since
+            # One that is open stays as it was sent, unless another part got too hot since, or one
+            # that was only in case did
             if advice is None or set(verdict.hot) - set(advice["hot"]):
                 if advice is not None:
                     _close(advice, "replaced", now)
                 new = {"id": str(uuid.uuid4()), "profile": name, "state": "open", "at": now.isoformat(),
-                       "why": list(dict.fromkeys(verdict.why)), "changes": verdict.changes, "hot": verdict.hot,
+                       "why": verdict.why, "changes": verdict.changes, "hot": verdict.hot,
                        "before": {p: high([t[PARTS[p].readings[0]] for t in heat[p].hot])
                                   if p in verdict.hot and heat[p].hot else figures[p]["load_c"]
                                   for p in PARTS}}

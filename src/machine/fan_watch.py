@@ -87,6 +87,12 @@ def stopped(sensor: str, minutes: list[dict[str, float]], fan: Fan | None, profi
     temps = [m.get(GPU) if sensor == GPU_FAN else _temp_for(fan, profile, m) for m in last]
     if None in temps or min(temps) < (WARM_GPU if sensor == GPU_FAN else WARM):
         return None
+    if profile is None and sensor != GPU_FAN:
+        return None  # no curve to go by, and a fan may well be let rest at this temperature
+    if fan is None and profile and sensor != GPU_FAN and any(
+            not f.rpm_sensor and not f.on_gpu and ((least := profile.least(f)) is None or least < ASKED)
+            for f in profile.fans):
+        return None  # Fan Control doesn't say whose speed this is, and it may be a fan that may rest
     if fan and profile:
         for asked in (profile.speed(fan, m) for m in last):
             # Where its curve doesn't say, it may stand still if it does at the curve's lowest
@@ -129,12 +135,12 @@ def warmer(part: str, minutes: list[Minute], usual: dict[str, float]) -> float |
 
 def wrong_profile(mode: str | None, switches: list[dict], listed: set[str]) -> dict[str, float]:
     """Per mode, 1 when it is the one on and its fan profile isn't. A config Hunter asked for by
-    hand since is his choice, one the agent doesn't list yet can't be on, and after a switch that
-    failed (he was told) nobody knows."""
+    hand since is his choice, one the agent doesn't list yet can't be on, and after a switch
+    nobody could tell the end of (he was told) neither can this."""
     found = {m.name: 0.0 for m in MODES.values()}
     if mode in MODES and switches and MODES[mode].fan_config in listed:
         last = switches[-1]
-        found[mode] = float(last["profile"] != MODES[mode].fan_config and last["how"] not in ("hand", "failed"))
+        found[mode] = float(last["profile"] != MODES[mode].fan_config and last["how"] not in ("hand", "unsure"))
     return found
 
 

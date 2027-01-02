@@ -24,7 +24,7 @@ def minutes(*values):
 
 @pytest.mark.parametrize("seen, on, said", [
     (minutes(*[(0, 72)] * 5), ON, 72),
-    (minutes(*[(0, 72)] * 5), None, 72),                     # not in a profile APEX can read: the heat decides
+    (minutes(*[(0, 72)] * 5), None, None),                   # no profile known: it may be one that rests
     (minutes(*[(0, 72)] * 4, (900, 72)), ON, None),          # not for long enough yet
     (minutes(*[(0, 72)] * 4), ON, None),
     (minutes(*[(0, 45)] * 5), ON, None),                     # cool: it may rest, and may be broken
@@ -32,6 +32,14 @@ def minutes(*values):
 ])
 def test_a_fan_that_stopped(seen, on, said):
     assert fan_watch.stopped(FAN, seen, on, P if on else None) == said
+
+
+def test_a_fan_fan_control_doesn_t_name():
+    """Its speed isn't paired with a fan there: it may be one whose curve lets it stand still."""
+    at = minutes(*[(0, 62)] * 5)
+    rests = profile(CPU_CURVE, curve("Case", CPU_ID, (65, 0), (80, 60)), fans=[fan("Top", "CPU"), fan("Case", "Case")])
+    never = profile(CPU_CURVE, fans=[fan("Top", "CPU")])
+    assert fan_watch.stopped(FAN, at, None, rests) is None and fan_watch.stopped(FAN, at, None, never) == 62
 
 
 def test_a_fan_its_curve_lets_rest_has_not_stopped():
@@ -91,7 +99,7 @@ def test_the_profile_the_mode_should_have():
     assert wrong(("normal", "mode"))["quiet_build"] == 1                                # the mode ran without its fans
     assert wrong(("quiet_build", "mode"), ("normal", "hand"))["quiet_build"] == 0     # he asked for that
     assert wrong(("normal", "mode"), mode="covert_sleep")["covert_sleep"] == 0          # not set up yet
-    assert wrong((None, "failed"))["quiet_build"] == 0      # a switch that failed: he was told
+    assert wrong((None, "unsure"))["quiet_build"] == 0      # a switch that failed: he was told
     assert sum(wrong(mode=None).values()) == sum(wrong().values()) == 0
 
 
@@ -162,6 +170,7 @@ async def test_a_sensor_or_windows_going_silent(session, db, agent):
 async def test_after_a_gap_the_minutes_count_again(session, db, agent):
     """Four minutes of standing still before the PC slept and one after it aren't five in a row."""
     await turned(db, FAN)
+    await on_normal(session, db, agent)
     await ran(db, 40, 5, cpu=(72, 85, 95), **{FAN: 0})
     await ran(db, 0, 1, cpu=(72, 85, 95), **{FAN: 0})
     assert (await watched(session))["watch.stopped.cpu_fan.at_c"] == 0
@@ -204,13 +213,21 @@ def rounds(db, monkeypatch, sent):  # noqa: F811
     return run
 
 
+async def on_normal(session, db, agent):
+    """Normal has been on for a while, and the check has read its curves."""
+    await switched(db, "normal", 100)
+    agent.configs["normal"] = config(CPU_CURVE, GPU_CURVE, fans=[MINE])
+    await fan_check.look(session, NOW)
+
+
 async def earlier(db, minutes):
     """Moves every reading back, as if that many minutes went by."""
     await db.execute("update machine_readings set taken_at = taken_at - make_interval(mins => $1)", minutes)
 
 
-async def test_a_stopped_fan_is_said_once_and_once_when_it_turns_again(db, agent, sent, rounds):
+async def test_a_stopped_fan_is_said_once_and_once_when_it_turns_again(session, db, agent, sent, rounds):
     await turned(db, FAN)
+    await on_normal(session, db, agent)
     for _ in range(5):
         assert not sent
         await rounds(cpu__temp_c=71, fan__cpu_fan__rpm=0)

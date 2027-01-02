@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from src.config import get_settings
+from src.events import emit
 from src.machine import alerts, fan_check, fan_curves, morpheus
 from src.machine.fan_check import TARGETS, Heat, judge
 from src.machine.fan_curves import CPU, GPU, HOTSPOT
@@ -486,20 +487,85 @@ async def test_said_to_be_made_but_not_saved(session, db, agent, sent):
 
 
 def test_skipping_one_change_hides_no_other():
-    cpu, gpu = ({"how": "full", "text": f"The {part}", "part": part} for part in ("cpu", "gpu"))
-    point = {"how": "move", "curve": "CPU", "part": "cpu"}
+    cpu, gpu = ({"how": "full", "text": f"The {part}", "parts": [part]} for part in ("cpu", "gpu"))
+    point = {"how": "move", "curve": "CPU", "parts": ["cpu"]}
     sig = fan_check._sig
     assert sig(cpu) != sig(gpu) and sig(point) == sig(point | {"how": "add"})
     assert sig(point) != sig(point | {"early": True}) and sig(point) != sig(point | {"lower": True})
 
 
-async def test_after_a_mode_that_failed_no_profile_is_known(session, db):
+@pytest.mark.parametrize("fan_step, said", [
+    (None, ("normal", "mode")),          # never sent, or it stopped at the power plan: the fans stayed
+    (True, ("quiet_build", "mode")),     # the lights failed after them
+    (False, (None, "unsure")),           # no answer to the fan step itself
+])
+async def test_a_mode_that_failed_counts_as_far_as_it_got(session, db, fan_step, said):
     await switched(db, "normal", 60)
     await switched(db, "quiet_build", 30)
-    await db.execute("update approval_requests set outcome = 'failed' where outcome_at = $1",
-                     NOW - timedelta(minutes=30))
-    assert [(s["profile"], s["how"]) for s in await fan_check.read_switches(session, {})] == [
-        ("normal", "mode"), (None, "failed")]
+    number = await db.fetchval("update approval_requests set outcome = 'failed' where outcome_at = $1 returning id",
+                               NOW - timedelta(minutes=30))
+    if fan_step is not None:
+        await emit(morpheus.FAN_STEP, "morpheus", payload={"request": str(number), "done": fan_step})
+    last = (await fan_check.read_switches(session, {}))[-1]
+    assert (last["profile"], last["how"]) == said
+
+
+def test_every_hot_part_gets_its_change_and_its_reason():
+    """Three curves for the CPU and one for the GPU, both too hot, and a message holds three."""
+    def low(name, sensor):
+        return curve(name, sensor, (40, 30), (80, 50), *SAFE_TOP)
+    p = profile(low("A", CPU_ID), low("B", CPU_ID), low("C", CPU_ID), low("G", GPU_ID))
+    found = judge(heat(cpu={"hot": 83}, gpu={"hot": 80}), p, HIGH)
+    assert [c["curve"] for c in found.changes] == ["A", "G", "B", "C"] and found.hot == ["cpu", "gpu"]
+
+
+async def test_a_change_he_skipped_takes_no_other_s_place(session, db, agent, sent):
+    def low(name, sensor):
+        return curve(name, sensor, (40, 30), (80, 50), *SAFE_TOP)
+    agent.configs["high_performance"] = config(low("A", CPU_ID), low("B", CPU_ID), low("C", CPU_ID), low("G", GPU_ID))
+    await switched(db, "high_performance", 200)
+    await settled(db, 180, cpu=(83, 90, 97))
+    state = await fan_check.look(session, NOW - timedelta(minutes=60))
+    assert [c["curve"] for c in state["advice"][0]["changes"]] == ["A", "B", "C"]
+    await fan_check.answer_advice(session, "high_performance", False, NOW - timedelta(minutes=60))
+    await ran(db, 50, 40, (83, 90, 97), (80, 260, 98))
+    state = await fan_check.look(session, NOW)
+    new = state["advice"][-1]
+    assert [c["curve"] for c in new["changes"]] == ["G"]
+    assert len(new["why"]) == 1 and new["why"][0].startswith("The GPU stayed at 80°C under load")
+
+
+async def test_what_was_only_in_case_gives_way_to_what_was_measured(session, db, agent, sent):
+    agent.configs["normal"] = config(curve("CPU", CPU_ID, (40, 25), (100, 40)), GPU_CURVE)
+    state = await fan_check.look(session, NOW - timedelta(minutes=100))
+    assert state["advice"][0]["hot"] == ["cpu, early"]
+    await switched(db, "normal", 95)
+    await settled(db, 90, cpu=(85, 90, 97))
+    state = await fan_check.look(session, NOW)
+    assert [(a["state"], a["hot"]) for a in state["advice"]] == [("replaced", ["cpu, early"]), ("open", ["cpu"])]
+    assert "stayed at 85°C" in state["advice"][1]["why"][0] and len(state["to_send"]) == 1
+    assert len((await fan_check.look(session, NOW))["advice"]) == 2
+
+
+def test_a_pump_is_no_fan():
+    """At full speed it says nothing about how much air there is."""
+    slow, water = curve("CPU", CPU_ID, (40, 25), (100, 40)), curve("Pump", CPU_ID, (30, 100), (90, 100))
+    p = profile(slow, water, fans=[fan("Top", "CPU"), fan("AIO Pump", "Pump")])
+    assert [(c["curve"], c["to"]) for c in judge(heat(), p, QUIET).changes] == [("CPU", 90)]
+    full = profile(curve("CPU", CPU_ID, (40, 30), (80, 60), *SAFE_TOP), water, fans=[fan("Top", "CPU"), fan("AIO Pump", "Pump")])
+    assert [c["curve"] for c in judge(heat(cpu={"hot": 84}), full, HIGH).changes] == ["CPU"]
+
+
+async def test_heat_from_before_the_switch_doesn_t_count(session, db, agent):
+    """Quiet Build may run at 82°C, and the water takes some minutes to cool down after it."""
+    await ran(db, 300, 300, cpu=(70, 40, 40))
+    for ago in (290, 190, 90):
+        await switched(db, "quiet_build", ago + 30)
+        await switched(db, "normal", ago)
+        await db.execute("update machine_readings set value = 82 where sensor = $1 and taken_at between $2 and $3",
+                         CPU, NOW - timedelta(minutes=ago + 20), NOW - timedelta(minutes=ago - 6))
+    state = await fan_check.look(session, NOW)
+    assert state["profiles"]["normal"]["figures"]["cpu"]["hot_minutes"] == 0 and state["advice"] == []
 
 
 async def test_each_minute_counts_for_the_profile_that_was_on(session, db, agent):

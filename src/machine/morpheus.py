@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src import approval_rules as rules
 from src.config import agent_host_is_local, get_settings
 from src.db.models import ApprovalRequest
+from src.events import emit
 from src.machine.modes import EXTRA_ACTIONS, MODES, Mode, is_set_up
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,10 @@ RETRY_STATUSES = frozenset({429, 503})
 REFUSED_STATUSES = frozenset({422, 502})
 # The agent may have started it and can't say how it went: not run again, not counted
 UNSURE_STATUSES = frozenset({409, 500})
+
+
+# The event that says what became of a request's fan step (src/machine/fan_check.py reads it)
+FAN_STEP = "machine.fan_step"
 
 
 class AgentError(Exception):
@@ -503,6 +508,13 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                                   f"{'; '.join(problems)}.")
     note = None
     done = []  # the steps the agent did in this round
+
+    async def fans_say(step: dict, known: bool) -> None:
+        """What became of the fan step, for the fan curve check: a request's outcome alone can't say
+        how far it got. Each round's word replaces the last one's."""
+        if step["action"] == "fan_config":
+            await emit(FAN_STEP, "morpheus", module="sentinel", target=name,
+                       payload={"request": str(request_id), "profile": step["value"], "done": known})
     try:
         # A mode's steps in order. Each sets a state, so when the agent is busy halfway the
         # next round does them all again (the agent answers a step it already did from its own
@@ -519,9 +531,14 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
                     "ran out just before APEX called Morpheus, so it won't be tried again. "
                     "(Only if an earlier call got no answer could it have run: Morpheus's actions "
                     "log says.) File it again if you still want it."))
-            answer = await call("POST", "/actions", {"action": step["action"],
-                                                     "value": step["value"], "request": name},
-                                transport=transport)
+            try:
+                answer = await call("POST", "/actions", {"action": step["action"],
+                                                         "value": step["value"], "request": name},
+                                    transport=transport)
+            except (AgentError, AgentUnsure):
+                await fans_say(step, False)
+                raise
+            await fans_say(step, answer.get("done") is True)
             if answer.get("done") is not True:
                 # A 2xx that doesn't say done isn't the agent's answer: nobody knows what happened
                 raise AgentUnsure(f"the answer at {get_settings().morpheus_url} didn't say it "

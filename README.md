@@ -1826,7 +1826,7 @@ GPU Temperature"). By plain rules, no model, it then says which curve to change,
 from what to what, and why:
 
 - A part that stays too warm gets more air there. While anything needs more air, nothing is made quieter.
-- 5°C under the maker's limit some fan must be at 80% or more, whether or not it ever got that warm.
+- 5°C under the maker's limit some fan (a pump isn't one) must be at 80% or more, whether or not it ever got that warm.
 - A profile with a lot of room is made quieter, except High Performance: at most 10 points at a time,
   never under 30%, never a pump, and never a fan whose own temperature APEX can't see.
 - A fan's own Offset and Minimum in Fan Control count: what matters is how fast the fan runs.
@@ -1853,7 +1853,7 @@ starts, at any hour, and one when it is over.
 | What | When | Told after about |
 | --- | --- | --- |
 | Too hot | CPU over 86°C, GPU over 85°C, hot spot over 100°C | 3 minutes |
-| A stopped fan | under 50 rpm with its part at 60°C or more (the card's own: 65°C), unless its curve lets it rest | 5 minutes |
+| A stopped fan | under 50 rpm with its part at 60°C or more (the card's own: 65°C), unless its curve lets it rest, or may | 5 minutes |
 | A fan that doesn't speed up | asked for 25 points more than before, and no faster | 3 to 5 minutes |
 | Hotter than usual | 10°C over the week's usual for the same power draw in the same profile | 10 to 15 minutes |
 | A silent sensor | no CPU, GPU or fan reading, or nothing from Windows at all | 10 minutes |
