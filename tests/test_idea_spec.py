@@ -508,7 +508,7 @@ async def test_the_spec_in_telegram_from_reading_to_approving(bot, client, idea,
     assert "Edited messages" in await send(bot, f"/build {r} approve 2", edited=True)
     assert await approved_spec(idea) is None
     reply = await send(bot, f"/build {r} approve V2")
-    assert reply.startswith("Approved: version 2 of the spec for Quote tracker.") and "Stage 6" in reply
+    assert reply.startswith("Approved: version 2 of the spec for Quote tracker.") and " repo shows what would be made" in reply
     assert await approved_spec(idea) == (2, SMALLER)
     reply = await send(bot, f"/build {r}")
     assert "You approved this version." in reply and "approve 2" not in reply

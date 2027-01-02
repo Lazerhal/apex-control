@@ -12,8 +12,8 @@ for another draft, with a comment on what should change. That is a new idea.to_s
 type's level (L2), and the version it starts from stays among the earlier ones. It ends when he changes
 or approves the spec himself meanwhile: his own word wins.
 
-The steps after it (spec -> scaffolded repo, idea.scaffold, L3) come with the idea pipeline in
-Stage 6 of the master plan and start from idea_spec.approved(); /build says so for an approved spec.
+The step after it (spec -> scaffolded repo, idea.scaffold, L3) is in src/scaffold.py and starts from
+idea_spec.approved().
 
 While APEX is paused (/pause) no spec is drafted: the approved requests wait for /resume. While
 the GPU is held (/gpu gaming or using) they wait too, and that round stops. A request the model
@@ -28,7 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
-from src import approvals, idea_spec
+from src import approvals, idea_aside, idea_spec
 from src.config import get_settings
 from src.db.models import ApprovalRequest, Idea
 from src.events import emit
@@ -87,11 +87,21 @@ async def open_request(db: AsyncSession, idea_id: uuid.UUID) -> ApprovalRequest 
 async def request_spec(db: AsyncSession, idea: Idea, *, requested_by: str,
                        automatic: bool = True) -> ApprovalRequest:
     """Files the idea's spec request (idea.to_spec), unless it has a spec, or a request for one
-    waits or is under way. idea must be locked, so two /build at once file one request."""
-    if idea.status in NO_NEW_SPEC:
-        detail = ("its spec is ready: /build " + ref(idea.id) + " shows it"
-                  if idea.status in WITH_SPEC else f"it is {idea.status}")
-        raise BuildRefused(409, f"No spec request for {ref(idea.id)}: {detail}")
+    waits or is under way. Hunter's own request (automatic) takes an idea out of the backlog. idea must
+    be locked, so two /build at once file one request."""
+    resumes = automatic and idea.status == idea_aside.BACKLOG and idea_aside.before(idea) not in WITH_SPEC
+    if resumes:
+        # At L1 it is only a suggestion: APEX drafts nothing, so the idea stays where he put it. Held, in
+        # create()'s order, so that the level can't drop between here and the filing
+        await approvals.control_state(db, share=True)
+        if (await approvals.type_level(db, KIND, share=True)).level != "L1":
+            idea_aside.bring_back(idea)
+    elif idea.status in NO_NEW_SPEC | idea_aside.ASIDE:
+        name = ref(idea.id)
+        detail = (f"its spec is ready: /build {name} shows it" if idea.status in WITH_SPEC
+                  else f"it is {idea.status}" + (f". /build {name} resume picks it up again"
+                                                 if idea.status in idea_aside.ASIDE else ""))
+        raise BuildRefused(409, f"No spec request for {name}: {detail}")
     return await _file(
         db, idea, title=f"Draft a build spec for the idea: {idea.title}",
         description=("APEX asks the local model on this PC (never an outside one) for a short "
@@ -113,7 +123,7 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *, 
     now, name = idea_spec.current(idea), ref(idea.id)
     if idea.status not in WITH_SPEC or now is None:
         raise BuildRefused(409, f"No new draft for {name}: " + (
-            f"the idea is {idea.status}" if idea.status in NO_NEW_SPEC
+            f"the idea is {idea.status}" if idea.status in NO_NEW_SPEC | idea_aside.ASIDE
             else f"it has no spec yet. /build {name} asks for one"))
     if base is not None:
         try:
@@ -144,26 +154,43 @@ async def request_redraft(db: AsyncSession, idea: Idea, comment: str | None, *, 
 
 async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
     """Hunter changed or approved the spec himself: a draft he had asked for before that isn't wanted
-    any more. idea must be locked. Commits."""
+    any more, and a repo from another version can't be made any more. idea must be locked. Commits."""
+    from src.scaffold import KIND as SCAFFOLD  # scaffold imports this module
+    now = idea_spec.current(idea)
+    # An approved one is left to its job, which may be at it just now, and ends it with a message
+    other = (ApprovalRequest.type == SCAFFOLD) & ApprovalRequest.status.in_(tuple(rules.OPEN)) & (
+        ApprovalRequest.proposed_action["spec"].astext != str(now.number if now else None))
+    await end_requests(db, idea, "Not needed any more: the spec was changed or approved since",
+                       ((ApprovalRequest.type == KIND)
+                        & ApprovalRequest.proposed_action["base"].astext.is_not(None)) | other)
+
+
+async def end_requests(db: AsyncSession, idea: Idea, note: str, *which, held: bool = False) -> None:
+    """Ends the idea's requests among these that wait for Hunter, or are approved and not done. idea must
+    be locked. Commits. held: for one that was held then, of an idea that was set aside. idea mustn't be
+    locked: the request is waited for, and then the idea, in the order the jobs take them."""
     # One that is held just now is left: the job that ends it waits for the idea. Should another hold
     # it, the spec's view leaves it out (gone), and the next request or step of his ends it
     asked = (await db.execute(
         select(ApprovalRequest)
-        .where(ApprovalRequest.type == KIND,
+        .where(*which,
                ApprovalRequest.proposed_action["idea_id"].astext == str(idea.id),
-               ApprovalRequest.proposed_action["base"].astext.is_not(None),
                ApprovalRequest.status.in_(tuple(rules.OPEN))
                | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
                   & (ApprovalRequest.level != "L1")))  # an approved L1 is only marked as seen
-        .with_for_update(skip_locked=True))).scalars().all()
+        .order_by(ApprovalRequest.number).with_for_update(skip_locked=not held))).scalars().all()
+    if held and asked and await db.scalar(
+            select(Idea.status).where(Idea.id == idea.id).with_for_update()) not in idea_aside.ASIDE:
+        asked = []  # he picked it up again meanwhile
     for req in asked:
-        req.response_note = req.response_note or "Not needed any more: the spec was changed or approved since"
+        req.response_note = req.response_note or note
     cancelled = [req for req in asked if req.status in rules.OPEN]
     for req in cancelled:
         _cancel(req)
     for req in asked:
         if req not in cancelled:
-            await approvals.record_outcome(db, req, "failed", "idea-specs", counts=False)
+            await approvals.record_outcome(db, req, "failed", "idea-specs" if req.type == KIND else
+                                           "idea-scaffolds", counts=False)
     await db.commit()
     for req in cancelled:
         await approvals.approval_event("approval.cancelled", req, REQUESTED_BY, to="cancelled")
@@ -253,7 +280,7 @@ def gone(idea: Idea | None, action: dict) -> str | None:
     if idea is None or idea.deleted_at is not None:
         return "the idea was deleted"
     if "base" not in action:
-        return f"the idea is {idea.status} now" if idea.status in NO_NEW_SPEC else None
+        return f"the idea is {idea.status} now" if idea.status in NO_NEW_SPEC | idea_aside.ASIDE else None
     now = idea_spec.current(idea)
     if idea.status not in WITH_SPEC or now is None:
         return f"the idea is {idea.status} now"

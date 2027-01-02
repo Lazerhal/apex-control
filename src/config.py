@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     # Claude or Grok. Where they go, and about how many tokens one may be
     scribe_packs_dir: str = "~/.local/state/apex/packs"
     scribe_pack_tokens: int = Field(80_000, ge=PACK_TOKENS_LEAST, le=PACK_TOKENS_MOST)
+    # A new project's repo from an idea's approved spec (src/scaffold.py): the folder it goes in, and
+    # the checkout of apex-project-templates its starter files come from
+    scaffold_dir: str = "~/repos"
+    scaffold_templates_dir: str = "~/repos/apex-project-templates"
     # The Node that runs Repomix (22 or newer): the one on PATH, or else nvm's newest
     scribe_node_bin: str = "node"
     # The overnight batch (src/night_batch.py): local reviews of open PRs and drafts of missing
