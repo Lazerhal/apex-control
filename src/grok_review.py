@@ -980,7 +980,7 @@ async def one_session():
     """Not the app's sessions: those print their SQL on stdout when DEBUG is on, between the
     review, and keep a connection open that nothing would close here."""
     url = get_settings().database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    engine = create_async_engine(url, poolclass=NullPool)
+    engine = create_async_engine(url, hide_parameters=True, poolclass=NullPool)
     try:
         async with AsyncSession(engine) as session:
             yield session

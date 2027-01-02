@@ -9,12 +9,15 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from src.db.models import Idea
 from src.forge_worker import worker as worker_module
 from src.forge_worker.settings import WorkerSettings
 from src.forge_worker.worker import LOCK_KEY, Worker
@@ -1284,6 +1287,21 @@ async def test_unexpected_error_still_ends_the_job(client, apx, worker, db, monk
     await new_cr(client)
     await worker.run_once()
     await failed_with(db, "RuntimeError: boom")
+
+
+async def test_a_database_error_leaves_what_was_saved_out_of_the_reason_and_the_log(
+        client, apx, worker, db, monkeypatch, caplog):
+    said = "My own words"  # not in the statement's line, which a traceback shows
+
+    async def refused(*args, **kwargs):
+        async with worker.engine.begin() as connection:
+            await connection.execute(insert(Idea).values(id=uuid.uuid4(), raw_description=said))
+    monkeypatch.setattr(worker, "log_model_run", refused)
+    await new_cr(client)
+    await worker.run_once()
+    row = await failed_with(db, "NotNullViolationError", 'null value in column "title"')
+    assert said not in row["error"]
+    assert "NotNullViolationError" in caplog.text and said not in caplog.text
 
 
 async def test_a_failed_request_queued_again_starts_from_scratch(client, apx, worker, fakes,
