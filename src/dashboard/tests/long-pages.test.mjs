@@ -143,6 +143,20 @@ describe('the Machine page', () => {
     assert.deepEqual(page.scrolled, ['alerts', 'alerts']);
   });
 
+  test('so it does after a press on a link at the top', async () => {
+    const page = await show({});
+    const link = name => one(one(page.tree, n => n.type === 'nav'), n => n.type === 'a' && words(n) === name);
+    link('Alerts').props.onClick();
+    page.grow();
+    assert.deepEqual(page.scrolled, ['alerts', 'alerts']);
+    link('Mode').props.onClick();
+    page.grow();
+    assert.deepEqual(page.scrolled.slice(2), ['mode', 'mode']);
+    page.move('wheel');
+    page.grow();
+    assert.equal(page.scrolled.length, 4);
+  });
+
   test('says at the top what waits for him, and nothing when nothing does', async () => {
     assert.deepEqual(waiting((await show({})).tree), []);
     const { tree } = await show({

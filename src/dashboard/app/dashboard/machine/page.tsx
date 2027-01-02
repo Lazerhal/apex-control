@@ -930,23 +930,31 @@ export default function MachinePage() {
     return () => clearInterval(timer);
   }, [hours, load]);
 
-  // An address that names a part, opened or loaded again: the part is there only now. The parts over it
-  // still load and grow, so the page stays with it until he moves himself, or for a few seconds
-  const ready = data !== null;
-  useEffect(() => {
-    const part = ready && window.location.hash ? document.getElementById(window.location.hash.slice(1)) : null;
+  // Goes to a part and stays with it while the parts over it still load and grow: until he moves
+  // himself, or for a few seconds
+  const staying = useRef<(() => void) | null>(null);
+  const stayWith = useCallback((id: string) => {
+    staying.current?.();
+    const part = document.getElementById(id);
     if (!part?.parentElement) return;
     const grown = new ResizeObserver(() => part.scrollIntoView());
     const stop = () => {
       grown.disconnect();
       clearTimeout(timer);
       MOVES.forEach(move => window.removeEventListener(move, stop));
+      staying.current = null;
     };
     const timer = setTimeout(stop, STAY_MS);
     MOVES.forEach(move => window.addEventListener(move, stop, { passive: true }));
     grown.observe(part.parentElement); // tells the size it has now, too
-    return stop;
-  }, [ready]);
+    staying.current = stop;
+  }, []);
+  useEffect(() => () => staying.current?.(), []);
+  // An address that names a part, opened or loaded again: the part is there only now
+  const ready = data !== null;
+  useEffect(() => {
+    if (ready && window.location.hash) stayWith(window.location.hash.slice(1));
+  }, [ready, stayWith]);
 
   const header = (
     <div style={{ marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
@@ -1014,13 +1022,13 @@ export default function MachinePage() {
       {waiting.some(([line]) => line) && (
         <div role="status" style={{ marginBottom: '20px', padding: '12px 14px', borderRadius: '10px', border: '1px solid #F59E0B60', background: '#F59E0B15', fontSize: '13px' }}>
           {waiting.map(([line, href, where]) => line && (
-            <div key={where} style={{ padding: '2px 0' }}>{line} <Link href={href} style={{ color: 'var(--accent)', whiteSpace: 'nowrap' }}>{where}</Link></div>
+            <div key={where} style={{ padding: '2px 0' }}>{line} <Link href={href} onClick={() => { if (href.startsWith('#')) stayWith(href.slice(1)); }} style={{ color: 'var(--accent)', whiteSpace: 'nowrap' }}>{where}</Link></div>
           ))}
         </div>
       )}
 
       <nav aria-label="On this page" style={{ display: 'flex', gap: '0 16px', flexWrap: 'wrap', marginBottom: '20px', fontSize: '13px' }}>
-        {PARTS.map(([id, title]) => <Link key={id} href={`#${id}`} style={{ color: 'var(--accent)', padding: '6px 0' }}>{title}</Link>)}
+        {PARTS.map(([id, title]) => <Link key={id} href={`#${id}`} onClick={() => stayWith(id)} style={{ color: 'var(--accent)', padding: '6px 0' }}>{title}</Link>)}
       </nav>
 
       <Section id="now" title="Now" note="The newest reading of each sensor. Austin sends an alert when one stays over its limit."

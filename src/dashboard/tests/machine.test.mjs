@@ -523,6 +523,8 @@ describe('what is easy to miss', () => {
   test('an alert that has been open for long stays in the list', () => {
     const [old, recent] = [{ id: 'old' }, { id: 'recent' }];
     assert.deepEqual(m.withOpen([recent], [recent, old]), [recent, old]);
+    // As it is now, also when the list could not be loaded again
+    assert.deepEqual(m.withOpen([{ id: 'old', peak: 88 }, recent], [{ id: 'old', peak: 93 }]), [{ id: 'old', peak: 93 }, recent]);
   });
   test('a narrow chart has fewer times under it', () => {
     assert.deepEqual([296, 400, 640].map(m.timeSteps), [2, 3, 4]);

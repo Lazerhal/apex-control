@@ -488,10 +488,12 @@ export function alertState(alert: MachineAlert): string {
   return alert.ended_why === 'stale' ? 'ended: no readings' : 'ended: back under';
 }
 
-// The newest alerts with every open one: one that has been open for long may be older than the newest 50
+// The newest alerts with every open one, as it is now: one that has been open for long may be older than
+// the newest 50, and the newest may be from an older load than the open ones
 export function withOpen(newest: MachineAlert[], open: MachineAlert[]): MachineAlert[] {
   const there = new Set(newest.map(a => a.id));
-  return [...newest, ...open.filter(a => !there.has(a.id))];
+  const now = new Map(open.map(a => [a.id, a]));
+  return [...newest.map(a => now.get(a.id) ?? a), ...open.filter(a => !there.has(a.id))];
 }
 
 // How many of a sorted list show before Show all: never fewer than are open
