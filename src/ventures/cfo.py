@@ -1,10 +1,10 @@
 """The CFO role: money in and out, from Ledger. The figures are the Costs page's own."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models import IncomeSource
+from src.db.models import IncomeRecord, IncomeSource
 from src.ventures.base import Line, Role
 
 DAYS = 30
@@ -22,6 +22,8 @@ async def view(db: AsyncSession) -> list[Line]:
     from src.ledger.sync import accounts as income_accounts
     from src.ledger.totals import whole_accounts
     now = datetime.now(timezone.utc)
+    # Before the income itself: a sync that commits in between must not make an older sum look whole
+    whole = await whole_accounts(db, now)
     register = await load_register(db, now, DAYS)
     cost = sum(p.total_usd for p in register.projects) + register.shared_usd
     unknown = register.unknown_total
@@ -31,8 +33,11 @@ async def view(db: AsyncSession) -> list[Line]:
         select(IncomeSource.source, IncomeSource.account).where(IncomeSource.last_ok_at.is_not(None)))}
     if read:
         income = sum(p.income_net_usd for p in register.projects)
-        # Those a key is set for, or with none of them left, those there were
-        behind = ({(a.source, a.account) for a in income_accounts()} or read) - await whole_accounts(db, now)
+        # Those a key is set for and those in the sum; with none of either, those there were
+        recent = {tuple(row) for row in await db.execute(
+            select(IncomeRecord.source, IncomeRecord.account).distinct()
+            .where(IncomeRecord.occurred_at >= now - timedelta(days=DAYS)))}
+        behind = ({(a.source, a.account) for a in income_accounts()} | recent or read) - whole
         lines.append(Line(text=f"Income of the projects: {usd(income)} net in the last {DAYS} days"
                                + (", as far as it was read: some of it may be missing" if behind else "") + ".",
                           page=PAGE))
