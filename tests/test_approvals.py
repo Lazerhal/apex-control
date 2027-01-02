@@ -49,6 +49,7 @@ def told(monkeypatch):
 
     async def tell(text):
         messages.append(text)
+        return True
     monkeypatch.setattr(approvals, "tell_owner", tell)
     return messages
 

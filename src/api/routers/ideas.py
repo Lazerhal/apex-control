@@ -59,9 +59,13 @@ async def build_idea(idea_id: uuid.UUID, request: Request,
         # Only Hunter's own request (the dashboard, or Austin with its own key) may be approved
         # at once once the type is L4; anyone else's waits for his OK whatever its level
         automatic, who = False, str(user.get("sub") or "unknown")[:100]
+    before = idea.status
     try:
         req = await idea_build.request_spec(db, idea, requested_by=who, automatic=automatic)
     except (idea_build.BuildRefused, approvals.Refused) as e:
         raise HTTPException(status_code=e.status, detail=e.detail) from None
+    if idea.status != before:  # out of the backlog
+        await emit("idea.moved", "api", module="core", actor=who[:50],
+                   payload={"idea_id": str(idea_id), "from": before, "to": idea.status})
     return IdeaBuildFiled(key=approval_rules.key(req.number), level=req.level, status=req.status,
                           idea_ref=idea_build.ref(idea_id))

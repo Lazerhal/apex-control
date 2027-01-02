@@ -316,6 +316,7 @@ class Box:
     def env(self, **extra) -> dict:
         return {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                 "APEX_BACKUP_ALLOW_USER": "1", "APEX_BACKUP_SETTINGS": str(self.tmp / "none.env"),
+                "BACKUP_DAY": DAY,  # the day these tests started on, also when they run past midnight
                 "BACKUP_FOLDER": str(self.backups), "COOLIFY_DATA": str(self.coolify),
                 "RCLONE_CONFIG": str(self.conf), "STATE_DIR": str(self.state_dir),
                 "MAX_FILE_MB": "1", "FAKE_STATE": str(self.fake_state), "FAKE_LOG": str(self.log),

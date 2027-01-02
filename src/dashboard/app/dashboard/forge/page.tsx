@@ -204,11 +204,11 @@ export default function ForgePage() {
                 background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px',
                 padding: '12px 16px', opacity: cr.hidden_at ? 0.6 : 1, borderLeft: `3px solid ${color}`,
               }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
                   <button
                     onClick={() => setOpen(expanded ? null : cr.id)}
                     aria-expanded={expanded}
-                    style={{ flex: 1, minWidth: 0, background: 'none', border: 'none', padding: 0, textAlign: 'left', cursor: 'pointer', color: 'inherit' }}
+                    style={{ flex: '1 1 240px', minWidth: 0, background: 'none', border: 'none', padding: 0, textAlign: 'left', cursor: 'pointer', color: 'inherit' }}
                   >
                     <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', marginBottom: '4px' }}>
                       <span style={{ fontSize: '12px', fontFamily: 'var(--mono)', color: 'var(--text-secondary)', flexShrink: 0 }}>{cr.key}</span>
@@ -249,7 +249,7 @@ export default function ForgePage() {
                 {expanded && (
                   <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border)', fontSize: '13px' }}>
                     <p style={{ margin: '0 0 10px', whiteSpace: 'pre-wrap', color: 'var(--text-secondary)', lineHeight: 1.5 }}>{cr.text}</p>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '4px 14px', fontSize: '12px', fontFamily: 'var(--mono)' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'max-content minmax(0, 1fr)', gap: '4px 14px', fontSize: '12px', fontFamily: 'var(--mono)' }}>
                       <span style={{ color: 'var(--text-muted)' }}>project</span><span>{cr.project_key}</span>
                       <span style={{ color: 'var(--text-muted)' }}>requested by</span><span>{cr.requested_by}</span>
                       {cr.branch && <><span style={{ color: 'var(--text-muted)' }}>branch</span><span>{cr.branch}</span></>}
