@@ -5,7 +5,7 @@ import NexusView from '@/components/nexus-view';
 import NexusWall, { WALL_EDGE } from '@/components/nexus-wall';
 import { apiFetch } from '@/lib/api';
 import {
-  drawing, headline, linkWords, LOAD_MS, onlyThis, projectColor, STATES, startLive, WAITING_COLOR, type NexusMap, type NexusTrip,
+  drawing, headline, linkWords, LOAD_MS, onlyThis, projectColor, STATES, startLive, WAITING_COLOR, wholeScreen, type NexusMap, type NexusTrip,
 } from '@/lib/nexus';
 import { ago } from '@/lib/reports';
 
@@ -112,6 +112,7 @@ export default function MapPage() {
   const [fullNow, setFullNow] = useState<boolean | null>(null);
   const toggle = useRef<HTMLButtonElement>(null); // the button that opens or leaves the full screen
   const wasFull = useRef(false);
+  const covering = useRef(false); // the map covers the page now
   const cover = useRef<HTMLElement>(null);
   const lessMotion = useSyncExternalStore(watchMotion, () => window.matchMedia(LESS_MOTION).matches, () => true);
   const wide = useSyncExternalStore(watchWide, () => window.matchMedia(WIDE).matches, () => false);
@@ -157,7 +158,7 @@ export default function MapPage() {
   // can't or won't (an iPhone, a bookmark), it still fills the window
   const openFull = () => {
     setFullNow(true);
-    document.documentElement.requestFullscreen?.().catch(() => {});
+    void wholeScreen(document, () => covering.current);
   };
   useEffect(() => {
     if (!covers || !cover.current) {
@@ -167,6 +168,7 @@ export default function MapPage() {
       return;
     }
     wasFull.current = true;
+    covering.current = true;
     const changed = () => { if (!document.fullscreenElement) setFullNow(false); };
     // In the Go to list, Escape closes the list
     const pressed = (e: KeyboardEvent) => { if (e.key === 'Escape' && !(e.target instanceof HTMLSelectElement)) setFullNow(false); };
@@ -177,6 +179,7 @@ export default function MapPage() {
     const giveBack = onlyThis(cover.current);
     toggle.current?.focus({ preventScroll: true });
     return () => {
+      covering.current = false;
       document.removeEventListener('fullscreenchange', changed);
       document.removeEventListener('keydown', pressed);
       document.body.style.overflow = before;
