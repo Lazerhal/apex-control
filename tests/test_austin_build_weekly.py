@@ -140,7 +140,7 @@ def sessions():
 
 async def test_build_lists_ideas_and_files_a_spec_request(bot, idea, client, db, told):
     assert (await send(bot, "/build")).startswith(
-        f"Ideas (1), newest first:\n{ref(idea['id'])} [new] Quote tracker")
+        f"New, and yours to decide (1):\n{ref(idea['id'])} Quote tracker\n/build <ref> asks for a spec")
     reply = await send(bot, f"/build {ref(idea['id'])}")
     assert reply.startswith("A-") and " filed (L2): draft a build spec for Quote tracker" in reply
     key = reply.split()[0]

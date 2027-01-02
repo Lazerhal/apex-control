@@ -106,3 +106,9 @@ jobs:
           cache-dependency-path: src/dashboard/package-lock.json
       - run: npm ci
       - run: npm test
+      # The same build apex-deploy runs on the PC, so a page that doesn't build fails here first.
+      # It needs no settings or secrets, and with telemetry off it fetches nothing.
+      - name: Build, as apex-deploy does
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"

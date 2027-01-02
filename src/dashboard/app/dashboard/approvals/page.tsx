@@ -20,6 +20,7 @@ import {
   countApprovals,
   decidedBy,
   decisionError,
+  approveBody,
   decisionPath,
   filterApprovals,
   secondsLeft,
@@ -349,7 +350,7 @@ export default function ApprovalsPage() {
                   ) : (
                     <>
                       {req.status === 'pending' && (
-                        <button disabled={isBusy} onClick={() => decide(req, 'approve')}
+                        <button disabled={isBusy} onClick={() => decide(req, 'approve', approveBody(req))}
                           style={{ ...goodButton, cursor: isBusy ? 'wait' : 'pointer' }}>
                           {approveLabel(req.level)}
                         </button>
@@ -369,7 +370,7 @@ export default function ApprovalsPage() {
                     <pre style={{ margin: '0 0 10px', padding: '10px', borderRadius: '7px', background: 'var(--bg-base)', fontSize: '12px', whiteSpace: 'pre-wrap', overflowX: 'auto' }}>
                       {actionText(req.proposed_action)}
                     </pre>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '4px 14px', fontSize: '12px', fontFamily: 'var(--mono)' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'max-content minmax(0, 1fr)', gap: '4px 14px', fontSize: '12px', fontFamily: 'var(--mono)' }}>
                       <span style={{ color: 'var(--text-muted)' }}>level</span><span>{levelLabel(req.level)}{req.level === 'L1' ? ' (you act on it; APEX does not)' : ''}</span>
                       {req.undo && <><span style={{ color: 'var(--text-muted)' }}>undo</span><span style={{ whiteSpace: 'pre-wrap' }}>{req.undo}</span></>}
                       {req.outcome && <><span style={{ color: 'var(--text-muted)' }}>outcome</span><span>{req.outcome}</span></>}
@@ -394,7 +395,7 @@ export default function ApprovalsPage() {
             From the master plan. A failure or a correction drops a type back one level; after a clean record
             Austin offers to move it up, which only you can do (/promote in Telegram).
           </p>
-          <div style={{ border: '1px solid var(--border)', borderRadius: '10px', overflow: 'hidden' }}>
+          <div style={{ border: '1px solid var(--border)', borderRadius: '10px', overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
               <thead>
                 <tr style={{ background: 'var(--bg-surface)', color: 'var(--text-muted)', textAlign: 'left' }}>

@@ -159,6 +159,49 @@ export function powerFiledNote(power: PowerAction, filed: ModeFiled): string {
   return `Asked to ${power.what}: ${filed.key} waits for your OK and then your confirm code, on the Approvals page or with /approve ${filed.key} in Austin. APEX then sends it to the Windows agent at a once-a-minute round, after any older approved request. If APEX hasn't sent it 5 minutes after the confirm, it drops it. Windows gives its notice before it goes.`;
 }
 
+// GET /api/machine/fans (src/machine/fan_check.py): how each Fan Control profile does, and the
+// changes APEX suggests to its curves. The texts are the ones Austin sends
+export type FanHeat = {
+  part: string; label: string; target_c: number; limit_c: number;
+  idle_c: number | null; idle_minutes: number; load_c: number | null; load_minutes: number; hot_minutes: number;
+};
+export type FanProfile = { name: string; label: string; verdict: string; summary: string; since: string | null; heat: FanHeat[] };
+export type FanAdvice = {
+  id: string; profile: string; label: string; state: string; state_words: string; at: string; closed_at: string | null;
+  why: string[]; changes: string[]; after: string | null; checking: boolean;
+};
+export type FanOverview = {
+  enabled: boolean; looked_at: string | null; problem: string | null;
+  active: { profile: string | null; label: string | null; at: string } | null;
+  profiles: FanProfile[]; advice: FanAdvice[];
+};
+
+// One part's temperatures in a profile: "CPU 71°C under load, 42°C idle (wanted 83°C or less)"
+export function fanHeatLine(h: FanHeat): string {
+  const load = h.load_c === null ? 'heavy load not seen yet' : `${fmtValue(h.load_c, '°C')} under load`;
+  const idle = h.idle_c === null ? '' : `, ${fmtValue(h.idle_c, '°C')} idle`;
+  return `${h.label}: ${load}${idle} (wanted ${h.target_c}°C or less)`;
+}
+
+// Whether that temperature is over what the profile should keep
+export function fanHeatOver(h: FanHeat): boolean {
+  return h.load_c !== null && h.load_c > h.target_c;
+}
+
+// How a change he made turned out, or that it is still being measured; '' for one he didn't make
+export function fanResult(a: FanAdvice): string {
+  if (a.after) return `${a.after}.`;
+  return a.checking ? 'Checking: the result comes once the PC has been under load again.' : '';
+}
+
+export const FAN_VERDICT: Record<string, { label: string; color: string }> = {
+  change: { label: 'Change to make', color: 'var(--warning)' },
+  good: { label: 'Looks good', color: 'var(--success)' },
+  watching: { label: 'Still watching', color: 'var(--text-muted)' },
+  skipped: { label: 'Skipped', color: 'var(--text-muted)' },
+  unsaved: { label: 'Not saved yet', color: 'var(--warning)' },
+};
+
 // The time spans the history charts offer. The API takes 1 hour to 180 days (store.HOURLY_DAYS)
 export const RANGES: { hours: number; label: string }[] = [
   { hours: 1, label: '1 hour' },
@@ -257,6 +300,7 @@ export function describeSensor(sensor: string): { group: SensorGroup; label: str
   // The never-sleep guard: each power plan's timers on wall power (sleep_timers.py on Windows)
   m = sensor.match(/^power\.plan\.(.+)\.(sleep|hibernate)_ac_min$/);
   if (m) return { group: 'sleep', label: `${words(m[1])}: ${m[2] === 'sleep' ? 'sleep' : 'hibernate'} after` };
+  if (sensor === 'fan_control.running') return { group: 'fans', label: 'Fan Control running (1 = yes)' };
   if (sensor === 'power.guard.unseen') return { group: 'sleep', label: "Timers the guard can't see" };
   return { group: 'other', label: sensor };
 }
@@ -290,6 +334,12 @@ function shownAsDetail(sensor: string, names: Set<string>): boolean {
   return Boolean(m && names.has(`${m[1]}.used_pct`));
 }
 
+// A reading the standing watch works out (src/machine/fan_watch.py), 0 while all is well: it is
+// there for its alert, and says nothing as a figure among the others
+export function isWatch(sensor: string): boolean {
+  return sensor.startsWith('watch.');
+}
+
 // The line under a percentage on the Now cards: "13.0 GB of 16.0 GB", "580 GB free"
 export function detailOf(sensor: string, readings: MachineReading[]): string | null {
   const value = (name: string) => readings.find(r => r.sensor === name);
@@ -316,7 +366,7 @@ export function groupReadings(readings: MachineReading[]): { group: SensorGroup;
   const by = new Map<SensorGroup, MachineReading[]>();
   const names = new Set(readings.map(r => r.sensor));
   for (const r of readings) {
-    if (shownAsDetail(r.sensor, names)) continue;
+    if (isWatch(r.sensor) || shownAsDetail(r.sensor, names)) continue;
     const { group } = describeSensor(r.sensor);
     by.set(group, [...(by.get(group) ?? []), r]);
   }
@@ -333,10 +383,17 @@ export function isSleepTimer(sensor: string): boolean {
   return /^power\.plan\..+\.(sleep|hibernate)_ac_min$/.test(sensor);
 }
 
-// A reading's value on the page: a sleep timer at 0 is "Never", anything else as fmtValue writes it
+// A reading's value on the page: a sleep timer at 0 is "Never", and what the watch only marks as so
+// or not is a yes or no. Anything else as fmtValue writes it
 export function fmtReading(sensor: string, value: number | null | undefined, unit: string): string {
   if (value === 0 && isSleepTimer(sensor)) return 'Never';
+  if (typeof value === 'number' && /^watch\..+\.(closed|wrong)$/.test(sensor)) return value ? 'yes' : 'no';
   return fmtValue(value, unit);
+}
+
+// An alert's limit, or a rule's: the watch's 0 stands for all is well, and is no limit to show
+export function fmtLimit(sensor: string, limit: number, unit: string): string {
+  return isWatch(sensor) ? '—' : fmtReading(sensor, limit, unit);
 }
 
 // A value as Austin's alerts write it (fmt in src/machine/alerts.py): 61.5°C, 97%, 980 rpm
@@ -360,16 +417,20 @@ export function ruleFor(sensor: string, rules: MachineRule[]): MachineRule | nul
   return rules.find(rule => rulePattern(rule).test(sensor)) ?? null;
 }
 
+// PART_WORDS in alerts.py
+const RULE_PARTS: Record<string, string> = { cpu: 'CPU', gpu: 'GPU', gpu_fan: 'GPU fan', covert_sleep: 'covert' };
+
 // A rule's name for one sensor: "GPU 0 temperature", "Disk mnt f" (Rule.name_of in alerts.py)
 export function ruleName(rule: Pick<MachineRule, 'sensors' | 'label'>, sensor: string): string {
   const found = sensor.match(rulePattern(rule));
-  const part = found && found.length > 1 ? found[1] : '';
+  const found1 = found && found.length > 1 ? found[1] : '';
+  const part = own(RULE_PARTS, found1) ? RULE_PARTS[found1] : found1;
   return rule.label.includes('{}') ? rule.label.replace('{}', part.replace(/_/g, ' ')) : rule.label;
 }
 
 // A rule's name for all it watches: "GPU temperature", "Disk"
 export function ruleTitle(rule: Pick<MachineRule, 'label'>): string {
-  return rule.label.replace(/\s*\{\}/g, '').trim();
+  return rule.label.replace(/:?\s*\{\}/g, '').trim();
 }
 
 export type Level = 'over' | 'near' | 'ok';

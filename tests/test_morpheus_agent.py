@@ -473,7 +473,7 @@ def test_memory_is_not_read_off_windows():
 
 def test_a_round_sends_windows_memory_and_lhm_s_readings_each_on_their_own(cfg):
     agent = Agent(cfg, apex=FakeApex(), read_tree=lambda: NEW_TREE, read_ups=lambda: None,
-                  read_memory=lambda: 52.4)
+                  read_memory=lambda: 52.4, running=lambda: None)
     found, problems = agent.readings()
     assert dict(found)["host.mem.used_pct"] == 52.4 and "cpu.temp_c" in dict(found)
     assert problems == []

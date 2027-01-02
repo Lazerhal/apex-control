@@ -160,7 +160,7 @@ function FeedsPart({ item, ingestOn }: { item: IntegrationProject; ingestOn: boo
   return (
     <div style={{ flex: '1 1 100%', minWidth: 0 }}>
       <div style={label}>Hosting, data and income</div>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '10px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(280px, 100%), 1fr))', gap: '10px' }}>
         {feeds.map(f => <Feed key={`${f.source}:${f.target}`} feed={f} ingestOn={ingestOn} />)}
       </div>
     </div>

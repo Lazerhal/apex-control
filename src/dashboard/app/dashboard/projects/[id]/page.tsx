@@ -223,7 +223,7 @@ export default function ProjectDetailPage() {
                 <span style={{ fontSize: '11px', padding: '2px 7px', borderRadius: '4px', background: `${PRIORITY_COLORS[task.priority]}20`, color: PRIORITY_COLORS[task.priority], fontWeight: '600', whiteSpace: 'nowrap', marginTop: '2px' }}>
                   {task.priority}
                 </span>
-                <div style={{ flex: 1 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: '13px', fontWeight: '500', marginBottom: task.description ? '4px' : 0 }}>{task.title}</div>
                   {task.description && <div style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: '1.5' }}>{task.description}</div>}
                 </div>

@@ -16,7 +16,7 @@ from telegram.ext import (
     ContextTypes, filters
 )
 from src import approval_rules, log_safety
-from src.telegram_bot import intake, plain, sending
+from src.telegram_bot import intake, plain, sending, ventures
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 from src.grok_rules import MAX_DECIDED, LessonRefProblem, lesson_ids
@@ -71,7 +71,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/missing <KEY> — what the project's documents still lack\n"
         "/idea <your idea> — log an idea; I ask about what it leaves out\n"
         "/idea <ref> — what is known of an idea; /idea <ref> ask goes on with the questions\n"
-        "/build — the ideas; /build <ref> drafts a build spec for one (you approve it first)\n"
+        "/build — where each idea stands; /build <ref> goes on with one, from a spec to its first build\n"
         "/recommend [KEY] — open findings; /recommend <ref> <status> marks one\n"
         "/weekly review — the last weekly review Oracle wrote\n"
         "/weekly [days] — what happened in the last 7 days\n"
@@ -88,6 +88,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/approve <A-n> [note] — approve a request\n"
         "/reject <A-n> [reason] — reject a request\n"
         "/confirm <A-n> <code> — finish approving an L3 request (within 60 seconds)\n"
+        "/ventures — drafts of posts and emails for your OK; /ventures <A-n> gives you one to copy\n"
         "/promote <type> — move an action type up a level after a clean record\n"
         "/pause [reason] — no new builds, no overnight batch, nothing approved automatically\n"
         "/resume — go on after /pause\n"
@@ -97,6 +98,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/gpu clear — let GPU work go on\n"
         "/mode — the machine modes and the last one switched to\n"
         "/mode normal|quiet|covert|high [reason] — switch the PC's mode (you approve it)\n"
+        "/fans — how each fan profile does, and what to change in it\n"
+        "/fans done|skip <mode> — you made the change, or won't\n"
         "/shutdown [reason] — shut the PC down (you approve, then confirm a code)\n"
         "/reboot [reason] — restart the PC (you approve, then confirm a code)\n"
         "/ups — the UPS, a power outage and the last power events\n"
@@ -105,6 +108,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/scout live <question> — Grok, with live web and X search\n"
+        "/scout growth <KEY> — where a live project's audience is\n"
+        "/scout competitors <KEY> — what its competitors offer, ask and changed\n"
         "/today — today's and tomorrow's calendar events\n"
         "/inbox — the 10 newest emails (read-only)\n"
         "/brief — the morning brief now\n"
@@ -402,16 +407,16 @@ async def new_idea(title: str, description: str) -> str:
 
 async def known_idea(update: Update, text: str) -> str | None:
     """The reply to /idea <ref> ..., or None when the text is a new idea. A first word such as
-    "facade" reads as a ref too: it is one only if an idea has it, the next word goes with a ref, and
-    there is no bar, which makes it a title.
-    With a digit in it, it is no word: then a slip is said to be one, and never logged as an idea."""
+    "facade" reads as a ref too: it is one only if an idea has it and there is no bar, which makes it a
+    title. Few ideas have a ref with letters only, so one that fits is rather that idea than chance: then
+    a slip in the next word is said to be one, and never logged as an idea."""
     global asked_about_idea
     words = text.split(maxsplit=2)
     if not words or not intake.REF.fullmatch(words[0].lower()):
         return None
     action = words[1].lower().rstrip(":,") if len(words) > 1 else None
     is_word = not any(map(str.isdigit, words[0]))
-    if is_word and ("|" in text or action not in (None, intake.ASK, intake.STOP, *intake.WORDS)):
+    if is_word and "|" in text:
         return None
     try:
         idea = by_ref(await api_json("GET", "/api/ideas", "fetch the ideas"), words[0], "idea")
@@ -419,12 +424,17 @@ async def known_idea(update: Update, text: str) -> str | None:
         if action is None or intake.names_an_idea(text) and not is_word:
             raise
         return None
+    except ManyHaveRef:
+        if is_word and action not in (None, intake.ASK, intake.STOP, *intake.WORDS):
+            return None  # it names no idea, so it is a word after all
+        raise
     ref, path = short_ref(idea["id"]), f"/api/ideas/{idea['id']}/intake"
     if action is None:
         return intake.idea_text(idea, ref)
     if action not in (intake.ASK, intake.STOP, *intake.WORDS):
+        new = " If that was a new idea, send it with a title: /idea <title> | <description>" if is_word else ""
         return (f"{words[0]} is the idea {one_line(idea['title'])}, and I don't know "
-                f"\"{one_line(action, 40)}\". Nothing was changed.\n\n{intake.USAGE}")
+                f"\"{one_line(action, 40)}\". Nothing was changed.{new}\n\n{intake.USAGE}")
     if (action in intake.WORDS) != (len(words) == 3):
         return intake.USAGE
     if is_edit(update):
@@ -1030,7 +1040,9 @@ def approval_notice(req: dict) -> str:
         origin += f", project {req['project_key']}"
     lines.append(origin)
     description = (req.get("description") or "").strip()
-    if description:
+    if ventures.is_draft(req):
+        lines += ["", ventures.in_notice(req)]
+    elif description:
         if len(description) > APPROVAL_DESCRIPTION_CHARS:
             description = description[:APPROVAL_DESCRIPTION_CHARS - 1].rstrip() + "…"
         lines += ["", description]
@@ -1098,7 +1110,35 @@ async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(f"{req['key']} marked as seen: {one_line(req['title'])}. "
                                  "APEX does not act on it; it is yours to do.")
     else:
-        await message.reply_text(f"{req['key']} approved: {one_line(req['title'])}")
+        await message.reply_text(f"{req['key']} approved: {one_line(req['title'])}"
+                                 + (f"\n{ventures.approved(req)}" if ventures.is_draft(req) else ""))
+
+
+@owner_only
+async def cmd_ventures(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ventures' drafts (src/ventures): the list, one with its words to copy, or other words for it."""
+    message = update.effective_message
+    words = (message.text or "").split(None, 3)  # the new words keep their line breaks
+    replies = [ventures.USAGE]
+    try:
+        ref = approval_ref(words[1]) if len(words) > 1 else None
+        part = {"edit": "text", "subject": "subject"}.get(words[2].lower()) if len(words) == 4 else None
+        if len(words) == 1:
+            replies = [ventures.listed(await api_json("GET", "/api/ventures/drafts", "fetch the drafts"))]
+        elif ref and len(words) == 2:
+            replies = [*ventures.one(await api_json("GET", f"/api/ventures/drafts/{ref}", "fetch the draft"))]
+        elif ref and part and is_edit(update):
+            replies = [NOT_DECIDED_ON_EDIT]
+        elif ref and part:
+            draft = await api_json("PATCH", f"/api/ventures/drafts/{ref}", "change the draft", owner=True,
+                                   json={part: words[3].strip()})
+            replies = [f"{ref} has your words now and still waits. /ventures {ref} shows it · /approve {ref}"
+                       if draft["version"] > 1 else f"{ref} says that already."]
+    except ApiProblem as e:
+        replies = [str(e)]
+    for reply in replies:
+        for piece in split_message(reply):
+            await message.reply_text(piece, disable_web_page_preview=True)
 
 
 @owner_only
@@ -1328,6 +1368,66 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(str(e))
         return
     await message.reply_text(mode_filed_reply(mode.label, filed))
+
+
+FANS_USAGE = ("Usage:\n/fans — how each fan profile does, and what to change in it\n"
+              "/fans done normal|quiet|covert|high — you made its change, and I didn't notice\n"
+              "/fans skip normal|quiet|covert|high — you won't make it")
+
+
+def fans_reply(state: dict) -> str:
+    if not state["enabled"]:
+        return "The fan check is off (FAN_CHECK in APEX's .env)."
+    lines = [state["problem"]] if state.get("problem") else []
+    on = state.get("active")
+    if on:
+        lines.append(f"On now: {on['label'] or 'a profile APEX does not know'}")
+    elif state["profiles"]:
+        lines.append("I don't know which profile is on until you pick a mode once (/mode).")
+    for profile in state["profiles"]:
+        heat = [f"{h['label']} {h['load_c']:.0f}°C" for h in profile["heat"] if h["load_c"] is not None]
+        lines.append(f"\n{profile['label']}: {profile['summary']}"
+                     + (f" Under load: {', '.join(heat)}." if heat else ""))
+        for advice in state["advice"]:
+            if advice["profile"] == profile["name"] and advice["state"] == "open":
+                lines += [f"{n}. {text}" for n, text in enumerate(advice["changes"], 1)]
+    # What came of the last few, as on the Machine page
+    past = [a for a in state["advice"] if a["state"] != "open"][:3]
+    for n, advice in enumerate(past):
+        lines.append(("\nLast changes:\n" if n == 0 else "") + f"• {advice['label']}: {advice['state_words']}."
+                     + (f" {advice['after']}." if advice["after"] else
+                        " I measure it once the PC has been under load again." if advice["checking"] else ""))
+    if not state["profiles"] and not state.get("problem"):
+        lines.append("Nothing looked at yet: the first look comes within 15 minutes.")
+    return "\n".join(lines).strip()
+
+
+@owner_only
+async def cmd_fans(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from src.machine import modes
+    message = update.effective_message
+    words = (message.text or "").split()[1:]
+    if words and is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    try:
+        if not words:
+            await send_parts(message, fans_reply(await api_json("POST", "/api/machine/fans/look",
+                                                                "look at the fans", check_first="")))
+            return
+        mode = modes.find(" ".join(words[1:])) if len(words) > 1 else None
+        if words[0].lower() not in ("done", "skip") or mode is None:
+            await message.reply_text(FANS_USAGE)
+            return
+        done = words[0].lower() == "done"
+        await api_json("POST", f"/api/machine/fans/{mode.fan_config}", "note that", owner=True,
+                       check_first=" /fans shows whether it was noted.", json={"done": done})
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(
+        f"Noted. I check {mode.label} again from now on and tell you what it did." if done else
+        f"Skipped. I won't suggest that again for {mode.label} until its curves change.")
 
 
 # /shutdown and /reboot: (API action, what it does in a few words, its type)
@@ -1886,8 +1986,12 @@ class NoSuchRef(ApiProblem):
     """Nothing has the ref that was given."""
 
 
+class ManyHaveRef(ApiProblem):
+    """More than one item has the ref that was given."""
+
+
 async def api_json(method: str, path: str, what: str, owner: bool = False,
-                   check_first: str | None = None, **kwargs):
+                   check_first: str | None = None, timeout: float = 10, **kwargs):
     """The API's answer as data. `what` says in the error what did not work: "add the note".
     owner: the call passes on a message from the owner (an approval decision), so it says who
     sent it; only owner_only handlers may set it."""
@@ -1906,7 +2010,7 @@ async def api_json(method: str, path: str, what: str, owner: bool = False,
     try:
         async with httpx.AsyncClient() as client:
             res = await client.request(method, f"{API_URL}{path}", headers=headers,
-                                       timeout=10, **kwargs)
+                                       timeout=timeout, **kwargs)
     except Exception as e:
         logger.error("Could not %s: %s", what, type(e).__name__)
         raise ApiProblem("Could not reach the APEX API." + check_first) from None
@@ -2220,19 +2324,27 @@ WEEKLY_USAGE = ("Usage:\n/weekly — what happened in the last 7 days\n"
 NO_REVIEW_YET = ("Oracle hasn't written a weekly review yet. The first one comes on Monday at 7:15. "
                  "/weekly counts the last 7 days.")
 WEEKLY_MAX_DAYS = 31
-BUILD_USAGE = ("Usage:\n/build — the ideas, newest first, with their refs\n"
+BUILD_USAGE = ("Usage:\n/build — where each idea stands, and what comes next\n"
                "/build <ref> — draft a build spec for an idea (you approve it first), or show its "
                "spec once it's ready, e.g. /build 3fa2c1\n"
                "/build <ref> approve <version> — the spec is good to build from\n"
                "/build <ref> redo <what to change> — another draft with that changed; without a "
                "change, a new one from the idea as it is now\n"
-               "/build <ref> v1 — an earlier version")
-IDEAS_SHOWN = 10
+               "/build <ref> v1 — an earlier version\n"
+               "/build <ref> repo — a repo and project from the approved spec (you approve it first). "
+               "To choose: /build <ref> repo key=ABC name=My tool type=saas folder=my-tool\n"
+               "/build <ref> repo github — put that repo on GitHub, private (you approve it first)\n"
+               "/build <ref> start — the first build: Forge does the project's first task and opens a "
+               "pull request (you approve it first). Another task: /build <ref> start T-002\n"
+               "/build <ref> backlog — keep the idea for later; /build <ref> drop — let it go; "
+               "/build <ref> resume — pick it up again")
 REF_MIN_CHARS = 4
 WITH_SPEC = ("spec_ready", "spec_approved")  # src/idea_spec.py
+CLOSED = ("backlog", *intake.MOVED_ON)  # their spec is only there to read
+ASIDE = tuple(status for status in CLOSED if status != "promoted")  # src/idea_aside.py
+MOVES = ("backlog", "drop", "resume")  # src/idea_gates.py
 SPEC_COMMENT_MAX = 2_000  # the API's limit (MAX_COMMENT_CHARS there)
-SCAFFOLD_LATER = ("Scaffolding a repo from the spec (L3, with a confirm code) comes with the idea "
-                  "pipeline in Stage 6.")
+REPO_OPTION = re.compile(r"(?:^|\s)(name|key|type|folder)\s*=", re.IGNORECASE)
 
 
 def short_ref(item_id: str) -> str:
@@ -2251,7 +2363,7 @@ def by_ref(items: list[dict], ref: str, what: str) -> dict:
     if not found:
         raise NoSuchRef(f"No {what} {wanted}.")
     if len(found) > 1:
-        raise ApiProblem(f"More than one {what} starts with {wanted}: give more of its id.")
+        raise ManyHaveRef(f"More than one {what} starts with {wanted}: give more of its id.")
     return found[0]
 
 
@@ -2397,18 +2509,60 @@ async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(piece, disable_web_page_preview=True)
 
 
-def idea_list(ideas: list[dict]) -> str:
-    if not ideas:
+GATE_SECTIONS = (  # where an idea stands (src/idea_gates.py): its heading, and how many are shown
+    ("yours", "Waiting for you", 10), ("decide", "New, and yours to decide", 10),
+    ("apex", "APEX is on it", 10), ("backlog", "In the backlog", 5), ("built", "Built", 5),
+    ("closed", "Dropped, or their project is parked", 5))
+DECIDE = ("/build <ref> asks for a spec of one, /build <ref> backlog keeps it for later, "
+          "/build <ref> drop lets it go")
+
+
+def gate_section(gate: dict) -> str:
+    """Which section of the list an idea is in."""
+    if gate["waits_for"] == "you":
+        return "decide" if gate["stage"] == "idea" else "yours"
+    return "apex" if gate["waits_for"] else gate["stage"]
+
+
+def gate_title(gate: dict) -> str:
+    score = [f"{gate['score_total']}/100"] if gate["score_total"] is not None else []
+    if score and gate["recommendation"]:
+        score.append(gate["recommendation"])
+    return f"{gate['ref']} {one_line(gate['title'])}" + (f" ({', '.join(score)})" if score else "")
+
+
+def gate_next(gate: dict) -> str:
+    """Where one idea stands and what comes next."""
+    return gate["now"] + (f"\nNext: {gate['next']}" if gate["next"] else "")
+
+
+def idea_list(gates: list[dict]) -> str:
+    """Where every idea stands, in the API's order: what waits for him first."""
+    if not gates:
         return "No ideas yet. Log one with /idea <your idea>"
-    lines = [f"Ideas ({len(ideas)}), newest first:"]
-    for idea in ideas[:IDEAS_SHOWN]:
-        score = f", {idea['score_total']}/100" if idea.get("score_total") is not None else ""
-        lines.append(f"{short_ref(idea['id'])} [{idea['status']}{score}] {one_line(idea['title'])}")
-    if len(ideas) > IDEAS_SHOWN:
-        lines.append(f"… and {len(ideas) - IDEAS_SHOWN} more on the Ideas page")
-    lines.append("\n/idea <ref> shows what is known of one\n"
-                 "/build <ref> drafts a build spec for one (you approve it first)")
-    return "\n".join(lines)
+    found: dict[str, list[dict]] = {}
+    for gate in gates:
+        found.setdefault(gate_section(gate), []).append(gate)
+    parts = []
+    for section, heading, most in GATE_SECTIONS:
+        if not (here := found.get(section)):
+            continue
+        lines = [f"{heading} ({len(here)}):"]
+        for gate in here[:most]:
+            # The others only say their name: what comes next is the same for all of them
+            says = (f"\n{gate_next(gate)}" if section == "yours" else f"\n{gate['now']}" if section == "apex"
+                    else "")
+            lines.append(("\n" if says else "") + gate_title(gate) + says)
+        if len(here) > most:
+            lines.append(f"… and {len(here) - most} more on the Ideas page")
+        if section == "decide":
+            lines.append(DECIDE)
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts) + "\n\n/build <ref> goes on with one, /idea <ref> shows what is known of it"
+
+
+def repo_next(ref: str) -> str:
+    return f"Its repo and project: /build {ref} repo shows what would be made, and asks for your OK."
 
 
 def spec_text(idea: dict, spec: dict) -> str:
@@ -2419,11 +2573,16 @@ def spec_text(idea: dict, spec: dict) -> str:
     if now["comment"]:
         lines.append(f"You asked for: {one_line(now['comment'])}")
     lines += ["", now["text"].strip(), ""]
+    if spec["closed"]:
+        lines.append(f"The idea is {'in the backlog' if spec['idea_status'] == 'backlog' else spec['idea_status']}, "
+                     "so its spec is only there to read."
+                     + (f" /build {ref} resume goes on with it." if spec["idea_status"] in ASIDE else ""))
+        return "\n".join(lines)
     if spec["missing"]:
         lines.append(f"Nothing under: {', '.join(spec['missing'])}. Fill that in on the Ideas page, "
                      "or ask for another draft.")
     if spec["state"] == "approved":
-        lines.append(f"You approved this version. {SCAFFOLD_LATER}")
+        lines.append(f"You approved this version. {repo_next(ref)}")
     elif not spec["missing"]:
         lines.append(f"Good to build from? /build {ref} approve {now['number']}")
     if req := spec["request"]:
@@ -2453,8 +2612,88 @@ def filed_text(filed: dict, what: str, ref: str) -> str:
             "the local model on this PC then drafts it, and I tell you when it's ready.")
 
 
+def repo_options(rest: str) -> dict:
+    """key=ABC name=My tool: a value goes on until the next of the four words."""
+    parts = REPO_OPTION.split(rest)
+    names = [name.lower() for name in parts[1::2]]
+    if parts[0].strip() or len(names) != len(set(names)):
+        raise ApiProblem(BUILD_USAGE)
+    return dict(zip(names, (value.strip() for value in parts[2::2])))
+
+
+def made_text(idea: dict, repo: dict) -> str:
+    """Where an idea that became a project stands."""
+    project, ref = repo["project"], repo["idea_ref"]
+    if project is None:
+        return f"{one_line(idea['title'])} ({ref}) became a project that is deleted now."
+    lines = [f"{one_line(idea['title'])} ({ref}) is a project: {project['key']}, {one_line(project['name'])}"]
+    if project["local_path"]:
+        lines.append(f"Folder: {project['local_path']}")
+    if project["github_repo"]:
+        lines.append(f"GitHub: {project['github_repo']}")
+    elif req := repo["request"]:
+        lines.append(f"GitHub: {req['key']} " + ("starts within a minute, or after /resume" if req["approved"]
+                                               else f"waits for your OK, /approve {req['key']}"))
+    else:
+        lines.append(f"GitHub: not there. /build {ref} repo github asks to put it there, private")
+    return "\n".join(lines)
+
+
+def repo_filed(filed: dict, description: str) -> str:
+    """What the request would make, and how to say yes."""
+    key = filed["key"]
+    if filed["level"] == "L1":
+        return (f"{key} filed, but idea.scaffold is at L1 (suggest only) after a failure or a correction, so "
+                "APEX won't do it. /promote idea.scaffold moves it back to L3; then ask again.")
+    return (f"{description}\n\n{key} filed ({filed['level']}). Approve it with /approve {key}, then "
+            f"/confirm {key} <code> within 60 seconds. It starts within a minute of that, or after /resume while "
+            "APEX is paused, and I tell you when it is done.")
+
+
+async def repo_step(idea: dict, rest: str) -> str:
+    """/build <ref> repo: files the request for the repo and project, or for GitHub, and shows it."""
+    path = f"/api/ideas/{idea['id']}/repo"
+    if rest.lower() == "github":
+        filed = await api_json("POST", f"{path}/github", "ask for GitHub", owner=True,
+                               timeout=60)  # every file in its history is looked through first
+    else:
+        filed = await api_json("POST", path, "ask for the repo", owner=True, json=repo_options(rest),
+                               timeout=60)  # every file of the template is read first
+    if filed["level"] == "L1":
+        return repo_filed(filed, "")
+    try:
+        req = await api_json("GET", f"/api/approvals/{filed['key']}", "fetch the request")
+    except ApiProblem as e:
+        return repo_filed(filed, f"{e} But the request is there. Read what it would make on the Approvals page.")
+    return repo_filed(filed, req["description"])
+
+
+async def move_step(idea: dict, to: str) -> str:
+    """/build <ref> backlog, drop or resume."""
+    done = await api_json("POST", f"/api/idea-gates/{idea['id']}/move", "move the idea", owner=True,
+                          check_first=" /build shows where it is.", json={"to": to})
+    already = "It isn't set aside. " if to == "resume" else "It was there already. "
+    return (("" if done["changed"] else already)
+            + f"{one_line(idea['title'])} ({done['gate']['ref']}): {gate_next(done['gate'])}")
+
+
+async def start_step(idea: dict, task: str) -> str:
+    """/build <ref> start [T-002]: files the request for the first build, and shows it."""
+    filed = await api_json("POST", f"/api/idea-gates/{idea['id']}/start", "ask for the first build",
+                           owner=True, check_first=" /build shows whether it was asked for already.",
+                           json={"task": task or None})
+    key = filed["key"]
+    try:
+        shown = (await api_json("GET", f"/api/approvals/{key}", "fetch the request"))["description"]
+    except ApiProblem as e:
+        shown = f"{e} But the request is there. Read what Forge would be told on the Approvals page."
+    code = f", then /confirm {key} <code> within 60 seconds," if filed["level"] == "L3" else ""
+    return (f"{shown}\n\n{key} filed ({filed['level']}). /approve {key}{code} gives it to Forge within a "
+            f"minute, /reject {key} doesn't.")
+
+
 async def spec_step(idea: dict, step: str, rest: str) -> str:
-    """/build <ref> approve, redo or v<number>: the answer for Hunter."""
+    """/build <ref> approve, redo, repo, start, backlog, drop, resume or v<number>: the answer for Hunter."""
     path, ref = f"/api/ideas/{idea['id']}/spec", short_ref(idea["id"])
     if re.fullmatch(r"v\d{1,6}", step) and not rest:
         old = await api_json("GET", f"{path}/versions/{int(step[1:])}", "fetch that version")
@@ -2473,7 +2712,13 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
                        check_first=f" /build {ref} shows whether it is approved.",
                        json={"version": number})
         return (f"Approved: version {number} of the spec for "
-                f"{one_line(idea['title'])}.\n{SCAFFOLD_LATER}")
+                f"{one_line(idea['title'])}.\n{repo_next(ref)}")
+    if step == "repo":
+        return await repo_step(idea, rest)
+    if step in MOVES and not rest:
+        return await move_step(idea, step)
+    if step == "start" and re.fullmatch(r"([tT]-\d{1,6})?", rest):
+        return await start_step(idea, rest)
     if step == "redo":
         if len(rest) > SPEC_COMMENT_MAX:
             raise ApiProblem(f"That is {len(rest):,} characters: keep what to change to "
@@ -2495,21 +2740,31 @@ async def spec_step(idea: dict, step: str, rest: str) -> str:
 
 @owner_only
 async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """The idea pipeline's first step: a build spec (idea.to_spec, L2) and Hunter's approval of it,
-    see src/idea_build.py and src/idea_spec.py."""
+    """The idea pipeline from an idea to a repo: a build spec (idea.to_spec, L2) and Hunter's approval of
+    it, see src/idea_build.py and src/idea_spec.py, its repo and project (idea.scaffold, L3), see
+    src/scaffold.py, and its first build by Forge, see src/first_build.py. Alone it shows where every idea
+    stands (src/idea_gates.py)."""
     message = update.effective_message
     # What to change keeps its line breaks
     words = (message.text or "").split(None, 3)
     try:
-        ideas = await api_json("GET", "/api/ideas", "fetch the ideas")
         if len(words) == 1:
-            reply = idea_list(ideas)
+            reply = idea_list(await api_json("GET", "/api/idea-gates", "fetch the ideas"))
         else:
-            idea = by_ref(ideas, words[1], "idea")
+            idea = by_ref(await api_json("GET", "/api/ideas", "fetch the ideas"), words[1], "idea")
             ref, spec = short_ref(idea["id"]), None
-            if idea["status"] in WITH_SPEC and len(words) == 2:
+            if idea["status"] in (*WITH_SPEC, *CLOSED) and len(words) == 2:
                 spec = await api_json("GET", f"/api/ideas/{idea['id']}/spec", "fetch the spec")
-            if spec and spec["now"]:
+            if spec and idea["status"] == "promoted":
+                repo = await api_json("GET", f"/api/ideas/{idea['id']}/repo", "fetch its repo")
+                reply = made_text(idea, repo)
+                if repo["project"] and repo["project"]["github_repo"]:
+                    # From here on it is about what Forge builds
+                    reply += "\n" + gate_next(await api_json("GET", f"/api/idea-gates/{idea['id']}",
+                                                             "fetch its next step"))
+                if spec["now"]:
+                    reply += f"\nIts spec: /build {ref} v{spec['now']['number']}"
+            elif spec and spec["now"]:
                 reply = spec_text(idea, spec)
             elif is_edit(update) and not (len(words) == 3 and re.fullmatch(r"[vV]\d+", words[2])):
                 reply = NOT_ADDED_AGAIN
@@ -2812,6 +3067,7 @@ SCOUT_USAGE = ("Usage:\n/scout <question> — research a question on the web\n"
                "/scout private <question> — offline: the local model only, no search\n"
                "/scout live <question> — Grok, with live web and X search (only the question "
                "goes to Grok)\n"
+               "/scout growth <KEY> or /scout competitors <KEY>: a scan of a live project\n"
                "(\"private\" among the first words always means offline)")
 SCOUT_OFFLINE_MARK = "Offline answer, no sources (local model, no web search)."
 SCOUT_GROK_MARK = "Answered by Grok, with live web and X search."
@@ -2843,6 +3099,10 @@ def split_message(text: str, limit: int = TELEGRAM_MAX_CHARS) -> list[str]:
     return pieces
 
 
+# A scan is a word and a key, and nothing else: "/scout growth hacks for a newsletter" is a question
+SCOUT_SCAN = re.compile(r"(growth|competitors?)\s+([A-Z]{2,5})", re.IGNORECASE)
+
+
 def scout_reply(result: dict, live: bool = False) -> str:
     lines = [SCOUT_OFFLINE_MARK + "\n"] if result.get("offline") else []
     if result.get("provider_used") == "grok":
@@ -2861,6 +3121,29 @@ def scout_reply(result: dict, live: bool = False) -> str:
                   for n, s in enumerate(sources, 1)]
     lines.append(f"\n(answered by {result.get('provider_used', 'unknown')})")
     return "\n".join(lines)
+
+
+async def _scout_scan(message, kind: str, key: str) -> bool:
+    """Starts a scan; what comes of it follows as a message of its own. False when the word isn't a
+    project's key: then it was a question ("/scout growth rates")."""
+    import httpx
+    kind = "growth" if kind == "growth" else "competitors"
+    try:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            res = await client.post(f"{API_URL}/api/scout/scans", headers=_api_headers(), timeout=30,
+                                    json={"project": key, "kind": kind, "tell": True})
+    except Exception as e:
+        logger.error("Scout scan request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return True
+    if res.status_code == 404:
+        return False
+    if res.status_code != 202:
+        await message.reply_text(_detail(res) or f"Scout could not start the scan ({res.status_code}).")
+        return True
+    await message.reply_text(f"Looking for {'places for' if kind == 'growth' else 'competitors of'} {key}. "
+                             "This takes some minutes: I'll send what comes of it.")
+    return True
 
 
 @owner_only
@@ -2883,6 +3166,9 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     live = live and not sensitive
     if not question:
         await message.reply_text(SCOUT_USAGE)
+        return
+    if not sensitive and not live and (scan := SCOUT_SCAN.fullmatch(question)) \
+            and await _scout_scan(message, scan[1].lower(), scan[2].upper()):
         return
     await message.reply_text("Answering offline with the local model..." if sensitive
                              else "Asking Grok, with live web and X search..." if live
@@ -3746,6 +4032,9 @@ async def brief_apex_lines() -> list[str]:
 
 
 BRIEF_AUTOMATIC_SHOWN = 10
+BRIEF_AUTOMATIC_READ = 500  # the most GET /api/approvals gives
+# Many at a time, and none needs a look by itself: one line for all of them
+BRIEF_COUNTED = {"idea.score": "Scored {n} ideas: see the Ideas page"}
 
 
 async def brief_automatic_lines(now: datetime) -> list[str]:
@@ -3755,12 +4044,18 @@ async def brief_automatic_lines(now: datetime) -> list[str]:
     try:
         done = await api_json("GET", "/api/approvals", "fetch the automatic actions",
                               params={"level": "L4", "status": "approved", "since": since,
-                                      "limit": BRIEF_AUTOMATIC_SHOWN + 1})
+                                      "limit": BRIEF_AUTOMATIC_READ})
         if not done:
             return []
-        count = len(done) if len(done) <= BRIEF_AUTOMATIC_SHOWN else f"{BRIEF_AUTOMATIC_SHOWN}+"
+        count = len(done) if len(done) < BRIEF_AUTOMATIC_READ else f"{BRIEF_AUTOMATIC_READ}+"
         # Approved at once when filed: that is not yet done, so each says how it went
         lines = [f"Approved automatically since yesterday ({count}):"]
+        for kind, words in BRIEF_COUNTED.items():
+            # Only the ones that went well: any other keeps its own line
+            fine = [req for req in done if req["type"] == kind and req.get("outcome") == "ok"]
+            if len(fine) > 1:
+                lines.append(words.format(n=len(fine)))
+                done = [req for req in done if req not in fine]
         for req in done[:BRIEF_AUTOMATIC_SHOWN]:
             line = f"{req['key']} {one_line(req['title'], 120)}"
             line += {"ok": " (done)", None: " (no result reported yet)"}.get(
@@ -4071,11 +4366,13 @@ COMMANDS = {
     "approve": (cmd_approve, True),
     "reject": (cmd_reject, True),
     "confirm": (cmd_confirm, True),
+    "ventures": (cmd_ventures, True),
     "promote": (cmd_promote, True),
     "pause": (cmd_pause, True),
     "resume": (cmd_resume, True),
     "gpu": (cmd_gpu, True),
     "mode": (cmd_mode, True),
+    "fans": (cmd_fans, True),
     "shutdown": (cmd_shutdown, True),
     "reboot": (cmd_reboot, True),
     "ups": (cmd_ups, True),

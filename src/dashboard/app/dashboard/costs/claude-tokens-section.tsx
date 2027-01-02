@@ -183,10 +183,10 @@ function Report({ data, loadError }: { data: ClaudeTokens; loadError: string | n
           </Sub>
 
           <Sub title="By day" note={`Days in ${data.timezone}; the larger of the two sources.`}>
-            <div style={{ display: 'flex', alignItems: 'flex-end', gap: '3px', height: '90px', padding: '8px', background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px' }}>
+            <div className="day-bars" style={{ display: 'flex', alignItems: 'flex-end', height: '90px', padding: '8px', background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px' }}>
               {bars.map(b => (
                 <div key={b.day} title={`${b.day}: ${tokenCount(b.tokens)}`} style={{
-                  flex: 1, minWidth: '3px', height: `${Math.max(2, b.share * 100)}%`,
+                  flex: 1, height: `${Math.max(2, b.share * 100)}%`,
                   background: 'var(--accent)', borderRadius: '2px 2px 0 0',
                 }} />
               ))}

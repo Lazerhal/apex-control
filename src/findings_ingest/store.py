@@ -54,7 +54,9 @@ QUIET_RATIONALE = {
     "oracle look": NOT_SEEN,
 }
 # The module a source's findings come from, when it isn't sentinel
-MODULES = {"ledger": "ledger", "scribe": "scribe", "oracle": "oracle", "daily": "oracle"}
+MODULES = {"ledger": "ledger", "scribe": "scribe", "oracle": "oracle", "daily": "oracle",
+           # src/scout/scan_rules.py
+           "scout": "scout"}
 
 
 def ref_of(signals) -> str | None:

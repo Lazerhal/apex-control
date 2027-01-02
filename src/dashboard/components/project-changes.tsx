@@ -36,7 +36,7 @@ export function ProjectChanges({ projectId, repo }: { projectId: string; repo?: 
                 {link
                   ? <a href={link} target="_blank" rel="noopener noreferrer" title={change.title} style={{ fontSize: '12px', fontFamily: 'var(--mono)', color: 'var(--accent)', textDecoration: 'none' }}>{changeName(change)}</a>
                   : <span title={change.title} style={{ fontSize: '12px', fontFamily: 'var(--mono)', color: 'var(--text-muted)' }}>{changeName(change)}</span>}
-                <span style={{ flex: 1, fontSize: '13px', fontWeight: '500' }}>{change.headline}</span>
+                <span style={{ flex: 1, minWidth: 0, fontSize: '13px', fontWeight: '500' }}>{change.headline}</span>
                 <span style={{ fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{new Date(change.merged_at).toLocaleDateString()}</span>
               </div>
               {change.points.length > 0 && (
