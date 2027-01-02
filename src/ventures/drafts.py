@@ -140,7 +140,8 @@ async def file(db: AsyncSession, draft: Draft, project: Project | None = None,
         raise ValueError("something in the draft looks like a key or password")
     stored = Stored.model_validate(draft.model_dump(include=set(Draft.model_fields)))
     kind = f"{TYPE}.{draft.kind}"
-    level = (await approvals.type_level(db, kind)).level  # L1 after a failure: then APEX carries nothing out
+    # L1 after a failure: then APEX carries nothing out. Held, so that the description fits the level it is filed at
+    level = (await approvals.type_level(db, kind, share=True)).level
     return await approvals.create(
         db, kind=kind, title=_title(draft, project and (project.key or project.name)),
         description=describe(draft, level), requested_by=f"Ventures {role.name}",
