@@ -185,7 +185,7 @@ first command: the container has another name now. Look for it with
 **Fix the API.**
 
 ```sh
-sudo systemctl restart apex-api apex-bot && sleep 10 && curl -s http://127.0.0.1:8001/health; echo
+sudo systemctl restart apex-api apex-bot && sleep 10 && curl -s -m 20 http://127.0.0.1:8001/health; echo
 journalctl -u apex-api -n 40 --no-pager
 ```
 
@@ -261,7 +261,8 @@ sudo systemctl start apex-supervisor.timer
 
 The supervisor is off during the build, or Sentinel restarts the dashboard halfway through. Without
 `WENT BACK`, a step failed and nothing was restarted: stop and ask Claude. That is also so when it says
-that local changes would be overwritten.
+that local changes would be overwritten. Don't restart the PC or a service meanwhile: the folder may
+already be on the older version, and a restart would start that one half prepared.
 
 **It worked** when the [check of everything](#one-command-that-checks-everything) says all is well.
 
@@ -292,11 +293,12 @@ Take these in order, and stop at the first that works:
    doesn't mind those. Do the steps for the PC above and leave the database alone.
 
 2. **The older version fails because of the database.** Then the migration is undone, which needs the
-   new version's file. First ask the older version which migration was its last. This changes nothing in
-   the database:
+   new version's file. First ask the older version which migration was its last. This only reads, from a
+   copy in a temporary folder:
 
    ```sh
-   cd ~/repos/apex-control && git switch --detach ${OLD:?} && export LAST=$(.venv/bin/python -m alembic heads | cut -d' ' -f1); echo "${LAST:?}"
+   cd ~/repos/apex-control && T=$(mktemp -d) && git archive ${OLD:?} alembic.ini src/db/migrations | tar -x -C "$T"
+   export LAST=$(cd "${T:?}" && ~/repos/apex-control/.venv/bin/python -m alembic heads | cut -d' ' -f1); echo "${LAST:?}"
    ```
 
    It shows one code of letters and numbers. No code: stop and ask Claude.
@@ -555,12 +557,13 @@ cat /var/lib/apex-backup/offsite.json; echo
 **Fix.** If `F:` can't be read, `sudo mount -t drvfs F: /mnt/f` brings it back when it dropped out of
 WSL. Then run both again.
 
-**Warning: this empties today's dump and writes it again.** If it fails halfway, today's is lost. So when
-there is a good one from today, or the data itself looks wrong, copy today's first:
-`mkdir -p /mnt/f/APEX-backups/keep && cp /mnt/f/APEX-backups/apex-$(date +%F).dump /mnt/f/APEX-backups/keep/today-$(date +%H%M).dump`
+**Warning: the backup empties today's dump and writes it again.** If it fails halfway, today's is lost. So
+the first two lines keep a copy of today's, if there is one:
 
 ```sh
-sudo systemctl start apex-backup && sudo systemctl start apex-backup-offsite && echo BOTH RAN
+cd /mnt/f/APEX-backups && mkdir -p keep && TODAY=$(date +%F) \
+  && { test ! -s apex-$TODAY.dump || cp apex-$TODAY.dump keep/before-backup-$TODAY-$(date +%H%M).dump; } \
+  && sudo systemctl start apex-backup && sudo systemctl start apex-backup-offsite && echo BOTH RAN
 ```
 
 **It worked** when it says `BOTH RAN` and the check above shows two things: a newest dump with the time of
@@ -618,12 +621,13 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 1. Find the database's container and the dumps:
 
    ```sh
-   export DB=${APEX_DB_CONTAINER:-lbkx3r75w3gyostpl87xq2yc}; docker ps --filter "name=$DB" --format '{{.Names}} {{.Status}}'
+   export DB=${APEX_DB_CONTAINER:-lbkx3r75w3gyostpl87xq2yc}; docker ps -a --filter "name=$DB" --format '{{.Names}} {{.Status}}'
    ls -lht /mnt/f/APEX-backups/apex-*.dump | head -14
    ```
 
-   The first line has to show the container. If it shows nothing, the container has another name: find it
-   with `docker ps`, run `export APEX_DB_CONTAINER=` with that name, and start this step again.
+   The first line has to show the container, with `Up`. `Exited`: run `docker start "$DB"` and look again.
+   Nothing at all: the container has another name. Find it with `docker ps -a`, run
+   `export APEX_DB_CONTAINER=` with that name, and start this step again.
 
    Pick a dump and put its day in place of `put-the-day-here`. This also keeps a copy that no later backup
    overwrites. The copy gets another name on purpose: the nightly clean-up deletes every `apex-….dump`
@@ -653,7 +657,7 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 3. Put the backup in a new database. It has to end with `RESTORED`:
 
    ```sh
-   test -s "${DUMP:?}" && docker exec "$DB" sh -c 'createdb -U "$POSTGRES_USER" -T template0 apex_restored' && docker exec -i "$DB" sh -c 'pg_restore --exit-on-error -U "$POSTGRES_USER" -d apex_restored' < "$DUMP" && echo RESTORED
+   test -s "${DUMP:?}" && docker exec "$DB" sh -c 'createdb -U "$POSTGRES_USER" -T template0 apex_restored' && docker exec -i "$DB" sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d apex_restored' < "$DUMP" && echo RESTORED
    ```
 
    Nothing at all: `$DUMP` names no file, so go back to step 1.
@@ -681,6 +685,9 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 
 5. **Warning: from here on APEX works with the backup.** What happened after it is only in the old
    database, which stays as `apex_before_restore`. Both names change together, or neither:
+
+   <!-- -1 runs both renames in one transaction. PostgreSQL allows that for ALTER DATABASE ... RENAME
+        (not for CREATE or DROP DATABASE, or SET TABLESPACE): tried on 16.16 -->
 
    ```sh
    docker exec "$DB" sh -c 'psql -X -1 -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d template1 -c "ALTER DATABASE \"$POSTGRES_DB\" RENAME TO apex_before_restore" -c "ALTER DATABASE apex_restored RENAME TO \"$POSTGRES_DB\""' && echo SWAPPED
@@ -801,7 +808,7 @@ In this order, with Claude.
    `cd src/dashboard && npm ci && npm run build`.
 4. Coolify, then start APEX's database in it. If its container has another name now, run
    `export APEX_DB_CONTAINER=` with that name first. Then [the database](#the-database), step 1
-   with the dump from Google Drive, then steps 3 to 5, with `--no-owner` added to `pg_restore`.
+   with the dump from Google Drive, then steps 3 to 5.
 5. APEX's scripts and services: copy them from `infra/pc/` to where [its README](infra/pc/README.md) says,
    and change what is different on this PC. Write the heartbeat's script and the sudo rules again (the same
    README says what they do). After `sudo systemctl daemon-reload`, do step 6 of the database, then
