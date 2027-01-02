@@ -59,7 +59,8 @@ const quiet = { display: 'block', fontSize: '12px', color: 'var(--text-secondary
 type Row = { id: string; name: string; about: string; label: string; color: string; words: string; waiting: number; last_at: string | null };
 const PROJECT_LABEL = { waiting: 'Waits for you', working: 'Working', fine: 'Fine', quiet: 'Quiet' };
 const moduleRows = (map: NexusMap): Row[] => map.modules.map(m => ({ ...m, ...(STATES[m.state] ?? STATES.quiet) }));
-const projectRows = (map: NexusMap): Row[] => map.projects.map(p => ({ ...p, about: p.key, label: PROJECT_LABEL[p.state] ?? 'Quiet', color: projectColor(p.color) }));
+// A project's words already say what waits
+const projectRows = (map: NexusMap): Row[] => map.projects.map(p => ({ ...p, waiting: 0, about: p.key, label: PROJECT_LABEL[p.state] ?? 'Quiet', color: projectColor(p.color) }));
 
 function List({ title, rows, map, loadedAt, selected, onSelect }: {
   title: string; rows: Row[]; map: NexusMap; loadedAt: number; selected: string | null; onSelect: (id: string) => void;

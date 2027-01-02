@@ -488,6 +488,16 @@ describe('the scene', () => {
     assert.equal(dots('hermes>core').length, 0); // all of it is over 15 minutes old
     assert.equal(h.scene.stream.geometry.getAttribute('position').count, 37 * 4);
   });
+  test('on a busy line each project still has its share of dots, whatever order they came in', () => {
+    const colors = lately => still(withShop([link('core', 'oracle', 55, 0, { lately })])).scene.lines.get('core>oracle').dots.map(d => d.color.getHexString());
+    const mixed = colors({ '': 40, 'project:EXS': 15 });
+    assert.equal(mixed.filter(c => c !== 'ffffff').length, 6);
+    assert.deepEqual(colors({ 'project:EXS': 15, '': 40 }), mixed);
+  });
+  test('a dot keeps its place when another comes', () => {
+    const offsets = count => still(mapOf({ links: [link('core', 'oracle', 9, 0, { lately: { '': count } })] })).scene.lines.get('core>oracle').dots.map(d => d.offset);
+    assert.deepEqual(offsets(3).slice(0, 2), offsets(2));
+  });
   test('the dots go along their line, and stay where they are when it stands still', () => {
     const h = drawn();
     h.scene.setMap(mapOf({ links: [link('core', 'oracle', 1, 0, { lately: { '': 1 } })] }));
@@ -572,11 +582,21 @@ describe('the scene', () => {
     assert.equal(h.run(5000), 1);
     assert.equal(h.scene.view.far, 7.5);
   });
-  test('a picked project that is gone lets the map go back', () => {
+  test('a picked project that finds another place is followed there', () => {
+    const h = still(withShop([]));
+    h.scene.select('project:EXS');
+    h.run();
+    h.scene.setMap(mapOf({ projects: [project('NEW'), shop, project('ONE')] }));
+    h.run();
+    assert.ok(h.scene.view.to.equals(h.scene.nodes.get('project:EXS').at));
+  });
+  test('a picked project that is gone is let go, and the page hears of it', () => {
     const h = still(withShop([]));
     h.scene.select('project:EXS');
     h.run();
     h.scene.setMap(map);
+    assert.deepEqual(h.picked, [null]);
+    h.scene.select(null); // what the page answers
     h.run();
     assert.equal(h.scene.view.far, h.scene.allFar);
     assert.equal(h.scene.nodes.get('core').dim, 1);

@@ -20,7 +20,7 @@ export type NexusProject = {
   id: string; // project:EXS
   key: string;
   name: string;
-  color: number; // see projectColor
+  color: number; // which of PROJECT_COLORS
   state: 'waiting' | 'working' | 'fine' | 'quiet';
   words: string;
   events: number;
@@ -75,7 +75,7 @@ export const STATES: Record<NexusState, { label: string; color: string }> = {
 // Orange says one thing on this page: it waits for your OK
 export const WAITING_COLOR = '#FF8A1F';
 
-// A project's color, by its place in the order they were made. None is near orange or red
+// The projects' colors, as many as the map shows (PROJECTS in src/nexus.py). None is near orange or red
 export const PROJECT_COLORS = [
   '#4EA8FF', '#3DDC97', '#B57BFF', '#FF7AC6', '#35D6E6', '#C6E84E', '#7C8CFF', '#F3E36B', '#E58CFF', '#8FE3C8', '#A9C9E8', '#D8B4C8',
 ];

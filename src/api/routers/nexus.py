@@ -29,7 +29,7 @@ class NexusProject(BaseModel):
     id: str  # project:EXS
     key: str
     name: str
-    color: int  # a number that stays its own; the page has the colors
+    color: int  # which of the page's colors
     state: Literal["waiting", "working", "fine", "quiet"]
     words: str
     events: int

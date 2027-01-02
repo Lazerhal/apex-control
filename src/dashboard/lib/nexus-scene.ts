@@ -235,6 +235,7 @@ export class NexusScene {
         dot: projectColor(p.color),
       })),
     ];
+    const target = this.selected ? this.nodes.get(this.selected)?.at.clone() : undefined;
     for (const thing of things) this.setNode(thing);
     for (const [id, node] of this.nodes) if (!things.some(t => t.id === id)) this.removeNode(id, node);
     const wanted = new Set(map.links.map(l => key(l.sender, l.receiver)));
@@ -242,7 +243,10 @@ export class NexusScene {
     for (const link of map.links) this.setLine(link, map);
     this.setSpecks(map);
     this.fit();
-    if (this.selected && !this.nodes.has(this.selected)) this.select(null); // a project that is gone
+    // A picked project that is gone, or that found another place because one came or went
+    const now = this.selected ? this.nodes.get(this.selected)?.at : undefined;
+    if (target && !now) this.on.select(null);
+    else if (target && now && !now.equals(target)) this.aim();
     this.paint();
     this.ask();
   }
@@ -439,16 +443,18 @@ export class NexusScene {
 
   // One for each event of the last 15 minutes, in its project's color, and more while work runs there
   private dotsOf(link: NexusLink, map: NexusMap, to: Node): Dot[] {
-    const colors: Color[] = [];
-    for (const [project, count] of Object.entries(link.lately)) {
-      const color = this.nodes.get(project)?.color ?? WHITE;
-      for (let i = 0; i < count && colors.length < MAX_DOTS; i++) colors.push(color);
-    }
-    if (link.running) for (let i = 0; i < RUNNING_DOTS; i++) colors.push(to.kind === 'project' ? to.color : WHITE);
-    return colors.map((color, i) => ({
-      color, offset: (i + 0.6 * scatter(i + link.sender.length)) / colors.length,
-      side: (scatter(i + 100) - 0.5) * 0.34, up: (scatter(i + 200) - 0.5) * 0.34,
+    const late = Object.entries(link.lately).sort(([a], [b]) => (a < b ? -1 : 1));
+    const all = late.reduce((sum, [, count]) => sum + count, 0);
+    const groups = late.map(([project, count], place) => ({
+      place, color: this.nodes.get(project)?.color ?? WHITE,
+      dots: all <= MAX_DOTS ? count : Math.max(1, Math.floor((count / all) * MAX_DOTS)), // too many: each its share
     }));
+    if (link.running) groups.push({ place: 50, color: to.kind === 'project' ? to.color : WHITE, dots: RUNNING_DOTS });
+    // Spread by the golden ratio: a dot keeps its place when another comes or goes
+    return groups.flatMap(({ place, color, dots }) => Array.from({ length: dots }, (_, i): Dot => ({
+      color, offset: (scatter(place) + i * 0.6180339887) % 1,
+      side: (scatter(i + place + 100) - 0.5) * 0.34, up: (scatter(i + place + 200) - 0.5) * 0.34,
+    })));
   }
 
   // The day's events in the ball, as many of each project's color as it had
@@ -503,7 +509,7 @@ export class NexusScene {
 
   private paint(): void {
     const now = performance.now();
-    const mine = this.selected;
+    const mine = this.selected && this.nodes.has(this.selected) ? this.selected : null;
     const near = new Set<string>(mine ? [mine] : []);
     for (const line of this.lines.values()) {
       const { link, tube, head, litUntil, bad, color } = line;

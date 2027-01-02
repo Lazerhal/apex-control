@@ -39,7 +39,7 @@ LATELY = timedelta(minutes=15)       # a link's dots: one for each event this re
 RECENT = 30         # the newest events sent along: what the page lets travel when they are new
 FRESH = timedelta(minutes=5)         # a machine reading this recent: its source is sending
 LOOK_BACK_EVERY = timedelta(minutes=10)  # how often a week of them is searched when it isn't
-PROJECTS = 12       # as many as the page has colors: more would be told apart by name only
+PROJECTS = 12       # as many as the page has colors (PROJECT_COLORS in src/dashboard/lib/nexus.ts)
 WAITING = 20        # requests named one by one: the count says them all
 GPU_BUSY_PCT = 70   # of the card in use by anything, by its newest reading
 
@@ -419,8 +419,7 @@ def project_node(key: str) -> str:
 
 @dataclass
 class OnMap:
-    """A project on the map. color: its place in the order they were made, so it keeps its color while
-    others come and go."""
+    """A project on the map. color: which of the page's colors, no two the same."""
     id: str
     key: str
     name: str
@@ -439,8 +438,17 @@ async def choose_projects(db: AsyncSession) -> tuple[dict[Any, OnMap], int]:
     live = sorted((row for row in rows if row.deleted_at is None),
                   key=lambda row: (row.updated_at is not None, row.updated_at), reverse=True)
     keep = {row.id for row in live[:PROJECTS]}
-    return {row.id: OnMap(project_node(row.key or row.apex_id), row.key or row.apex_id, row.name, at)
-            for at, row in enumerate(rows) if row.id in keep}, len(live) - len(keep)
+    out: dict[Any, OnMap] = {}
+    free = set(range(PROJECTS))
+    for at, row in enumerate(rows):
+        if row.id not in keep:
+            continue
+        # By its place in the order, so it keeps its color while others come and go. Where an older one
+        # on the map has that color, the next free one
+        color = next(c % PROJECTS for c in range(at, at + PROJECTS) if c % PROJECTS in free)
+        free.remove(color)
+        out[row.id] = OnMap(project_node(row.key or row.apex_id), row.key or row.apex_id, row.name, color)
+    return out, len(live) - len(keep)
 
 
 def project_state(project: OnMap, events: int) -> tuple[str, str]:
@@ -478,8 +486,10 @@ async def waiting(db: AsyncSession, now: datetime, projects: dict[Any, OnMap]) -
     return out
 
 
-# What the full screen shows of the machine, by its newest readings: name here -> sensor
-SENSORS = {"gpu_pct": "gpu0.util_pct", "gpu_c": "gpu0.temp_c", "cpu_pct": "cpu.util_pct", "memory_pct": "mem.used_pct"}
+# What the full screen shows of the machine, by its newest readings: name here -> sensor. The whole PC's:
+# cpu.util_pct and mem.used_pct are only WSL's
+SENSORS = {"gpu_pct": "gpu0.util_pct", "gpu_c": "gpu0.temp_c", "cpu_pct": "host.cpu.util_pct",
+           "memory_pct": "host.mem.used_pct"}
 
 
 async def machine_now(db: AsyncSession, now: datetime) -> dict[str, float | None]:

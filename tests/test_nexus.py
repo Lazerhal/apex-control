@@ -313,8 +313,18 @@ async def test_projects_keep_their_color_and_the_stalest_are_left_out(client, db
             f"apx-{n}", f"P{chr(65 + n)}", n, datetime.now(timezone.utc) if n == 0 else None)
     found = (await client.get("/api/nexus")).json()
     assert [(p["key"], p["color"]) for p in found["projects"]] == [
-        (f"P{chr(65 + n)}", n) for n in range(1, nexus.PROJECTS + 1)]
+        # The first one made is deleted: its color is free again for the thirteenth
+        (f"P{chr(65 + n)}", n % nexus.PROJECTS) for n in range(1, nexus.PROJECTS + 1)]
     assert found["projects_left_out"] == 1
+    # The second one changes no longer: the fourteenth takes its place, and the next free color
+    await db.execute("update projects set updated_at = now() - interval '1 day' where key = 'PB'")
+    found = (await client.get("/api/nexus")).json()
+    assert [(p["key"], p["color"]) for p in found["projects"]][-2:] == [("PM", 0), ("PN", 1)]
+    await db.execute("update projects set updated_at = now() - interval '1 day' where key in ('PC', 'PB')")
+    await db.execute("update projects set deleted_at = null, updated_at = now() where key = 'PA'")
+    found = (await client.get("/api/nexus")).json()
+    colors = {p["key"]: p["color"] for p in found["projects"]}
+    assert (colors["PA"], colors["PM"], colors["PN"]) == (0, 1, 2)  # PM's own is PA's now
 
 
 async def test_what_waits_for_an_ok_stands_at_its_project_or_who_asked(client, db, shop):
@@ -391,7 +401,7 @@ async def test_states_come_from_what_apex_keeps(client, db, project):
     await db.execute("insert into jobs_registry (id, apscheduler_id, name, last_run, last_result) values "
                      "(gen_random_uuid(), $1, 'Scheduler heartbeat', now(), 'ok'), "
                      "(gen_random_uuid(), 'scribe-sync', 'Project documents', now(), 'failed')", HEARTBEAT)
-    for source, sensor, value, minutes in (("windows", "fan.cpu.rpm", 900, 1), ("nvidia", "gpu0.util_pct", 95, 2),
+    for source, sensor, value, minutes in (("windows", "fan.cpu.rpm", 900, 1), ("nvidia", "gpu0.util_pct", 95, 2), ("linux", "cpu.util_pct", 3, 1),
                                            ("nvidia", "gpu0.util_pct", 10, 4)):
         await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                          "(now() - make_interval(mins => $4), $1, $2, $3)", source, sensor, value, minutes)
@@ -406,7 +416,8 @@ async def test_states_come_from_what_apex_keeps(client, db, project):
         "core": False, "forge": True}  # making the project was Core's
     assert demo["words"] == "Building DEM-1, 1 request in the queue"
     numbers = found["numbers"]
-    assert (numbers["building"], numbers["queued"], numbers["gpu_pct"], numbers["cpu_pct"]) == (1, 1, 95, None)
+    assert (numbers["building"], numbers["queued"], numbers["gpu_pct"]) == (1, 1, 95)
+    assert numbers["cpu_pct"] is None  # WSL's own isn't the PC's
     assert words["morpheus"] == ("fine", "Sending its readings from Windows")
     assert found["pace"] == {"level": "still", "why": "the graphics card is busy"}  # by the newest reading
     assert next(m for m in found["modules"] if m["id"] == "scribe")["last_at"]  # its job's run, not an event
