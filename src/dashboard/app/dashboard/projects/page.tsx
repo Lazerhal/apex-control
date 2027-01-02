@@ -30,7 +30,12 @@ export default function ProjectsPage() {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<string>('all');
 
-  const load = () => api.getProjects().then(setProjects).catch(console.error).finally(() => setLoading(false));
+  const [failed, setFailed] = useState(false);
+
+  const load = () => api.getProjects().then(
+    loaded => { setProjects(loaded); setFailed(false); },
+    e => { console.error(e); setFailed(true); },
+  ).finally(() => setLoading(false));
   useEffect(() => { load(); }, []);
 
   const filtered = filter === 'all' ? projects : projects.filter(p => p.stage === filter);
@@ -43,6 +48,7 @@ export default function ProjectsPage() {
       <div style={{ marginBottom: '24px' }}>
         <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Projects</h1>
         <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>{projects.length} total</p>
+        {failed && <p role="alert" style={{ fontSize: '13px', color: '#EF4444', margin: '8px 0 0' }}>Could not load the projects. Refresh the page.</p>}
       </div>
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '20px', flexWrap: 'wrap' }}>

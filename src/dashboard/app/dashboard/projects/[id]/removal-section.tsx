@@ -36,6 +36,7 @@ export default function RemovalSection({ projectId, stage }: { projectId: string
         if (!newest) return;
         if (e instanceof ApiError && e.status === 404) {
           setGone(true); // carried out while the page was open
+          setFailed(false);
           return;
         }
         console.error(e);
