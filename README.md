@@ -1850,7 +1850,7 @@ reports the last three, and a scheduler that has stopped: it looks at the `heart
 runs every 10 minutes.
 
 Times are in `APEX_TIMEZONE`. Only one API process runs the scheduler, held by a lock in Postgres;
-another one tries every 30 seconds to take over. The backup, heartbeat and supervisor timers stay
+another one tries every 30 seconds to take over. The backup, heartbeat, signal and supervisor timers stay
 in systemd, so they also work when the API is down.
 
 ### Overnight batch
@@ -2235,7 +2235,8 @@ scheduled jobs that fail or don't run, or a failed or missing backup. It sends o
 lasts, and one when it is over. It changes nothing, except for Sentinel's restarts (below).
 
 It sends to Telegram itself, so it also works when the bot, the API or the database is down. It
-can't report that the whole PC is off or offline: that is Uptime Kuma's heartbeat.
+can't report that the whole PC is off or offline, and neither can Uptime Kuma, which runs on it too:
+that is the [outside check](#the-outside-check).
 
     .venv/bin/python -m src.supervisor --dry-run   # print the problems; send and save nothing
     journalctl -u apex-supervisor -n 20            # the last rounds
@@ -2278,6 +2279,18 @@ The dashboard stays frozen until that round: up to 20 minutes, then about 3 more
 
 Once it has passed, add `SENTINEL_RESTART=true` to `.env`; the next round uses it. To take the root
 step back: `sudo rm /etc/polkit-1/rules.d/50-apex-sentinel.rules`.
+
+### The outside check
+
+A small program on Cloudflare (`infra/outside-check`) hears a sign of life from the PC every 5 minutes
+(`src/outside_check.py`, `apex-signal.timer`). After 15 minutes of silence it sends the owner a Telegram
+message from a bot of its own: the PC is off or frozen, or the internet is out. It also says when the
+supervisor has stopped or the tunnel is down while the PC is on, and when each is over. A shutdown from
+Austin or the Machine page is announced to it, so it stays quiet for a day then. When the check itself stops,
+Austin says so.
+
+It does nothing until its one setup command has run:
+[infra/outside-check/README.md](infra/outside-check/README.md).
 
 ## Machine readings
 
@@ -2444,7 +2457,8 @@ confirm, it is given up without being sent. The agent runs Windows' own `shutdow
 notice set in its settings (`shutdown_delay_seconds`, 60 by default and at least, at most 600), and Austin says
 when the PC goes down. `shutdown /a` at
 the PC cancels it during the notice. Then Windows closes every program, unsaved work included, and
-APEX, WSL and Austin go down with it.
+APEX, WSL and Austin go down with it. A shutdown is announced to the
+[outside check](#the-outside-check) first, if that is set up, so it raises no alarm.
 
 Before filing, APEX checks that the agent answers and that its settings turn the action on
 (`allow_shutdown`, `allow_reboot` in `morpheus.json`, both off in the example): otherwise the
