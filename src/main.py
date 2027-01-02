@@ -14,7 +14,7 @@ from src.api.routers import (decisions, kill_score, prompt_archive, prototype_sc
                              reuse, search)
 from src.api.routers import auth as auth_router
 from src.api.routers import claude_tokens, credit_watchdog, gpu_backlog, ledger
-from src.api.routers import austin, friction, grok, idea_intake, weekly
+from src.api.routers import austin, friction, grok, idea_intake, idea_scores, weekly
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
 
@@ -104,6 +104,7 @@ app.include_router(integrations.router, dependencies=[Depends(get_current_user_o
 app.include_router(events.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(change_requests.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(scout.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(idea_scores.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(reuse.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(prompt_archive.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(prototype_scores.router, dependencies=[Depends(get_current_user_or_bot)])
