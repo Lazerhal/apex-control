@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import { api } from '@/lib/api';
 
@@ -33,8 +33,18 @@ function Menu({ onClose }: { onClose?: () => void }) {
   const router = useRouter();
   const pathname = usePathname();
 
+  const [stillIn, setStillIn] = useState(false);
+
   const handleLogout = async () => {
-    await api.logout();
+    setStillIn(false);
+    try {
+      await api.logout();
+    } catch (e) {
+      // The browser still holds the login cookie, which only the API can take back
+      console.error(e);
+      setStillIn(true);
+      return;
+    }
     localStorage.removeItem('apex_token');
     router.replace('/login');
   };
@@ -121,6 +131,11 @@ function Menu({ onClose }: { onClose?: () => void }) {
         >
           <span aria-hidden>⬡</span> Sign out
         </button>
+        {stillIn && (
+          <p role="alert" style={{ margin: '4px 12px 0', fontSize: '12px', color: 'var(--danger)' }}>
+            Could not sign you out. Try again in a moment.
+          </p>
+        )}
       </div>
     </>
   );

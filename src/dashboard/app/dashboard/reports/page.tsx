@@ -142,8 +142,10 @@ export default function ReportsPage() {
             The daily summary, the weekly review and each project&apos;s health
           </p>
         </div>
-        {PERIODS.map(p => <Chip key={p} label={p === 'day' ? 'Last day' : 'Last week'} active={period === p} onClick={() => setPeriod(p)} />)}
-        <button onClick={() => { load(); setRefreshes(n => n + 1); }} style={smallButton}>Refresh</button>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+          {PERIODS.map(p => <Chip key={p} label={p === 'day' ? 'Last day' : 'Last week'} active={period === p} onClick={() => setPeriod(p)} />)}
+          <button onClick={() => { load(); setRefreshes(n => n + 1); }} style={smallButton}>Refresh</button>
+        </div>
       </div>
 
       {loadError && (

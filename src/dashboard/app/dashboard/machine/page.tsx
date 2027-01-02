@@ -569,11 +569,9 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
         </svg>
       )}
       {hoverX !== null && hovered.length > 0 && (
-        <div role="status" style={{
-          // Beside the line, but never past the card's edges: on a phone that would widen the page
-          position: 'absolute', top: '44px',
-          left: `clamp(0px, ${(hoverX / W) * 100}% ${hoverX > W / 2 ? '- 252px' : '+ 18px'}, 100% - 240px)`,
-          width: '240px', background: 'var(--bg-elevated)', border: '1px solid var(--border-bright)', borderRadius: '8px',
+        <div role="status" className="chart-readings" style={{
+          left: `calc(${(hoverX / W) * 100}% ${hoverX > W / 2 ? '- 252px' : '+ 18px'})`,
+          background: 'var(--bg-elevated)', border: '1px solid var(--border-bright)', borderRadius: '8px',
           padding: '8px 10px', fontSize: '12px', pointerEvents: 'none', boxShadow: '0 4px 12px #0006',
         }}>
           <div style={{ color: 'var(--text-muted)', marginBottom: '4px' }}>

@@ -83,6 +83,9 @@ body {
 .day-bars { gap: 3px; }
 .day-bars > div { min-width: 3px; }
 
+/* The readings at the line under the pointer, beside that line: app/dashboard/machine/page.tsx */
+.chart-readings { position: absolute; top: 44px; width: 240px; }
+
 /* A phone. components/sidebar.tsx closes the phone's menu from the same width up */
 @media (width < 768px) {
   .app-frame { display: block; }
@@ -101,8 +104,9 @@ body {
   }
 
   .app-main { padding: 20px 16px; overflow-wrap: break-word; }
-  /* Over the pages' own smaller size: under 16px an iPhone zooms in on a field that is tapped */
-  .app-main :is(input, select, textarea) { max-width: 100%; font-size: 16px !important; }
+  .app-main :is(input, select, textarea) { max-width: 100%; }
+  /* Over the pages' own smaller size, also at the login: under 16px an iPhone zooms in on a tapped field */
+  input, select, textarea { font-size: 16px !important; }
   /* What is scrolled to the top, or reached by keyboard, stops under the bar */
   html { scroll-padding-top: 56px; }
 
@@ -110,6 +114,8 @@ body {
   .feed-row { grid-template-columns: 84px minmax(0, 1fr); }
   .day-bars { gap: 1px; }
   .day-bars > div { min-width: 1px; }
+  /* Under the chart: beside the line there is no room, and over it they hide the point */
+  .chart-readings { position: static; width: auto; margin-top: 6px; }
 
   /* The page behind an open menu stays where it is */
   html:has(.phone-menu[open]) { overflow: hidden; }
