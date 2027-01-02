@@ -24,9 +24,12 @@ function Meter({ what, pct, celsius }: { what: string; pct: number | null; celsi
         <span style={{ color: 'var(--text-secondary)' }}>{what}</span>
         <span>{reading(pct, celsius)}</span>
       </div>
-      <div style={{ height: '3px', marginTop: '0.35em', borderRadius: '2px', background: 'var(--border)' }}>
-        <div style={{ height: '100%', width: `${Math.min(100, Math.max(0, pct ?? 0))}%`, borderRadius: '2px', background: 'var(--text-secondary)' }} />
-      </div>
+      {/* An empty bar would say that it does nothing */}
+      {pct !== null && (
+        <div style={{ height: '3px', marginTop: '0.35em', borderRadius: '2px', background: 'var(--border)' }}>
+          <div style={{ height: '100%', width: `${Math.min(100, Math.max(0, pct))}%`, borderRadius: '2px', background: 'var(--text-secondary)' }} />
+        </div>
+      )}
     </div>
   );
 }

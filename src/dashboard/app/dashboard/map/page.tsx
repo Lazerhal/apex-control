@@ -152,7 +152,8 @@ export default function MapPage() {
   useEffect(() => {
     if (!full) return;
     const changed = () => { if (!document.fullscreenElement) setFullNow(false); };
-    const pressed = (e: KeyboardEvent) => { if (e.key === 'Escape') setFullNow(false); };
+    // In the Go to list, Escape closes the list
+    const pressed = (e: KeyboardEvent) => { if (e.key === 'Escape' && !(e.target instanceof HTMLSelectElement)) setFullNow(false); };
     document.addEventListener('fullscreenchange', changed);
     document.addEventListener('keydown', pressed);
     const before = document.body.style.overflow;
