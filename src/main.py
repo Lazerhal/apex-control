@@ -15,8 +15,10 @@ from src.api.routers import (decisions, kill_score, prompt_archive, prototype_sc
 from src.api.routers import auth as auth_router
 from src.api.routers import claude_tokens, credit_watchdog, gpu_backlog, ledger
 from src.api.routers import (austin, connector, friction, grok, idea_intake, idea_scores,
-                             ventures, weekly)
+                             images, nexus, venture_shop, ventures, weekly)
+from src.connector import web as connector_web
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
+from src.images import reset_maker
 from src.scheduler.service import scheduler_running
 
 settings = get_settings()
@@ -30,8 +32,11 @@ async def lifespan(app: FastAPI):
         print("APEX_INTERNAL_KEY is not set: bot authentication is disabled")
     if not settings.apex_owner_bot_key:
         print("APEX_OWNER_BOT_KEY is not set: owner decisions come only from the dashboard")
-    async with scheduler_running():
+    async with scheduler_running(), connector_web.listening():
         yield
+    # After the scheduler, whose images job would start it again. An image being made lets go of the
+    # GPU, and is made after the restart
+    await reset_maker()
     print("APEX Control shutting down")
 
 app = FastAPI(
@@ -99,6 +104,7 @@ app.include_router(idea_specs.router, dependencies=[Depends(get_current_user_or_
 app.include_router(idea_repos.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(idea_gates.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(ventures.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(venture_shop.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(dashboard.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(costs.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(claude_tokens.router, dependencies=[Depends(get_current_user_or_bot)])
@@ -122,9 +128,11 @@ app.include_router(approvals.router, dependencies=[Depends(get_current_user_or_b
 app.include_router(approvals.control_router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(machine.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(gpu.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(images.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(weekly.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(friction.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(grok.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(nexus.router, dependencies=[Depends(get_current_user_or_bot)])
 # The two routes the Windows agent's own key opens too: its readings and its GPU hold
 app.include_router(machine.agent_router, dependencies=[Depends(get_current_user_bot_or_morpheus)])
 app.include_router(gpu.agent_router, dependencies=[Depends(get_current_user_bot_or_morpheus)])

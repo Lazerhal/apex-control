@@ -23,6 +23,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/scout/` — Scout: web research with sources, and scans of where the live projects' audience is and what their competitors do
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
+- `src/images.py` — Image generation: images for the projects' sites and posts, made on this PC's GPU
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
 - `src/gpu_backlog/` — Nightly GPU backlog: the search index, and which kinds of work this PC's models can do
 - `src/site_look.py` — Oracle's daily look at the live pages, with pictures by `src/browser.py`
@@ -32,8 +33,9 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
 - `src/daily_findings.py` — Oracle's daily findings: a look each morning across everything APEX stores
+- `src/nexus.py` — Nexus's map: every module and project, its state, and the traffic between them, for the Map page
 - `src/ventures/` — Ventures: the business roles, and the drafts they prepare for your OK
-- `src/connector/` — The Claude connector: Claude sessions on this PC read APEX and propose changes
+- `src/connector/` — The Claude connector: Claude sessions read APEX and, on this PC, propose changes
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
   project's costs, dependencies and status
 
@@ -777,6 +779,7 @@ reject - Reject a request: /reject A-n, optionally with a reason
 confirm - Finish approving an L3 request: /confirm A-n code, within 60 seconds
 promote - Move an action type up a level after a clean record: /promote type
 ventures - Drafts for your OK: /ventures, or /ventures A-n for one to copy
+lead - Draft a message for the machine shop: /lead reply their message; /lead shows the other ways
 pause - Pause APEX: no new builds, no overnight batch, nothing approved automatically
 resume - Go on after /pause
 gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
@@ -1125,6 +1128,7 @@ copy. An approved newsletter also goes into Listmonk, as a draft campaign that o
 | CFO | Ledger | costs a month, income of the last 30 days, what renews within 14 days | |
 | COO | Sentinel and Forge | failing checks, machine alerts, jobs that went wrong, Forge requests that failed or wait for your review | |
 | CMO | the local model, Scout | how the last looks for promotion and newsletters went | how a live project could be promoted, and newsletter issues |
+| CRO | the local model | which of the machine shop's facts aren't written down yet | messages to the shop's leads and customers, when you ask |
 
 Each role also shows the approval requests that belong with it (`oracle` and `idea` with the CEO, `ledger`
 and `money` with the CFO, and so on). They are decided on the Approvals page as always.
@@ -1229,6 +1233,52 @@ Set up, once:
 Every campaign goes out with Listmonk's default sender and template. Before a second project's list is used,
 look at the sender of its first draft in Listmonk: it has to be that project's own address.
 
+### The machine shop's messages (CRO)
+
+The CRO drafts one message at a time, to one person or business you name, and only when you ask: a reply to
+a message you paste, a follow-up on a draft you approved (or on a message you paste), or a first message to
+a business. It reads no mailbox, looks up nobody and has no list. There is no quote list and no reminder.
+
+1. **Write the shop's facts down once**, under "The machine shop" on the Ventures page: its name, what it makes,
+   its machines, its area, what else a draft may say, and how you sign. They are kept in a file on this PC,
+   `~/.local/state/apex/shop.json` (`VENTURES_SHOP_FILE`), that only your user can read. They are in no database, so
+   the nightly backup doesn't have them.
+2. **Ask for a draft** there, or in Telegram:
+
+   ```
+   /lead reply <their message>
+   /lead reply say <your words, in one line>
+   <their message on the next lines>
+   /lead followup A-12
+   /lead followup A-12 say <your words, in one line>
+   <what they wrote since, if anything>
+   /lead new <business>: <your words, in one line>
+   ```
+
+   Only what stands after `say`, or after the business and its colon, on that line counts as yours. All else you
+   paste is theirs, so a price in it is never taken for one you gave.
+
+3. It comes as a request of type `outreach.reply`, `outreach.followup` or `outreach.intro`. Read it on the page or
+   with `/ventures A-n`, change what you like, approve it, copy it and send it yourself.
+
+**Where a promise may come from.** A price, a date, a tolerance, another number, a process or material the shop
+works with, and a yes or no to the job are taken only from the facts and from your own words. What you rule out ("no
+titanium", "don't take the job") backs nothing, and a maybe or an "if" only a line that leaves it open too. What the other side wrote may only be repeated as theirs ("you asked
+for 40 by March 3"), also in later follow-ups. The model writes `[fill in: ...]` where it lacks something. Code then
+checks each sentence (`src/ventures/shop_checks.py`) and has the model try once more. What it still can't trace to you
+goes between `[check: ...]`: it marks whatever it can't tell, so a harmless line gets a mark now and then. The page
+counts these places. The checks go by words, and two true facts can still be joined into one that isn't ("we weld" and
+"we use titanium"), so read the whole draft before you approve it.
+
+**Who gets to see it.** Only the `local` model on this PC gets these words, never Grok, Nemotron or Claude. The
+role is `private`: the request's title and description, Austin's notice, `/api/approvals`, events and logs say only
+that a draft is there. The words themselves, with what you pasted, are in the request in APEX's database, and the API
+gives them to you alone (your dashboard login, or Austin with your key). Telegram is the one way out of this PC: what
+you send with `/lead`, and a draft you open with `/ventures A-n`, pass through its servers. On the page they don't.
+
+A draft is written in the background, five at once at most. While the GPU is held (`/gpu`) none is: Austin says so, and
+what you typed can be put back in the form. One that is being written when `apex-api` restarts is lost: ask again.
+
 ### Adding a role, or a kind of draft
 
 1. Write `src/ventures/<id>.py` with a `Role` (`src/ventures/base.py` says what each field is): `kinds` are the
@@ -1238,7 +1288,8 @@ look at the sender of its first draft in Listmonk: it has to be that project's o
 2. Name it in `ROLES` in `src/ventures/roles.py`. The page, Telegram and the API take it from there.
 3. File drafts with `drafts.file(db, Draft(role=..., kind=..., where=..., text=..., why=..., sources=[...]),
    project)`. What only the role needs (which lead, which list) goes in `details`. It is stored in the
-   approval request, which anyone signed in to the dashboard can read.
+   approval request, which anyone signed in to the dashboard can read, unless the role is `private`: then only
+   you get its drafts, and its requests say nothing of what is in them.
 
 A part that is to act on an approved draft takes requests with `status = 'approved'`, a level other than L1 and
 no `outcome`, sends exactly `drafts.of(req).text`, and reports the outcome (`approvals.record_outcome`). A
@@ -1250,8 +1301,9 @@ leaves the outcome to him. Then a failure is only tried again.
 ## Claude connector
 
 Claude sessions on this PC can read APEX and propose changes to it, over MCP (Model Context Protocol).
-It is off until its keys are set, and it has two, so that each half can be given, switched off and
-replaced by itself:
+Claude on the web can read it too, through a door of its own (below). It is off until its keys are set,
+and it has two, so that each half can be given, switched off and replaced by itself. The door for the web
+takes neither of them and has a switch of its own:
 
 | Key | Tools | What they do |
 | --- | --- | --- |
@@ -1259,7 +1311,7 @@ replaced by itself:
 | `APEX_CONNECTOR_PROPOSE_KEY` | `propose_note`, `propose_task`, `propose_change`, `my_proposals` | file an approval request, and say what came of it |
 
 No tool approves, confirms, rejects, deploys, merges, changes a setting or touches the PC. Neither key
-opens the other half or anything else in APEX, and no other key or sign-in opens the connector.
+opens the other half or anything else in APEX, and no other key or sign-in opens the connector here.
 
 ### Setting it up (once)
 
@@ -1338,11 +1390,67 @@ read key can't write and the propose key can only ask you.
 Each call is an event, `connector.call`, with the tool, the project, how it went and how long it took,
 never what was asked, found or proposed. A key may make 120 requests a minute (30 for proposing).
 
-### Not from the web yet
+### Claude on the web
 
-It answers this PC only. Whatever comes through the Cloudflare tunnel, or from a web page, gets a 404,
-with the right key too. Claude on the web and cloud tasks connect from Anthropic's servers, so for them
-it needs an address of its own on the tunnel and a sign-in there: a second step, with its own PR.
+The keys work on this PC only: whatever comes through the Cloudflare tunnel, or from a web page, gets a
+404 at `/api/connector/mcp`, with the right key too. Claude on the web, on your phone and in cloud tasks
+connects from Anthropic's servers, so it has a door of its own (`src/connector/web.py`):
+
+- **Reading only.** The same nine tools, with the same things left out. It has no way to propose.
+- **One address.** `https://claude.lazerhal.dev` leads to a second listener, `127.0.0.1:8160`, that holds
+  nothing but those tools. It is not a route of APEX's API, so a mistake in the tunnel's settings can't
+  make the rest of APEX reachable there.
+- **You only.** Cloudflare Access asks for your sign-in, as at `apex.lazerhal.dev`, and hands Claude a pass
+  for it (Managed OAuth). Access signs a statement of who it let in, and APEX checks it on every request:
+  from your team, for this one application, still valid, with your address. Without Access in front, or
+  with any other sign-in or key, the answer is 403.
+- **Off by default.** Nothing listens until all four settings are in `.env`. A missing or misspelt one
+  keeps it closed, and APEX says which one when it starts.
+
+Setting it up, once. Access comes first, so the address is never on the internet without it:
+
+1. In the Cloudflare dashboard: Zero Trust, Access controls, Applications, **Create new application**,
+   **Self-hosted and private**. Public hostname: `claude` and `lazerhal.dev`, path empty. Policy: the one
+   `apex.lazerhal.dev` has (look that it allows only you). Create it.
+2. Open it again (Edit) and, under **Advanced settings**, turn on **Managed OAuth**. Allowed redirect URIs:
+   `https://claude.ai/api/mcp/auth_callback`. Leave "Allow localhost clients" and "Allow loopback clients"
+   off. Save.
+3. On the same page, **Additional settings**, copy the **Application Audience (AUD) Tag**. The team's name is
+   the first part of the address where you sign in, `<team>.cloudflareaccess.com`. Then, on this PC. It asks
+   for the three values (none is a secret):
+
+       cd ~/repos/apex-control && {
+         read -rp 'Team, the part before .cloudflareaccess.com: ' TEAM
+         read -rp 'AUD tag: ' AUD
+         read -rp 'The email address you sign in to Cloudflare Access with: ' EMAIL
+         sed -i '/^APEX_CONNECTOR_WEB_/d' .env
+         echo >> .env
+         printf 'APEX_CONNECTOR_WEB_%s\n' "HOST=claude.lazerhal.dev" \
+           "TEAM=$TEAM.cloudflareaccess.com" "AUD=$AUD" "EMAIL=$EMAIL" >> .env
+         sudo systemctl restart apex-api
+       }
+
+4. Zero Trust, Networks, Tunnels, `apex-build-node`, **Published application routes**, add one: subdomain
+   `claude`, domain `lazerhal.dev`, path empty, service `HTTP`, URL `127.0.0.1:8160`.
+5. Check it. Four lines should say `ok`:
+
+       cd ~/repos/apex-control && .venv/bin/python -m src.connector.web
+
+6. In Claude (claude.ai): Customize, Connectors, **Add**, **Add custom connector**. Name `APEX`, address
+   `https://claude.lazerhal.dev`. Connect, and sign in on the Cloudflare page. In a new chat, turn it on and ask
+   "What is open on APX in APEX?".
+
+If Claude doesn't connect, APEX's log says why it refused a sign-in: `sudo journalctl -u apex-api --since
+'10 min ago' | grep 'Claude connector'`. Only a GET is refused without a line, since Claude tries one by
+itself. With no line there, the request most likely never came: look at the tunnel's route, and at Security,
+Settings, AI bots for `lazerhal.dev`, since blocking AI bots also blocks Claude's connector.
+If Claude finds no sign-in, try `https://claude.lazerhal.dev/mcp`, which is the same door.
+
+**To switch it off:** take the tunnel's route away in Cloudflare, or take the four `APEX_CONNECTOR_WEB_`
+lines out of `.env` and restart `apex-api`. Either one closes it. Then remove the connector in Claude.
+
+What it gives goes to Anthropic's servers, as what Claude Code reads does. A call is the same
+`connector.call` event, by `claude:web`, and it may make 120 requests a minute.
 
 ## Model router
 
@@ -1367,7 +1475,7 @@ after the last one), with the measurements behind them.
 
 `src/gpu_broker.py` is one queue for every job on this PC's GPU. Every call to a model on this PC
 waits for its turn there: the `local` model (Scout, local reviews, the overnight batch), the
-`vision` model (pictures sent to Austin), Hermes, semantic search and the nightly GPU backlog.
+`vision` model (pictures sent to Austin), Hermes, semantic search, image generation and the nightly GPU backlog.
 
 - **Interactive before batch.** Austin's replies (Hermes, `/scout private`, Scout falling back to the
   local model, pictures) and a semantic search go ahead of the overnight batch, the local reviews
@@ -1375,7 +1483,7 @@ waits for its turn there: the `local` model (Scout, local reviews, the overnight
   Hunter never waits behind it.
 - **One model at a time.** Jobs for the loaded model share its two slots. A job for another model
   (qwen3:14b for `local`, gpt-oss:20b for Hermes, qwen3-vl:8b-instruct for `vision`,
-  qwen3-embedding:0.6b for semantic search) waits until the GPU is clear.
+  qwen3-embedding:0.6b for semantic search) waits until the GPU is clear. So do images, which ComfyUI makes.
 - **Memory first.** Before a model is loaded, the broker reads the card's free memory with
   `nvidia-smi` (under WSL it counts what Windows and its games use too) and what Ollama has loaded,
   and waits until the model fits. Without `nvidia-smi` that check is left out.
@@ -2386,6 +2494,62 @@ after). The full test is a real one: the UPS unplugged from the wall, with `UPS_
 a short `UPS_CANCEL_MINUTES`. The drill refuses to start during a real outage, and the job takes
 no round while it runs.
 
+## The Nexus map
+
+The Map page (`/dashboard/map`) shows every module of APEX in 3D, your projects around them and the traffic
+between them, with the same in a list under it. Core is the glass ball in the middle. Height says what a
+module is for: on top how you steer APEX (Austin, the dashboard), in the middle what does the work, below
+what watches the sites and runs the PC. Tap anything and the camera flies there; drag to turn the map.
+
+**Colors.** A project has its own color, by the order the projects were made in, and its events carry it.
+Orange says one thing: it waits for your OK (an open approval request, at its project, or at the module that
+asked; not an L1, which only suggests). Red needs a look. The modules are the color of glass. Twelve projects are shown at most: those
+being built or waiting for your OK first, then those that changed last.
+
+**Full screen** is made for a TV or a spare monitor: the map in the middle, and at the sides what waits for
+your OK, the work now, the events, the projects and the PC's readings. `/dashboard/map?full=1` opens it at
+once, for a bookmark. While 3D is off, the lists take the map's place. Requests show their number (A-31) and
+never their title, as it hangs in a room.
+
+**Traffic is events, and nothing else.** `GET /api/nexus` (`src/nexus.py`) reads the last 24 hours of the
+`events` table. Each event names the part that wrote it (`source`), the module it belongs to and, for some,
+who asked (`actor`); `travel()` turns those into "from this module to that one". An event that names
+only one end is that module's own work and draws no line. One that names a project goes on from its module
+to that project. So two things are left out on purpose: requests
+that don't say who made them, and the good runs of jobs that run many times a day, which write no event
+(the list still says when a module's jobs last ran). A payload never leaves the API.
+
+A new part that writes events goes into `SOURCES` there, or `OUTSIDE` if it is no module; a test fails
+until it does. A new module also gets a place in `SPOTS` (`src/dashboard/lib/nexus.ts`).
+
+**States in words.** Needs a look: a job failed, missed its run or was cut off, the scheduler or the Forge
+queue stands still, a machine alert is open, or the readings from Windows stopped within the last week. Paused: `/pause`, or Hermes while a game
+runs. Working: a job or a build runs, or requests wait. Fine, or Quiet when nothing was logged for a day.
+
+**Live.** The page listens to the event stream (`/api/events/stream`), and asks for the map again when an
+event comes, at most twice a second, and once a minute besides. A new event travels its line as a bright
+dot, red when it ended in an error. The smaller dots on a line are its events of the last 15 minutes, going
+round (24 at most), with ten more and twice as fast while work runs there: a build, or a scheduled job.
+The specks in the ball are the day's events, 600 at most. While the tab is hidden nothing runs, the stream included; what
+happened meanwhile, or while the PC slept, is in the counts and never travels late.
+
+**It gives way.** The map turns slowly and is drawn 30 times a second at most, with no more pixels than a
+2560 by 1440 screen has. "Stand still" on the page stops that for good on that device: then it is drawn
+only when something changed. In a hidden tab, or scrolled away, it isn't drawn. How much it may do follows
+the GPU broker:
+
+| On the PC | The map |
+| --- | --- |
+| A `gaming` hold (`/gpu gaming`, or Morpheus sees a game), or a shutdown after a power loss | No 3D: the list. "Show 3D anyway" draws it standing still, for another device, until the game ends or the tab is hidden |
+| An `in_use` hold, a model at work, Quiet Build or Covert mode, or the card over 70% busy | 3D, standing still: a line lights up when an event passes |
+| Anything else | 3D, with events that travel |
+
+A device that asks for less motion gets the list first. One that can't run 3D, or only on its
+processor, gets the list. The 3D comes from three.js (MIT), about 140 KB, loaded only on this page. The glow is made of
+soft round pictures, with no shader and no pass over the finished frame.
+
+There is nothing to set up.
+
 ## GitHub ingestor and the Integrations page
 
 Sentinel's GitHub ingestor (`src/github_ingest.py`, the `github-ingest` job) runs every 30 minutes.
@@ -2695,6 +2859,44 @@ receipts).
    ```sh
    cd ~/repos/apex-control && .venv/bin/python -m src.site_look --page https://geargamedaily.com --keep /tmp/look.png
    ```
+
+## Image generation
+
+The **Images** page makes images for your sites and posts on this PC's GPU, for nothing. Say what should be in
+it, pick a project, a shape (square, 3:2, 16:9 or upright) and how many (up to 4). Each is kept with its
+prompt and its project, to look at, download as a PNG or delete. **Use again** fills the form in from one.
+Nothing is posted anywhere, and neither a prompt nor an image leaves the PC.
+
+ComfyUI makes them with Z-Image Turbo, whose licence (Apache 2.0) allows business use. The setup, which has to
+be done once, the licences and why these two: [infra/images/README.md](infra/images/README.md). **It is off**
+until `IMAGE_GENERATION=true`.
+
+**It gives way.** Images wait in a queue of their own and run as batch work on the GPU broker:
+
+- Your own questions go first. One that you ask while images are made waits for the image going now (seconds),
+  not for the rest. Starting ComfyUI and reading the model from disk take longer, and a question stops those.
+- Nothing is made while a `/gpu` hold is on, while APEX is paused, or while another program keeps the card busy
+  (20% or more). A hold that starts stops the image going now within seconds, and that image is made again later.
+  A game sets one by itself if the Windows agent knows it (`games` in its settings); for any other, send
+  `/gpu gaming` first. Without a hold, a game is only noticed before a turn and between two images. The page says
+  what the queue waits for, and APEX looks again every minute.
+- An image that runs out of the card's memory, or whose ComfyUI goes away, is tried three times in all. With less
+  than 500 MB free on the disk nothing is made, and the chat model stays on the card.
+- The chat model is taken off the card first and ComfyUI ends after each turn, so the chat model loads again on the
+  next question. That takes it its usual few seconds.
+
+**Before you use one:** look at hands, words and small parts, which a model gets wrong. An image can look like a
+real product, person or place that isn't there: don't show one as a photo of something you sell or reviewed. In
+the US an image that only an AI made has no copyright, so don't make a logo you want to protect this way.
+
+**For other parts of APEX:** `POST /api/images` with `prompt`, and if wanted `project` (its key), `shape`
+(`square`, `landscape`, `wide`, `portrait`), `count` and `seed`, answers at once with the images' ids. `GET
+/api/images/{id}` gives the `status` (`waiting`, `making`, `made` or `failed`, with why) and `GET
+/api/images/{id}/file` the PNG (`?small=true`: a small copy). `GET /api/images?project=KEY` lists them and `DELETE
+/api/images/{id}` removes one for good. At most 24 wait at a time. The same seed, prompt and shape give the same image.
+
+The images are files in `IMAGES_DIR` (`~/.local/state/apex/images`), with no copy in the nightly backup. The prompts are
+in those files only: `model_runs` gets an `image.make` row without them, and a PNG holds the picture alone.
 
 ## Grok review
 
@@ -3055,7 +3257,7 @@ link and no @.
 `forge-pages.json` at the repo's top names each page's own files and how to run the site; what those files
 import is followed. A change that no page or more than four pages use, like the stylesheet, is looked
 at on the first page. The file is read from the branch the PR goes into, so a PR can't change what is run.
-A repo without it gets no pictures. The made-up answers are `src/dashboard/page-answers.json`. A test compares them with the API;
+A repo without it gets no pictures. The made-up answers, and the pictures for the Images page, are `src/dashboard/page-answers.json`. A test compares them with the API;
 when it fails, or a page asks for something new, write them again and commit the file:
 
 ```sh

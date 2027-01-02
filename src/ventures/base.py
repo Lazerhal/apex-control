@@ -36,6 +36,9 @@ class Role:
     after: str = READY_TO_COPY
     # The same for a kind of draft that has another end
     after_kind: Mapping[str, str] = field(default_factory=dict)
+    # Its drafts are about people outside. Then the words are for Hunter alone: the request's title and
+    # description don't have them, and only he gets them from the API (drafts.for_everyone)
+    private: bool = False
 
     def what_follows(self, kind: str, level: str) -> str:
         # At L1 APEX carries nothing out, so his approval only makes the words his to copy

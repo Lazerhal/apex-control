@@ -38,6 +38,7 @@ class VentureDraft(BaseModel):
     kind: str
     kind_name: str
     project_key: Optional[str]
+    private: bool            # only Hunter gets this one
     where: str
     subject: Optional[str]
     text: str

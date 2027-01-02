@@ -3,6 +3,8 @@ import { type CSSProperties, useCallback, useEffect, useRef, useState } from 're
 import Link from 'next/link';
 import { ApiError, apiFetch } from '@/lib/api';
 import { ago } from '@/lib/approvals';
+import { ShopDesk } from '@/components/shop-desk';
+import { openPlaces } from '@/lib/venture-shop';
 import {
   type Copied,
   type Edit,
@@ -163,6 +165,11 @@ function DraftCard({ draft, busy, onStep }: {
         </div>
       )}
 
+      {(draft.state === 'waiting' || draft.state === 'ready') && openPlaces(draft) > 0 && (
+        <div style={{ fontSize: '12px', color: '#F59E0B', marginBottom: '6px' }}>
+          {openPlaces(draft) === 1 ? 'One place is' : `${openPlaces(draft)} places are`} yours to fill in or check before you send it: see the square brackets.
+        </div>
+      )}
       {draft.why && <div style={{ ...muted, overflowWrap: 'anywhere' }}>Why: {draft.why}</div>}
       {draft.sources.length > 0 && (
         <details style={{ ...muted, marginTop: '4px' }}>
@@ -307,6 +314,8 @@ export default function VenturesPage() {
           <RoleCard key={r.id} role={r} drafts={data.drafts} active={r.id === role} onPick={() => setRole(r.id === role ? null : r.id)} />
         ))}
       </div>
+
+      <ShopDesk drafts={data.drafts} onDraft={load} />
 
       {SECTIONS.map(section => {
         const drafts = draftsIn(data.drafts, section.states, picked?.id ?? null);

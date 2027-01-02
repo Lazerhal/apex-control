@@ -38,6 +38,7 @@ export type VentureDraft = {
   kind: string;
   kind_name: string;
   project_key: string | null;
+  private: boolean; // its words are only for the owner's login
   where: string;
   subject: string | null;
   text: string;

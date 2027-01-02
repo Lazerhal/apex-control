@@ -89,6 +89,11 @@ async def covert_batch() -> None:
     await start_in_covert()
 
 
+async def images() -> str:
+    from src.images import run_job
+    return await run_job()
+
+
 async def weekly_review() -> str | None:
     from src.weekly_review import run_job
     return await run_job()
@@ -525,6 +530,13 @@ JOBS = (
         # A round starts nothing new after 8 minutes. One piece of work is at most 5 questions of 3
         # minutes, or a full index
         run=gpu_backlog, timeout_seconds=40 * 60, grace_seconds=10 * 60, module="ledger", quiet=True),
+    JobSpec(
+        id="images", name="Image generation",
+        description="Goes on with the images that wait, after a hold on the GPU or a restart. Does "
+                    "nothing until IMAGE_GENERATION is true.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        # Only starts the work, which goes on in the background
+        run=images, timeout_seconds=30, grace_seconds=60, quiet=True),
     JobSpec(
         id="site-look", name="Look at the live pages",
         description="Takes a picture of each project's live page, has the vision model on this PC "
