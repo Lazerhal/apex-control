@@ -56,5 +56,5 @@ export default function NexusView({ map, trips, moving, selected, onSelect, onPr
   useEffect(() => { scene?.select(selected); }, [scene, selected]);
   useEffect(() => { if (trips !== before) scene?.travel(trips); }, [scene, trips, before]);
 
-  return <div ref={box} aria-hidden="true" style={{ position: 'relative', height: 'clamp(340px, 62vh, 640px)', overflow: 'hidden' }} />;
+  return <div ref={box} aria-hidden="true" style={{ position: 'relative', aspectRatio: '8 / 7', maxHeight: 'clamp(340px, 62vh, 640px)', width: '100%', overflow: 'hidden' }} />;
 }

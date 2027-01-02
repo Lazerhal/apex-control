@@ -33,7 +33,7 @@ function ModuleRow({ module, map, loadedAt, selected, onSelect }: {
     <li style={{ borderTop: '1px solid var(--border)', background: selected ? 'var(--bg-elevated)' : 'transparent' }}>
       <button onClick={onSelect} aria-pressed={selected} style={{
         width: '100%', minHeight: '44px', padding: '12px 18px', border: 'none', background: 'none', color: 'inherit', textAlign: 'left',
-        cursor: 'pointer', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '4px 20px', fontSize: '13px', lineHeight: 1.5,
+        cursor: 'pointer', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(210px, 100%), 1fr))', gap: '4px 20px', fontSize: '13px', lineHeight: 1.5,
       }}>
         <span>
           <b style={{ fontWeight: 600 }}>{module.name}</b>
@@ -42,11 +42,11 @@ function ModuleRow({ module, map, loadedAt, selected, onSelect }: {
         <span>
           <span style={{ color: state.color, fontWeight: 600 }}>{state.label}</span>
           <span style={{ display: 'block', fontSize: '12px', color: 'var(--text-secondary)' }}>{module.words}</span>
+          {module.last_at && <span style={{ display: 'block', fontSize: '12px', color: 'var(--text-secondary)' }}>Last active {ago(module.last_at, loadedAt)}</span>}
         </span>
         <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
           {links.length === 0 ? 'No traffic' : links.map(line => <span key={line} style={{ display: 'block' }}>{line}</span>)}
         </span>
-        <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{module.last_at ? `Last active ${ago(module.last_at, loadedAt)}` : ''}</span>
       </button>
     </li>
   );
@@ -108,9 +108,9 @@ export default function MapPage() {
           <section aria-label="3D map" style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '12px', marginBottom: '20px', overflow: 'hidden' }}>
             {draw.show && <NexusView map={map} trips={trips} moving={draw.moving} selected={selected} onSelect={pick} onProblem={setProblem} />}
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px 16px', padding: '12px 18px', borderTop: draw.show ? '1px solid var(--border)' : 'none', fontSize: '12px', color: 'var(--text-secondary)' }}>
-              <span style={{ flex: '1 1 320px', maxWidth: '85ch', lineHeight: 1.6 }}>
+              <span style={{ flex: '1 1 min(320px, 100%)', maxWidth: '85ch', lineHeight: 1.6 }}>
                 {draw.note && <span role="status" style={{ display: 'block', color: 'var(--text-primary)' }}>{draw.note}</span>}
-                {draw.show && 'On top is how you steer APEX, in the middle what does the work, and below what watches the sites and runs the PC. A dot travels a line when an event passes between two modules. Drag to turn it, and tap a module to see its lines.'}
+                {draw.show && <>On top is how you steer APEX, in the middle what does the work, and below what watches the sites and runs the PC. {draw.moving ? 'A dot travels a line' : 'A line lights up'} when an event passes between two modules. Drag to turn it, and tap a module to see its lines.</>}
               </span>
               {draw.offer && (
                 <button style={button} onClick={() => setAllowed(was => ({ ...was, [draw.offer as string]: true }))}>Show 3D anyway</button>

@@ -41,7 +41,7 @@ export const STATES: Record<NexusState, { label: string; color: string }> = {
   paused: { label: 'Paused', color: '#F59E0B' },
   working: { label: 'Working', color: '#3B82F6' },
   fine: { label: 'Fine', color: '#10B981' },
-  quiet: { label: 'Quiet', color: '#6B7280' },
+  quiet: { label: 'Quiet', color: '#9CA3AF' },
 };
 
 // ── Where the modules stand ───────────────────────────────────────
@@ -167,6 +167,19 @@ export function startLive(deps: LiveDeps): () => void {
   let loading: Promise<void> | null = null;
   let again = false;
 
+  const refreshQuietly = () => {
+    const mine = round;
+    refresh().catch(e => { if (mine === round) deps.onError(e); });
+  };
+  // Asks for the map in a moment. Every request but the first two of a start comes through here, so they
+  // are RING_MS apart at least, however fast or slow the answers are
+  const knock = () => {
+    ring ??= setTimer(() => {
+      ring = null;
+      refreshQuietly();
+    }, RING_MS);
+  };
+
   // One request at a time. Asked for while one runs, another follows it: that one may have been
   // answered before the event was written
   const refresh = (): Promise<void> => {
@@ -176,38 +189,28 @@ export function startLive(deps: LiveDeps): () => void {
     }
     const mine = round;
     const run = async () => {
-      do {
-        again = false;
-        let map: NexusMap;
-        try {
-          map = await deps.load();
-        } catch (e) {
-          if (again && mine === round) continue; // something happened since: that still has to be asked for
-          throw e;
-        }
-        if (mine !== round) return;
-        // No answer for a while, as when the PC slept or APEX was down: what came meanwhile isn't live
-        if (now() - answeredAt > 2 * POLL_MS) seen = null;
-        answeredAt = now();
-        const trips = newTrips(seen, map);
-        seen = new Set(map.recent.map(t => t.seq));
-        deps.onMap(map, trips);
-      } while (again);
+      const map = await deps.load();
+      if (mine !== round) return;
+      // No answer for a while, as when the PC slept or APEX was down: what came meanwhile isn't live
+      if (now() - answeredAt > 2 * POLL_MS) seen = null;
+      answeredAt = now();
+      const trips = newTrips(seen, map);
+      seen = new Set(map.recent.map(t => t.seq));
+      deps.onMap(map, trips);
     };
     const current: Promise<void> = run().finally(() => {
-      if (loading === current) loading = null;
+      if (mine !== round) return;
+      loading = null;
+      if (again) knock();
+      again = false;
     });
     loading = current;
     return current;
   };
-  const refreshQuietly = () => {
-    const mine = round;
-    refresh().catch(e => { if (mine === round) deps.onError(e); });
-  };
 
   const nextPoll = () => {
     poll = setTimer(() => {
-      refreshQuietly();
+      knock();
       nextPoll();
     }, POLL_MS);
   };
@@ -226,11 +229,7 @@ export function startLive(deps: LiveDeps): () => void {
       },
       createSource: deps.createSource,
       onEvents: (update: (current: ApexEvent[]) => ApexEvent[]) => {
-        if (update([]).length === 0 || ring !== null) return;
-        ring = setTimer(() => {
-          ring = null;
-          refreshQuietly();
-        }, RING_MS);
+        if (update([]).length > 0) knock();
       },
       onStatus: deps.onStatus,
       setTimer: deps.setTimer,

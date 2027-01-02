@@ -22,6 +22,7 @@ const BAD_COLOR = new Color('#EF4444');
 export const START = { turn: 0.1, tilt: 0.37 };
 const TILT = { min: -0.2, max: 1.1 };
 const NARROW = 480; // pixels: below this, only names fit beside each other; the color still says the state
+const TINY = 280; // below this not even names fit: they are in the list
 
 type Node = { mesh: Mesh<IcosahedronGeometry, MeshStandardMaterial>; label: HTMLDivElement; line: HTMLDivElement; dot: HTMLSpanElement; word: HTMLSpanElement; at: Vector3; size: number };
 type Line = { link: NexusLink; curve: QuadraticBezierCurve3; tube: Mesh<TubeGeometry, MeshBasicMaterial>; head: Mesh<ConeGeometry, MeshBasicMaterial>; litUntil: number; bad: boolean };
@@ -31,11 +32,12 @@ const key = (sender: string, receiver: string) => `${sender}>${receiver}`;
 
 // How far back the camera stands so that the whole map fits the width too
 export function cameraDistance(aspect: number): number {
-  return Math.min(34, 16.5 * Math.max(1, 1.55 / Math.max(aspect, 0.1)));
+  return 15 * Math.max(1, 1.6 / Math.max(aspect, 0.1));
 }
 
 export function placeCamera(camera: PerspectiveCamera, aspect: number, turn: number, tilt: number): void {
-  const far = cameraDistance(aspect);
+  // A little farther back the more it is turned: seen from behind, the modules reach wider
+  const far = cameraDistance(aspect) * (1 + 0.3 * (1 - Math.cos(turn - START.turn)));
   camera.aspect = aspect;
   camera.position.set(Math.sin(turn) * Math.cos(tilt) * far, Math.sin(tilt) * far, Math.cos(turn) * Math.cos(tilt) * far);
   camera.lookAt(0, 0, 0);
@@ -55,7 +57,7 @@ export function linkCurve(from: Vector3, to: Vector3): QuadraticBezierCurve3 {
 export class NexusScene {
   private renderer: WebGLRenderer;
   private scene = new Scene();
-  private camera = new PerspectiveCamera(42, 1, 0.1, 100);
+  private camera = new PerspectiveCamera(42, 1, 0.1, 400);
   private solid = new IcosahedronGeometry(1, 1);
   private ballShape = new SphereGeometry(0.13, 12, 8);
   private headShape = new ConeGeometry(0.1, 0.3, 8);
@@ -97,12 +99,16 @@ export class NexusScene {
       if (!this.gone) this.on.lost();
     });
     this.listenToTurning(canvas);
+    // A hidden tab: what was on its way or lit would otherwise go on when it is looked at again
+    this.listen(document, 'visibilitychange', () => {
+      if (document.hidden) this.calm();
+    });
     const sizes = new ResizeObserver(() => this.resize());
     sizes.observe(box);
     const views = new IntersectionObserver(entries => {
       this.inView = entries[entries.length - 1].isIntersecting;
       if (this.inView) this.ask();
-      else this.dropTrips(); // scrolled away: what would have travelled is in the counts
+      else this.calm(); // scrolled away: what would have travelled is in the counts
     });
     views.observe(box);
     this.cleanups.push(() => sizes.disconnect(), () => views.disconnect());
@@ -286,6 +292,13 @@ export class NexusScene {
     this.ask();
   }
 
+  private calm(): void {
+    for (const line of this.lines.values()) line.litUntil = 0;
+    this.dimLater();
+    this.paint();
+    this.dropTrips();
+  }
+
   // ── Looks: what is picked, lit or dimmed ──
 
   private paint(): void {
@@ -307,13 +320,14 @@ export class NexusScene {
   private dimLater(): void {
     if (this.dimTimer !== null) clearTimeout(this.dimTimer);
     this.dimTimer = null;
-    const last = Math.max(0, ...[...this.lines.values()].map(l => l.litUntil)) - performance.now();
-    if (last <= 0) return;
+    const now = performance.now();
+    const next = Math.min(...[...this.lines.values()].map(l => l.litUntil).filter(until => until > now));
+    if (next === Infinity) return;
     this.dimTimer = setTimeout(() => {
-      this.dimTimer = null;
       this.paint();
       this.ask();
-    }, last + 20);
+      this.dimLater(); // each line goes out at its own time
+    }, next - now + 20);
   }
 
   // ── Turning and picking ──
@@ -414,6 +428,7 @@ export class NexusScene {
       const spot = below.project(this.camera);
       node.label.style.transform = `translate(-50%, 0) translate(${((spot.x + 1) / 2) * width}px, ${((1 - spot.y) / 2) * height}px)`;
       node.line.style.display = width < NARROW ? 'none' : '';
+      node.label.style.display = width < TINY ? 'none' : '';
       node.label.style.zIndex = String(Math.round((1 - spot.z) * 10_000)); // the nearer one on top
     }
     if (this.trips.length) this.ask();

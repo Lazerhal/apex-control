@@ -117,6 +117,7 @@ function live({ hidden = false, load, answer = mapOf() } = {}) {
     h.timers.delete(found[0]);
     found[1].fn();
   };
+  h.poll = () => { h.fire(nexus.POLL_MS); h.fire(nexus.RING_MS); };
   h.waiting = ms => [...h.timers.values()].filter(t => t.ms === ms).length;
   h.event = seq => h.sources.at(-1).onmessage({ data: JSON.stringify({ id: `e${seq}`, seq, created_at: 'now' }) });
   h.show = shown => { h.hidden = !shown; for (const fn of h.watchers) fn(); };
@@ -159,10 +160,13 @@ describe('startLive', () => {
     assert.equal(h.loads, 1);
     answers[0](mapOf());
     await tick();
+    assert.equal(h.loads, 1); // not at once: two requests are never closer than RING_MS
+    h.fire(nexus.RING_MS);
     assert.equal(h.loads, 2);
     answers[1](mapOf());
     await tick();
     assert.equal(h.loads, 2);
+    assert.equal(h.waiting(nexus.RING_MS), 0);
   });
 
   test('asked for while a load fails, it loads once more', async () => {
@@ -172,17 +176,18 @@ describe('startLive', () => {
     h.fire(nexus.RING_MS);
     answers[0].fail(new Error('down'));
     await tick();
+    h.fire(nexus.RING_MS);
     assert.equal(h.loads, 2);
     answers[1].fail(new Error('down'));
     await tick();
-    assert.deepEqual([h.loads, h.maps.length], [2, 0]); // nothing new: the next poll tries again
+    assert.deepEqual([h.loads, h.maps.length, h.waiting(nexus.RING_MS)], [2, 0, 0]); // nothing new: the next poll tries again
     assert.ok(h.errors.length > 0);
   });
 
   test('looks again every minute, without an event', async () => {
     const h = live();
     await tick();
-    h.fire(nexus.POLL_MS);
+    h.poll();
     await tick();
     assert.equal(h.loads, 2);
     assert.equal(h.waiting(nexus.POLL_MS), 1);
@@ -220,7 +225,7 @@ describe('startLive', () => {
     for (const [pause, seq, travels] of [[nexus.POLL_MS, 5, [5]], [3_600_000, 6, []], [1000, 7, [7]]]) {
       h.now += pause;
       h.answer = mapOf({ recent: [trip(seq)] });
-      h.fire(nexus.POLL_MS);
+      h.poll();
       await tick();
       assert.deepEqual(h.maps.at(-1), travels);
     }
@@ -255,7 +260,7 @@ describe('startLive', () => {
     await tick();
     assert.equal(h.errors.length, 1);
     fail = false;
-    h.fire(nexus.POLL_MS);
+    h.poll();
     await tick();
     assert.equal(h.maps.length, 1);
   });
@@ -301,6 +306,18 @@ describe('where the modules stand', () => {
       }
     });
   }
+  test('turned any way, no module leaves the picture', () => {
+    for (const [width, height] of [[1155, 570], [900, 600], [548, 480], [320, 280]]) {
+      for (let turn = 0; turn < 6.3; turn += 0.1) {
+        const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 400);
+        scene.placeCamera(camera, width / height, turn, scene.START.tilt);
+        for (const [id, spot] of Object.entries(nexus.SPOTS)) {
+          const low = new THREE.Vector3(...spot).setY(spot[1] - 0.62).project(camera);
+          assert.ok(Math.abs(low.x) < 0.97 && Math.abs(low.y) < 0.97, `${id} at ${turn.toFixed(1)} in ${width} by ${height}`);
+        }
+      }
+    }
+  });
   test('a module the page does not know yet gets a place of its own', () => {
     assert.deepEqual(nexus.spotOf('core', 3), nexus.SPOTS.core);
     const spots = [nexus.spotOf('new', 13), nexus.spotOf('newer', 14), nexus.spotOf('toString', 15)];
@@ -336,12 +353,13 @@ function drawn() {
     forceContextLoss() { h.released++; h.listeners.webglcontextlost?.forEach(fn => fn({ preventDefault() {} })); }
   }
   const page = {
-    document: { createElement: element }, window: { devicePixelRatio: 3 }, performance: { now: () => h.now },
+    document: Object.assign(element(), { createElement: element, hidden: false }), window: { devicePixelRatio: 3 }, performance: { now: () => h.now },
     requestAnimationFrame: fn => h.frames.push(fn), cancelAnimationFrame: () => { h.frames = []; },
     ResizeObserver: class { observe() {} disconnect() {} },
     IntersectionObserver: class { constructor(fn) { h.inView = yes => fn([{ isIntersecting: yes }]); } observe() {} disconnect() {} },
     setTimeout: (fn, ms) => { h.timers.set(fn, ms); return fn; }, clearTimeout: fn => h.timers.delete(fn),
   };
+  h.hide = hidden => { page.document.hidden = hidden; h.listeners.visibilitychange.forEach(fn => fn()); };
   const file = readFileSync(`${root}lib/nexus-scene.ts`, 'utf8');
   const { outputText } = ts.transpileModule(file, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
   const compiled = { exports: {} };
@@ -409,6 +427,41 @@ describe('the scene', () => {
     h.now += 6000;
     h.scene.travel([trip(3)]);
     assert.equal(line.bad, false);
+  });
+  test('each lit line goes out at its own time', () => {
+    const h = drawn();
+    h.scene.setMap(mapOf({ links: [link('core', 'oracle'), link('core', 'hermes')] }));
+    h.scene.setMoving(false);
+    const opacity = id => h.scene.lines.get(id).tube.material.opacity;
+    const dim = () => {
+      const [[fn, ms]] = h.timers;
+      h.timers.clear();
+      h.now += ms;
+      fn();
+    };
+    h.scene.travel([trip(1)]);
+    h.now += 4000;
+    h.scene.travel([trip(2, 'core', { receiver: 'hermes' })]);
+    dim();
+    assert.deepEqual([opacity('core>oracle') < 1, opacity('core>hermes')], [true, 1]);
+    dim();
+    assert.ok(opacity('core>hermes') < 1);
+    assert.equal(h.timers.size, 0);
+  });
+  test('a hidden tab drops what was on its way and what was lit', () => {
+    const h = drawn();
+    h.scene.setMap(map);
+    h.run();
+    h.scene.travel([trip(1), trip(2)]);
+    h.run(200);
+    h.hide(true);
+    h.hide(false);
+    assert.ok(h.run(5000) <= 1);
+    h.scene.setMoving(false);
+    h.scene.travel([trip(3)]);
+    h.hide(true);
+    assert.equal(h.timers.size, 0);
+    assert.ok(h.scene.lines.get('core>oracle').tube.material.opacity < 1);
   });
   test('scrolled away it draws nothing', () => {
     const h = drawn();
