@@ -141,6 +141,12 @@ RULES = (
          starts="🔇 The speed of the {part} hasn't come in for {value}. Check it in "
                 "LibreHardwareMonitor ({sensor})",
          clears="✅ The speed of the {part} comes in again"),
+    Rule("silent_fan_speeds", "watch.silent.fan_speeds.for_min", "No speeds from Fan Control", over=0, clear=0,
+         minutes=1,
+         starts="🔇 Fan Control runs, but hasn't given the speeds of its own fans and pumps for {value}, so I "
+                "can't tell whether they turn. It still drives them. Restart Fan Control; if that doesn't "
+                "help, an update may have changed how it shares them ({sensor})",
+         clears="✅ Fan Control gives its speeds again"),
     Rule("fan_control_closed", "watch.fan_control.closed", "Fan Control closed", over=0, clear=0,
          minutes=3,
          starts="🌀 Fan Control isn't running, so no profile drives the fans: the board and the "

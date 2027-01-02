@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 SOURCE = "linux"  # worked out here, in WSL
 GPU_FAN = "gpu0.fan.rpm"
 RUNNING = "fan_control.running"
+SPEEDS = "fan_control.speeds"  # 1 when Fan Control gave the speeds of the fans only it sees
 
 SILENT_MINUTES = 10
 FRESH = 2             # minutes old at most, for a reading to count as now's
@@ -41,6 +42,7 @@ KNOWN_FOR = timedelta(days=14)  # a fan counts as one that turns if it did in th
 TURNS = 200           # rpm: it turned
 STOPPED = 50          # rpm and under: it stands still
 STOPPED_MINUTES = 5
+UNUSED_AFTER = 24     # hours of readings in which a fan never turned: a plug with nothing on it
 WARM, WARM_GPU = 60, 65  # °C from which a standing fan is wrong. Many GPU fans rest below about 60
 ASKED = 20            # percent: asked for less than this, a fan may stand still
 LOOK_BACK = timedelta(minutes=60)
@@ -165,11 +167,27 @@ async def turning_fans(db: AsyncSession, now: datetime) -> set[str]:
     return _turning[1]
 
 
-async def silent(db: AsyncSession, fans: set[str], now: datetime) -> dict[str, float | None]:
+_unused: tuple[datetime, set[str]] | None = None
+
+
+async def unused_plugs(db: AsyncSession, now: datetime) -> set[str]:
+    """The fan plugs with nothing on them: no turning in all the hours that are kept (store.HOURLY_DAYS),
+    at least UNUSED_AFTER of them. So a fan that stops is never taken for one. Looked up once an hour."""
+    global _unused
+    if _unused is None or not timedelta(0) <= now - _unused[0] < timedelta(hours=1):
+        hourly = MachineReadingHourly
+        found = await db.scalars(select(hourly.sensor).where(hourly.sensor.like("fan.%.rpm")).group_by(hourly.sensor)
+                                 .having(func.max(hourly.max_value) <= STOPPED, func.count() >= UNUSED_AFTER))
+        _unused = (now, set(found))
+    return _unused[1]
+
+
+async def silent(db: AsyncSession, fans: set[str], now: datetime, runs: bool | None) -> dict[str, float | None]:
     """Minutes since each thing last sent a reading, 0 while it sends: only once APEX itself has
     been reading all that time (not just after the PC woke up). With the whole Windows side silent,
     only that is said: of its sensors nothing can be told then (None), as of one never seen or
-    last seen before the readings that are kept."""
+    last seen before the readings that are kept. The same when Fan Control (runs: whether it does) no
+    longer gives its speeds: that is one thing, not one for each fan that came from it."""
     async def quiet(at: datetime | None) -> float | None:
         if at is None:
             return None
@@ -180,8 +198,17 @@ async def silent(db: AsyncSession, fans: set[str], now: datetime) -> dict[str, f
     found = {"gpu": await quiet(await store.sensor_last_seen(db, GPU))}
     if morpheus.configured():
         windows = found["windows"] = await quiet((await store.last_seen(db)).get("windows"))
-        for name, sensor in {"cpu": CPU, **{f"fan.{part_of(f)}": f for f in fans}}.items():
-            found[name] = None if windows != 0 else await quiet(await store.sensor_last_seen(db, sensor))
+        found["cpu"] = None if windows != 0 else await quiet(await store.sensor_last_seen(db, CPU))
+        given = await store.sensor_last_seen(db, SPEEDS, 1)
+        for fan in fans:
+            at = await store.sensor_last_seen(db, fan)
+            # It went silent when Fan Control's speeds did, so it is one of those
+            among = at and given and now - given > timedelta(minutes=FRESH) and abs(at - given) <= timedelta(minutes=FRESH)
+            found[f"fan.{part_of(fan)}"] = None if windows != 0 or among else await quiet(at)
+        if given:
+            # Closed, it gives none, and that is said on its own: the minutes count from its start
+            closed = await store.sensor_last_seen(db, RUNNING, 0)
+            found["fan_speeds"] = await quiet(max(given, closed or given)) if windows == 0 and runs else None
     return found
 
 
@@ -231,7 +258,7 @@ async def watch(db: AsyncSession, now: datetime | None = None) -> list[Reading]:
                   and temp in minutes[m] and power in minutes[m]] if on else []
         if kept and kept.get("usual"):
             values[f"watch.warm.{part}.at_c"] = warmer(part, steady, kept["usual"])
-    for name, minutes_silent in (await silent(db, fans, now)).items():
+    for name, minutes_silent in (await silent(db, fans, now, runs)).items():
         values[f"watch.silent.{name}.for_min"] = minutes_silent
     if runs is not None:
         values["watch.fan_control.closed"] = float(not runs)

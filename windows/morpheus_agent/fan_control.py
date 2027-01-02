@@ -6,15 +6,16 @@ APEX (src/machine/fan_check.py) asks for it with GET /fans, to say in Hunter's o
 to change. Only that is passed on, never the file itself.
 
 Fan Control has no published format for its .json files. What is read here is what real files hold:
-Main.Controls (the fans, each with its SelectedFanCurve), Main.FanCurves and Main.CustomSensors. A
-kind of curve this doesn't know is passed on as "other", with its name, and never guessed at.
+Controls (the fans, each with its SelectedFanCurve), FanCurves, CustomSensors and FanSensors, under
+Main in versions up to 286 at least and under FanControl in 291 (_main). A kind of curve this doesn't
+know is passed on as "other", with its name, and never guessed at.
 """
 import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .lhm import plain_id
+from .lhm import plain_id, plain_name
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_ITEMS = 64  # fans, curves, points and sensors: more than a PC has
@@ -52,6 +53,12 @@ def _name(value) -> str:
         return text
     # Fans and curves are matched by name, so two long ones that start the same stay two
     return f"{text[:NAME_CHARS - 9]}~{hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:8]}"
+
+
+def _main(data: dict) -> dict:
+    """The part with the fans and their curves."""
+    part = data.get("FanControl", data.get("Main"))
+    return part if isinstance(part, dict) else {}
 
 
 def _number(value) -> float | None:
@@ -114,6 +121,8 @@ def _curve(raw: dict, custom: dict[str, dict]) -> dict:
                       "max": raw.get("SelectedMixFunction") == 0}
     if (points := _points(raw.get("Points"))) is not None:
         return out | {"kind": "graph", "points": points}
+    if (always := _number(raw.get("Percent"))) is not None:
+        return out | {"kind": "flat", "points": [[0.0, always]]}
     for kind, keys in (
             ("trigger", ("IdleTemperature", "IdleFanSpeed", "LoadTemperature", "LoadFanSpeed")),
             ("auto", ("IdleTemperature", "MinFanSpeed", "LoadTemperature", "MaxFanSpeed")),
@@ -125,11 +134,43 @@ def _curve(raw: dict, custom: dict[str, dict]) -> dict:
     return out
 
 
+def _speed_sensor(control: dict) -> str | None:
+    """The id of the speed sensor of a fan Fan Control drives: the one paired with it, else the one the
+    Corsair plugin has for the same plug."""
+    paired = control.get("PairedFanSensor")
+    ident = paired.get("Identifier") if isinstance(paired, dict) else None
+    if isinstance(ident, str) and ident:
+        return plain_id(ident)
+    own = control.get("Identifier")
+    if isinstance(own, str) and own.startswith("CorsairLink/") and "/SpeedController/" in own:
+        return plain_id(own.replace("/SpeedController/", "/SpeedSensor/"))
+    return None
+
+
+def nicknames(configs: dict[str, str]) -> dict[str, list[str]]:
+    """What each fan's cards are called in Fan Control, by its speed sensor's id: its speed card's name,
+    then its control card's, config by config. One nobody changed is the sensor's own name. A config
+    that can't be read is left out."""
+    found: dict[str, list[str]] = {}
+    for where in configs.values():
+        try:
+            main = _main(_json(Path(where)))
+        except FanConfigError:
+            continue
+        cards = [(s.get("Identifier"), s) for s in _items(main.get("FanSensors"))]
+        cards += [(_speed_sensor(c), c) for c in _items(main.get("Controls"))]
+        for ident, card in cards:
+            name = card.get("NickName")
+            if isinstance(ident, str) and isinstance(name, str) and (name := plain_name(name)):
+                found.setdefault(plain_id(ident), []).append(name)
+    return found
+
+
 def parse(data: dict, rpm_sensors: dict[str, str] | None = None) -> dict:
     """The fans Fan Control drives in this config, and every curve they use. rpm_sensors: APEX's
-    name for each fan speed LibreHardwareMonitor shows, by its id (lhm.fan_ids)."""
-    main = data.get("Main")
-    if not isinstance(main, dict) or not isinstance(main.get("Controls"), list):
+    name for each fan speed it reads, by its sensor's id (lhm.fan_ids, fan_speeds.Names)."""
+    main = _main(data)
+    if not isinstance(main.get("Controls"), list):
         raise FanConfigError("it isn't a Fan Control config: it has no Controls")
     custom = {c["Identifier"]: c for c in _items(main.get("CustomSensors"))
               if isinstance(c.get("Identifier"), str)}
@@ -156,16 +197,14 @@ def parse(data: dict, rpm_sensors: dict[str, str] | None = None) -> dict:
         if manual is None and not isinstance(curve, dict):
             continue
         add(curve)
-        paired = control.get("PairedFanSensor")
-        ident = paired.get("Identifier") if isinstance(paired, dict) else None
         controls.append({
-            "name": _name(control.get("NickName") or control.get("Name")),
+            "name": _name(plain_name(str(control.get("NickName") or control.get("Name") or ""))),
             "id": _name(control.get("Identifier")),
             "curve": None if manual is not None else _name(curve.get("Name")),
             "manual": manual,
             "offset": _number(control.get("SelectedOffset")) or 0.0,
             "minimum": _number(control.get("MinimumPercent")) or 0.0,
-            "rpm_sensor": (rpm_sensors or {}).get(plain_id(ident)) if isinstance(ident, str) else None})
+            "rpm_sensor": (rpm_sensors or {}).get(_speed_sensor(control) or "")})
     used = set()
 
     def use(name, depth=0) -> None:
@@ -176,9 +215,13 @@ def parse(data: dict, rpm_sensors: dict[str, str] | None = None) -> dict:
     for control in controls:
         use(control["curve"])
     curves = [_curve(raw, custom) for name, raw in raws.items() if name in used]
+    window = data.get("MainWindow")
+    shows = isinstance(window, dict) and window.get("Fahrenheit") is True
     return {"controls": controls, "curves": curves,
-            # Shown in °F: whether the file's own figures are then °F too isn't known
-            "fahrenheit": main.get("Fahrenheit") is True}
+            # Shown in °F by an older version: whether the file's own figures are then °F too isn't known
+            "fahrenheit": main.get("Fahrenheit") is True,
+            # In 291 they stay °C, whatever the window shows
+            "shows_fahrenheit": shows or main.get("Fahrenheit") is True}
 
 
 def _when(path: Path) -> str:

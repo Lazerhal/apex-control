@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import fan_control, lhm, memory, power, presence, sleep_timers
+from . import fan_control, fan_speeds, lhm, memory, power, presence, sleep_timers
 from .actions import Runner
 from .apex import Apex, ApexError
 from .config import Config
@@ -17,6 +17,8 @@ from .server import make_server
 
 # 1 while Fan Control runs, else 0. Sent only once fan_control.configs lists a config
 FAN_CONTROL_SENSOR = "fan_control.running"
+# 1 when Fan Control gave its live speeds this round, else 0. Not sent while it is closed
+SPEEDS_SENSOR = "fan_control.speeds"
 MAX_READINGS = 200  # APEX takes at most this many in one request
 logger = logging.getLogger("morpheus")
 
@@ -43,7 +45,7 @@ def setup_logging(cfg: Config) -> None:
 class Agent:
     def __init__(self, cfg: Config, apex: Apex | None = None, runner: Runner | None = None,
                  read_tree=None, read_ups=power.read, running=presence.running_programs,
-                 read_memory=memory.read, read_sleep=sleep_timers.read):
+                 read_memory=memory.read, read_sleep=sleep_timers.read, read_speeds=fan_speeds.read):
         self.cfg = cfg
         self.apex = apex or Apex(cfg.apex_url, cfg.key)
         self.runner = runner or Runner(cfg)
@@ -51,11 +53,13 @@ class Agent:
         self.read_ups = read_ups
         self.read_memory = read_memory
         self.read_sleep = read_sleep
+        self.read_speeds = read_speeds
         self.running = running
         self.stopping = threading.Event()
         self._problems: dict[str, str | None] = {}
         self._last_game: str | None = None
         self._fan_ids: dict[str, str] = {}  # lhm.fan_ids of the last round
+        self._fan_names = fan_speeds.Names(Path(cfg.log_dir) / fan_speeds.NAMES_FILE if cfg.log_dir else None)
         self._cpu_sensor: str | None = None  # and its lhm.cpu_temp_id
 
     def readings(self) -> tuple[list[tuple[str, float]], list[str]]:
@@ -63,11 +67,13 @@ class Agent:
         fails doesn't keep the others' readings back."""
         found: list[tuple[str, float]] = []
         problems = []
+        board_read = False
         try:
             tree = self.read_tree()
             found += lhm.readings(tree, self.cfg.drive_letters, self.cfg.ignore_fans)
             self._fan_ids = lhm.fan_ids(tree, self.cfg.ignore_fans)
             self._cpu_sensor = lhm.cpu_temp_id(tree)
+            board_read = True
         except lhm.LhmError as e:
             problems.append(str(e))
         try:
@@ -78,6 +84,13 @@ class Agent:
             # Closed, Fan Control leaves the fans to the board: APEX alerts on 0
             exe = ntpath.basename(self.cfg.fan_control_exe).lower()
             found.append((FAN_CONTROL_SENSOR, float(exe in running)))
+            if exe in running:
+                speeds: list[tuple[str, float]] = []
+                try:
+                    speeds = self._speeds({name for name, _ in found}, board_read)
+                except fan_speeds.SpeedsError as e:
+                    problems.append(str(e))
+                found += [(SPEEDS_SENSOR, float(bool(speeds)))] + speeds
         timers: list[tuple[str, float]] = []
         try:
             # The never-sleep guard: every power plan's sleep and hibernate timers, and how many
@@ -109,9 +122,32 @@ class Agent:
                             f"{MAX_READINGS} go in one round")
         return found[:room] + timers + ups, problems
 
+    def _speeds(self, taken: set[str], board_read: bool) -> list[tuple[str, float]]:
+        """The speeds of the fans and pumps only Fan Control sees. taken: this round's other readings.
+        A fan seen for the first time waits for a round with the board's fans in it (board_read), so
+        that it never gets one of their names. Raises fan_speeds.SpeedsError."""
+        ignore = {f.lower() for f in self.cfg.ignore_fans}
+        fans = fan_speeds.fans(self.read_speeds())
+        named = self._fan_names.all()
+        nicknames = fan_control.nicknames(self.cfg.fan_configs) if fans.keys() - named.keys() else {}
+        labels = {}
+        for ident, fan in fans.items():
+            own = lhm.plain_name(fan["name"])
+            labels[ident] = next((name for name in nicknames.get(ident, ()) if name != own), own)
+        labels = {ident: label for ident, label in labels.items() if label
+                  and not {label.lower(), fans[ident]["name"].lower()} & ignore
+                  and (board_read or ident in named)}
+        names = self._fan_names.give(labels, taken)
+        return [(names[ident], fans[ident]["rpm"]) for ident in labels
+                if fans[ident]["rpm"] is not None and names[ident] not in taken]
+
     def fans(self) -> dict:
         """What the listed Fan Control configs hold (GET /fans). Reads files only."""
-        return {**fan_control.read_all(self.cfg.fan_configs, self._fan_ids),
+        try:
+            names = self._fan_names.all()  # all it ever saw: which is which doesn't change meanwhile
+        except fan_speeds.SpeedsError:
+            names = {}
+        return {**fan_control.read_all(self.cfg.fan_configs, {**names, **self._fan_ids}),
                 "cpu_sensor": self._cpu_sensor, "booted_at": power.booted_at()}
 
     def _say(self, part: str, problems: list[str]) -> None:

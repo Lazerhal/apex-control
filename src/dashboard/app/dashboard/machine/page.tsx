@@ -32,6 +32,9 @@ import {
   canCancel,
   chartLimits,
   chartsFor,
+  axisRoom,
+  shownReadings,
+  unusedNote,
   describeSensor,
   detailOf,
   extrasNote,
@@ -609,18 +612,21 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
   const [y0, y1] = yDomain(series, chart.unit, limits.map(l => l.over));
   const end = loadedAt;
   const start = end - history.hours * 3_600_000;
-  const x = (t: number) => M.left + ((t - start) / (end - start)) * (W - M.left - M.right);
+  const x = (t: number) => left + ((t - start) / (end - start)) * (W - left - M.right);
   const y = (v: number) => H - M.bottom - ((v - y0) / (y1 - y0 || 1)) * (H - M.top - M.bottom);
   const hasPoints = series.some(s => s.points.length > 0);
   const { values: yTicks, step: yStep } = axisTicks(y0, y1);
   const ticks = timeTicks(start, end, 4);
 
+  // Wide enough for the longest label: "2400 rpm" lost its first figure in a fixed margin
+  const left = axisRoom(yTicks.map(v => fmtTick(v, yStep, chart.unit)), M.left);
+
   const onMove = (e: MouseEvent<SVGSVGElement>) => {
     const rect = svgRef.current?.getBoundingClientRect();
     if (!rect || !rect.width) return;
     const vx = ((e.clientX - rect.left) / rect.width) * W;
-    if (vx < M.left || vx > W - M.right) { setHoverT(null); return; }
-    setHoverT(start + ((vx - M.left) / (W - M.left - M.right)) * (end - start));
+    if (vx < left || vx > W - M.right) { setHoverT(null); return; }
+    setHoverT(start + ((vx - left) / (W - left - M.right)) * (end - start));
   };
 
   // Every mark and the tooltip's time are one bucket; a line with no point in it is left out
@@ -650,8 +656,8 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
           onMouseMove={onMove} onMouseLeave={() => setHoverT(null)}>
           {yTicks.map(v => (
             <g key={v}>
-              <line x1={M.left} x2={W - M.right} y1={y(v)} y2={y(v)} stroke="var(--border)" strokeWidth={1} />
-              <text x={M.left - 6} y={y(v) + 4} textAnchor="end" fontSize={10} fill="var(--text-muted)" fontFamily="var(--mono)">
+              <line x1={left} x2={W - M.right} y1={y(v)} y2={y(v)} stroke="var(--border)" strokeWidth={1} />
+              <text x={left - 6} y={y(v) + 4} textAnchor="end" fontSize={10} fill="var(--text-muted)" fontFamily="var(--mono)">
                 {fmtTick(v, yStep, chart.unit)}
               </text>
             </g>
@@ -664,7 +670,7 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
           ))}
           {limits.map(l => (
             <g key={l.over}>
-              <line x1={M.left} x2={W - M.right} y1={y(l.over)} y2={y(l.over)} stroke="var(--danger)" strokeOpacity={0.6} strokeWidth={1} strokeDasharray="4 4" />
+              <line x1={left} x2={W - M.right} y1={y(l.over)} y2={y(l.over)} stroke="var(--danger)" strokeOpacity={0.6} strokeWidth={1} strokeDasharray="4 4" />
               <text x={W - M.right} y={y(l.over) - 4 < M.top + 8 ? y(l.over) + 12 : y(l.over) - 4} textAnchor="end" fontSize={10} fill="var(--text-muted)">{l.label}</text>
             </g>
           ))}
@@ -795,7 +801,7 @@ export default function MachinePage() {
       optional(apiFetch('/api/gpu', timed()) as Promise<GpuStatus>),
     ])
       .then(async ([now, rules, alerts, gpu]) => {
-        const charts = chartsFor(now.sensors.map(r => r.sensor));
+        const charts = chartsFor(shownReadings(now).map(r => r.sensor));
         const loaded = await Promise.all(charts.map(c => loadHistory(c, span)));
         if (id !== latestLoad.current) return;
         // A new range none of whose charts loaded is a failed range change: keep the charts shown
@@ -870,7 +876,7 @@ export default function MachinePage() {
   if (!data) return <div>{header}{errorBox}</div>;
 
   const { now, rules, gpu, charts, history, loadedAt } = data;
-  const groups = groupReadings(now.sensors);
+  const groups = groupReadings(shownReadings(now));
   const windows = now.sources.find(s => s.source === 'windows');
   const openAlerts = sortAlerts(now.alerts);
   const alerts = data.alerts && sortAlerts(data.alerts);
@@ -910,6 +916,9 @@ export default function MachinePage() {
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
                   {ago(g.readings.reduce((a, r) => (r.taken_at > a ? r.taken_at : a), g.readings[0].taken_at), loadedAt)}
                 </div>
+                {g.group === 'fans' && unusedNote(now) && (
+                  <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px', lineHeight: 1.5 }}>{unusedNote(now)}</div>
+                )}
               </div>
             ))}
             {windows && !windows.connected && (

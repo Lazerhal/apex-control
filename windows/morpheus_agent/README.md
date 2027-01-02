@@ -17,6 +17,15 @@ What it does:
   the config files listed under `fan_control.configs` and answers with their curves and which fan
   follows which. It also sends whether Fan Control runs (`fan_control.running`). It never writes to
   any of these files. What APEX does with them: README, Fan curves.
+- **The speeds of the fans and pumps only Fan Control sees** (`fan_speeds.py`), such as Corsair's iCUE
+  ones: once `fan_control.configs` lists a config and while Fan Control runs, the agent asks it for its
+  live readings through its local pipe, with the one call that only reads, and sends each speed with the
+  other readings. Each fan is called what its card in Fan Control is called the first time it is seen
+  ("Back fan" is `fan.back_fan.rpm`) and keeps that name when you rename it, so its history stays
+  whole. The names are in `fans.json` beside the agent's logs: to give a fan a new name, stop the
+  service, change its name there and start it again (its history goes on under the new name only from
+  then). `fan_control.speeds` is 1 while it works. Fan Control doesn't document this pipe, so an update
+  may change it; everything else then goes on, and Austin says once that these speeds are missing.
 - **Gaming hold:** while a program from its `games` list runs, it holds the GPU (`gaming`, 3
   minutes, renewed every 30 seconds), so the GPU broker keeps local model work off the GPU.
 - **A fixed list of actions** (`actions.py`), each only with values its settings file lists:
@@ -108,6 +117,9 @@ All of these are on the Windows PC or in WSL, after the PR is merged and deploye
    - `openrgb.profiles`: leave empty until the OpenRGB device test passes. Then name the profiles
      saved in OpenRGB, and turn on OpenRGB's SDK server (Settings > SDK Server, and start
      OpenRGB with `--server` at sign-in).
+   - `ignore_fans`: names of fans to leave out, as LibreHardwareMonitor or Fan Control shows them.
+     A plug on the motherboard with nothing on it needs no entry: the Machine page leaves it out
+     by itself.
    - `games`: the .exe names of your games, e.g. `"eldenring.exe"`.
    - `allow_shutdown` and `allow_reboot`: `false` in the example, so `/shutdown` and `/reboot`
      are refused. Set either to `true` to let APEX shut the PC down or restart it (see
@@ -202,13 +214,14 @@ py -3.12 morpheus_service.py restart
 `cd ~/repos/apex-control && .venv/bin/python -m src.machine.morpheus status` gives the version
 the agent now runs.
 
-For version 1.4.0 (the fan curves), also run the check once in the same PowerShell:
+For version 1.5.0 (the speeds and the files of Fan Control 291), also run the check once in the same
+PowerShell, with Fan Control open:
 
 ```powershell
 py -3.12 -m morpheus_agent check
 ```
 
-It ends with each Fan Control config it was given: its fans, the curve of each, whether APEX sees
+Its readings should have a `fan.<name>.rpm` for each of your fans and the pump. It ends with each Fan Control config it was given: its fans, the curve of each, whether APEX sees
 the fan's speed, and the points of every curve. A config that can't be read says why.
 
 ## Removing it
