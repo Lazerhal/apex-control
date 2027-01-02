@@ -46,10 +46,13 @@ export function projectName(projectId: string | null, names: Record<string, stri
   return names[projectId] ?? 'Unknown project';
 }
 
-export function formatTime(iso: string): string {
+// A time of day, with the short month and day when the event is not from today
+export function formatTime(iso: string, now: number = Date.now()): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  if (d.toDateString() === new Date(now).toDateString()) return time;
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
 }
 
 export type EventSourceLike = {
