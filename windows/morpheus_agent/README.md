@@ -13,6 +13,10 @@ What it does:
   state, sent to `POST /api/machine/readings`.
   They show on the Machine page and feed the alert rules (`src/machine/alerts.py`). Memory never
   comes from LibreHardwareMonitor: its RAM readings stay off (step 3).
+- **The Fan Control curves, only read** (`fan_control.py`): when APEX asks (`GET /fans`), it reads
+  the config files listed under `fan_control.configs` and answers with their curves and which fan
+  follows which. It also sends whether Fan Control runs (`fan_control.running`). It never writes to
+  any of these files. What APEX does with them: README, Fan curves.
 - **Gaming hold:** while a program from its `games` list runs, it holds the GPU (`gaming`, 3
   minutes, renewed every 30 seconds), so the GPU broker keeps local model work off the GPU.
 - **A fixed list of actions** (`actions.py`), each only with values its settings file lists:
@@ -197,6 +201,15 @@ py -3.12 morpheus_service.py restart
 `morpheus.json` and `key.txt` stay as they are unless the change says otherwise. Then, in WSL,
 `cd ~/repos/apex-control && .venv/bin/python -m src.machine.morpheus status` gives the version
 the agent now runs.
+
+For version 1.4.0 (the fan curves), also run the check once in the same PowerShell:
+
+```powershell
+py -3.12 -m morpheus_agent check
+```
+
+It ends with each Fan Control config it was given: its fans, the curve of each, whether APEX sees
+the fan's speed, and the points of every curve. A config that can't be read says why.
 
 ## Removing it
 

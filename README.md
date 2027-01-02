@@ -726,6 +726,7 @@ pause - Pause APEX: no new builds, no overnight batch, nothing approved automati
 resume - Go on after /pause
 gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
 mode - Machine mode: /mode, or /mode normal, quiet, covert or high
+fans - How each fan profile does and what to change in it: /fans, /fans done quiet, /fans skip quiet
 shutdown - Shut the PC down: you approve, then confirm a code
 reboot - Restart the PC: you approve, then confirm a code
 ups - The UPS and power events: /ups, or /ups cancel to stop a safe shutdown
@@ -1998,15 +1999,19 @@ under the clear level, which is a little lower:
 | GPU temperature | `gpu*.temp_c` | 85°C | 78°C | 3 |
 | GPU hot spot (Windows) | `gpu*.hotspot_c` | 100°C | 90°C | 3 |
 | GPU memory | `gpu*.vram_used_pct` | 97% | 90% | 10 |
-| CPU temperature (Windows) | `cpu.temp_c` | 90°C | 80°C | 3 |
+| CPU temperature (Windows) | `cpu.temp_c` | 86°C | 80°C | 3 |
 | WSL memory | `mem.used_pct` | 95% | 85% | 5 |
 | PC memory (Windows) | `host.mem.used_pct` | 95% | 85% | 5 |
 | Disk space | `disk.*.used_pct` | 90% | 85% | 3 |
 | Plan sleep timer (Windows) | `power.plan.*.sleep_ac_min` | 0 min (Never) | 0 min | 2 |
 | Plan hibernate timer (Windows) | `power.plan.*.hibernate_ac_min` | 0 min (Never) | 0 min | 2 |
 | Never-sleep guard can't see (Windows) | `power.guard.unseen` | 0 | 0 | 2 |
+| The watch over the cooling | `watch.*` | see Fan curves below | | 1 to 3 |
 
-The last two are the never-sleep guard: the build node must never sleep or hibernate on wall
+The CPU slows itself down to stay at 89°C (AMD's limit for the Ryzen 7 7800X3D), so its alert starts
+under that: a limit of 90°C would never be passed.
+
+The three before the watch are the never-sleep guard: the build node must never sleep or hibernate on wall
 power, so every power plan Windows has is watched, not only the one in use, since the modes switch
 plans. Their message says which plan, and to set its timer to Never in Power Options; the display
 turning off is fine and isn't watched. The third says when the guard itself is blind: timers
@@ -2022,6 +2027,76 @@ approval notice is the message. A message that could not be sent is tried again 
 `MACHINE_MONITOR=false` turns the readings off, `MACHINE_ALERTS=false` only the alerts. When
 `nvidia-smi` is there but fails, or a message can't be sent, the job counts as failed and the
 supervisor says so; the other readings are still saved.
+
+### Fan curves
+
+APEX looks at how the Fan Control profiles do and tells you what to change in them. **It only
+suggests: nothing in APEX or the Windows agent writes a Fan Control config or changes a curve, and it
+never starts a load.** Two parts:
+
+**The check** (`src/machine/fan_check.py`, the `fan-check` job, every 15 minutes) reads the curves of
+each config listed in the agent's `fan_control.configs` (`GET /fans`, read only), and sets the last 7
+days' temperatures beside the profile that was on at each minute. From normal use it takes the steady
+heavy loads and the idle times (the first 8 minutes of each don't count, a water cooler needs that
+long) and judges each profile against what it should manage under heavy load:
+
+| Profile | CPU | GPU |
+| --- | --- | --- |
+| Normal | 80°C | 78°C |
+| Quiet Build, Covert | 83°C | 80°C |
+| High Performance | 80°C | 75°C |
+
+These are APEX's own choice (`TARGETS`), under the makers' limits (`PARTS`): 89°C for the Ryzen 7
+7800X3D ([AMD](https://www.amd.com/en/products/processors/desktops/ryzen/7000-series/amd-ryzen-7-7800x3d.html),
+"Max. Operating Temperature") and 90°C for the RTX 4070 Ti SUPER
+([NVIDIA](https://www.nvidia.com/en-zz/geforce/graphics-cards/40-series/rtx-4070-4070ti/), "Maximum
+GPU Temperature"). By plain rules, no model, it then says which curve to change, at which temperature,
+from what to what, and why:
+
+- A part that stays too warm gets more air there. While anything needs more air, nothing is made quieter.
+- 5°C under the maker's limit some fan (a pump isn't one) must be at 80% or more, whether or not it ever got that warm.
+- A profile with a lot of room is made quieter, except High Performance: at most 10 points at a time,
+  never under 30%, never a pump, and never a fan whose own temperature APEX can't see.
+- A fan's own Offset and Minimum in Fan Control count: what matters is how fast the fan runs.
+- A curve on a temperature APEX doesn't take (the cooler's water, one part of the CPU), or one that
+  reaches the fan only through an average, can't be worked out. Its fans get more through their Offset.
+
+Austin sends one message per profile with a change, one when a profile looks good, and nothing more
+until something new comes up. They go out between 8 AM and 10 PM and not while the GPU is held for
+gaming. Once Fan Control saves the change, APEX sees it, measures again and says what it did. If a
+profile was used for 3 hours over 3 days and its heavy load never came up, Austin offers a 20-minute
+test that you start yourself, once. The Machine page lists the open changes, those you made and what
+came of them; `/fans` shows the same and looks again at once; `/fans done <mode>` and `/fans skip
+<mode>` answer one.
+
+Which profile is on comes from the switches APEX made itself (a mode, or a config on its own), and
+from Fan Control's own note of its last config, which it writes only when it closes. So a config you
+pick in Fan Control's window is known after its next restart, and until a mode was picked once APEX
+can't say which one is on.
+
+**The watch** (`src/machine/fan_watch.py`, every minute with the readings) saves what it finds as
+`watch.*` readings, 0 while all is well, so each problem is an alert as above: one message when it
+starts, at any hour, and one when it is over.
+
+| What | When | Told after about |
+| --- | --- | --- |
+| Too hot | CPU over 86°C, GPU over 85°C, hot spot over 100°C | 3 minutes |
+| A stopped fan | under 50 rpm with its part at 60°C or more (the card's own: 65°C), unless its curve lets it rest, or may | 5 minutes |
+| A fan that doesn't speed up | asked for 25 points more than before, and no faster | 3 to 5 minutes |
+| Hotter than usual | 10°C over the week's usual for the same power draw in the same profile | 10 to 15 minutes |
+| A silent sensor | no CPU, GPU or fan reading, or nothing from Windows at all | 10 minutes |
+| Fan Control closed | the agent doesn't see it running | 3 minutes |
+| Another profile than the mode's | as far as the above shows | 15 minutes |
+
+"Over" is said only once the watch has seen it: a fan that stands still in a PC that cooled down keeps
+its alert until it turns. "Hotter than usual" is how a stopped pump shows, or a fan whose speed LibreHardwareMonitor doesn't
+give (fans on a Corsair iCUE Link hub, most likely). It needs an hour of readings at that power draw
+first. An overheating alert doesn't wait for any of this.
+
+Both are on once `APEX_MORPHEUS_KEY` is set; `FAN_CHECK=false` turns both off. The agent must be at
+least version 1.4.0 (`windows/morpheus_agent/README.md`, Updating it).
+
+    .venv/bin/python -m src.machine.fan_check     # print what it sees now; saves and sends nothing
 
 ### Shutdown and restart
 

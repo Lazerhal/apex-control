@@ -97,6 +97,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/gpu clear — let GPU work go on\n"
         "/mode — the machine modes and the last one switched to\n"
         "/mode normal|quiet|covert|high [reason] — switch the PC's mode (you approve it)\n"
+        "/fans — how each fan profile does, and what to change in it\n"
+        "/fans done|skip <mode> — you made the change, or won't\n"
         "/shutdown [reason] — shut the PC down (you approve, then confirm a code)\n"
         "/reboot [reason] — restart the PC (you approve, then confirm a code)\n"
         "/ups — the UPS, a power outage and the last power events\n"
@@ -1333,6 +1335,66 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(str(e))
         return
     await message.reply_text(mode_filed_reply(mode.label, filed))
+
+
+FANS_USAGE = ("Usage:\n/fans — how each fan profile does, and what to change in it\n"
+              "/fans done normal|quiet|covert|high — you made its change, and I didn't notice\n"
+              "/fans skip normal|quiet|covert|high — you won't make it")
+
+
+def fans_reply(state: dict) -> str:
+    if not state["enabled"]:
+        return "The fan check is off (FAN_CHECK in APEX's .env)."
+    lines = [state["problem"]] if state.get("problem") else []
+    on = state.get("active")
+    if on:
+        lines.append(f"On now: {on['label'] or 'a profile APEX does not know'}")
+    elif state["profiles"]:
+        lines.append("I don't know which profile is on until you pick a mode once (/mode).")
+    for profile in state["profiles"]:
+        heat = [f"{h['label']} {h['load_c']:.0f}°C" for h in profile["heat"] if h["load_c"] is not None]
+        lines.append(f"\n{profile['label']}: {profile['summary']}"
+                     + (f" Under load: {', '.join(heat)}." if heat else ""))
+        for advice in state["advice"]:
+            if advice["profile"] == profile["name"] and advice["state"] == "open":
+                lines += [f"{n}. {text}" for n, text in enumerate(advice["changes"], 1)]
+    # What came of the last few, as on the Machine page
+    past = [a for a in state["advice"] if a["state"] != "open"][:3]
+    for n, advice in enumerate(past):
+        lines.append(("\nLast changes:\n" if n == 0 else "") + f"• {advice['label']}: {advice['state_words']}."
+                     + (f" {advice['after']}." if advice["after"] else
+                        " I measure it once the PC has been under load again." if advice["checking"] else ""))
+    if not state["profiles"] and not state.get("problem"):
+        lines.append("Nothing looked at yet: the first look comes within 15 minutes.")
+    return "\n".join(lines).strip()
+
+
+@owner_only
+async def cmd_fans(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from src.machine import modes
+    message = update.effective_message
+    words = (message.text or "").split()[1:]
+    if words and is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    try:
+        if not words:
+            await send_parts(message, fans_reply(await api_json("POST", "/api/machine/fans/look",
+                                                                "look at the fans", check_first="")))
+            return
+        mode = modes.find(" ".join(words[1:])) if len(words) > 1 else None
+        if words[0].lower() not in ("done", "skip") or mode is None:
+            await message.reply_text(FANS_USAGE)
+            return
+        done = words[0].lower() == "done"
+        await api_json("POST", f"/api/machine/fans/{mode.fan_config}", "note that", owner=True,
+                       check_first=" /fans shows whether it was noted.", json={"done": done})
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(
+        f"Noted. I check {mode.label} again from now on and tell you what it did." if done else
+        f"Skipped. I won't suggest that again for {mode.label} until its curves change.")
 
 
 # /shutdown and /reboot: (API action, what it does in a few words, its type)
@@ -4245,6 +4307,7 @@ COMMANDS = {
     "resume": (cmd_resume, True),
     "gpu": (cmd_gpu, True),
     "mode": (cmd_mode, True),
+    "fans": (cmd_fans, True),
     "shutdown": (cmd_shutdown, True),
     "reboot": (cmd_reboot, True),
     "ups": (cmd_ups, True),

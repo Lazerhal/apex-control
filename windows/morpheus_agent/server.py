@@ -3,6 +3,8 @@
     GET  /health    the agent's version, what it may do (actions.choices) and when Windows
                     booted (power.booted_at: how APEX tells a Windows reboot after its UPS
                     shutdown from WSL or this agent restarting alone)
+    GET  /fans      the curves of the Fan Control configs in the settings (fan_control.py), read
+                    only: how APEX says what to change in them
     POST /actions   {"action": "power_plan", "value": "balanced", "request": "A-12"}
 
 Every request needs the key in X-Morpheus-Key and must come from an allowed address
@@ -126,7 +128,9 @@ class Done:
 
 
 
-def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> ThreadingHTTPServer:
+def make_server(cfg: Config, runner: Runner, done: Done | None = None,
+                fans=None) -> ThreadingHTTPServer:
+    """fans: gives the answer to GET /fans (Agent.fans)."""
     lock = threading.Lock()
     if done is None:
         done = Done(Path(cfg.log_dir) / "done.json")
@@ -173,6 +177,8 @@ def make_server(cfg: Config, runner: Runner, done: Done | None = None) -> Thread
                 return self._answer(200, {"ok": True, "version": VERSION, "actions": ALLOWED,
                                           "choices": choices(cfg),
                                           "booted_at": power.booted_at()})
+            if self.path == "/fans" and fans is not None:
+                return self._answer(200, fans())
             self._record("refused", self.path, reason="unknown path")
             self._answer(404, {"refused": "unknown path"})
 

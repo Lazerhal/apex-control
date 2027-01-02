@@ -4,16 +4,19 @@ for a test, in a console (python -m morpheus_agent run).
 """
 import logging
 import logging.handlers
+import ntpath
 import threading
 import time
 from pathlib import Path
 
-from . import lhm, memory, power, presence, sleep_timers
+from . import fan_control, lhm, memory, power, presence, sleep_timers
 from .actions import Runner
 from .apex import Apex, ApexError
 from .config import Config
 from .server import make_server
 
+# 1 while Fan Control runs, else 0. Sent only once fan_control.configs lists a config
+FAN_CONTROL_SENSOR = "fan_control.running"
 MAX_READINGS = 200  # APEX takes at most this many in one request
 logger = logging.getLogger("morpheus")
 
@@ -52,6 +55,8 @@ class Agent:
         self.stopping = threading.Event()
         self._problems: dict[str, str | None] = {}
         self._last_game: str | None = None
+        self._fan_ids: dict[str, str] = {}  # lhm.fan_ids of the last round
+        self._cpu_sensor: str | None = None  # and its lhm.cpu_temp_id
 
     def readings(self) -> tuple[list[tuple[str, float]], list[str]]:
         """The readings to send, and what could not be read. Each source on its own: one that
@@ -59,13 +64,20 @@ class Agent:
         found: list[tuple[str, float]] = []
         problems = []
         try:
-            found += lhm.readings(self.read_tree(), self.cfg.drive_letters, self.cfg.ignore_fans)
+            tree = self.read_tree()
+            found += lhm.readings(tree, self.cfg.drive_letters, self.cfg.ignore_fans)
+            self._fan_ids = lhm.fan_ids(tree, self.cfg.ignore_fans)
+            self._cpu_sensor = lhm.cpu_temp_id(tree)
         except lhm.LhmError as e:
             problems.append(str(e))
         try:
             found += memory.readings(self.read_memory())
         except memory.MemoryReadError as e:
             problems.append(str(e))
+        if self.cfg.fan_configs and (running := self.running()) is not None:
+            # Closed, Fan Control leaves the fans to the board: APEX alerts on 0
+            exe = ntpath.basename(self.cfg.fan_control_exe).lower()
+            found.append((FAN_CONTROL_SENSOR, float(exe in running)))
         timers: list[tuple[str, float]] = []
         try:
             # The never-sleep guard: every power plan's sleep and hibernate timers, and how many
@@ -96,6 +108,11 @@ class Agent:
             problems.append(f"{len(found) - room} sensor readings left out: at most "
                             f"{MAX_READINGS} go in one round")
         return found[:room] + timers + ups, problems
+
+    def fans(self) -> dict:
+        """What the listed Fan Control configs hold (GET /fans). Reads files only."""
+        return {**fan_control.read_all(self.cfg.fan_configs, self._fan_ids),
+                "cpu_sensor": self._cpu_sensor, "booted_at": power.booted_at()}
 
     def _say(self, part: str, problems: list[str]) -> None:
         """A problem goes in the log once, not every round; its end is logged too. The readings
@@ -181,7 +198,7 @@ class Agent:
 
     def serve(self) -> None:
         """Runs until stop(): the server in its own thread, the rounds in this one."""
-        server = make_server(self.cfg, self.runner)
+        server = make_server(self.cfg, self.runner, fans=self.fans)
         thread = threading.Thread(target=server.serve_forever, name="morpheus-server", daemon=True)
         thread.start()
         logger.info("Morpheus is listening on %s:%s and sending to %s", self.cfg.listen_host,
