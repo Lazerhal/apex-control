@@ -382,6 +382,20 @@ def kind_of(text: str) -> Kind:
     return "report" if REPORT.search(bare) else "claim"
 
 
+# "40 is fine" and "$40" are told apart by what stands around the number, and by whether the 40 is theirs
+_NOT_A_PRICE = _words(rf"\b(?:all|those|these|make|do|of|#) ?(?:{NUMBER.pattern})"
+                      rf"|(?:{NUMBER.pattern}) (?!(?:each|apiece|a|an|per|total|for|flat|plus|and|or|if|is|ok|okay|fine|works?|sounds|would|will"
+                      r"|with|in|on|to|at|but|when|once|then|all|dollars?|bucks|minimum|max|tops|cash|net)\b)[a-z]")
+
+
+def _prices(say: str, theirs: Said) -> frozenset[str]:
+    """The numbers he typed that may be a price, with or without a dollar sign."""
+    text = digits(say)
+    sure = {_n(a or b) for a, b in MONEY.findall(text)}
+    rest = _NOT_A_PRICE.sub(" ", MEASURE.sub(" ", WHEN.sub(" ", MONEY.sub(" ", text))))
+    return frozenset(sure | ({_n(n) for n in NUMBER.findall(rest)} - (theirs.numbers - theirs.money)))
+
+
 # A promise of the shop's in so many words: then a figure of theirs in it is his as well, once he approved it
 _OUR_WORD = _words(rf"\b(?:we|i)(?:'ll| can| will)?(?: \w+)? {_DO}\b|\bour (?:price|cost|total)\b|\b(?:price|cost"
     rf"|total) (?:is|would be|comes to)\b")
@@ -421,7 +435,7 @@ class Ground:
     maybe: Said     # what they leave open: it backs only a sentence that does so too
     ruled_out: Said
     to_ask: Said    # what he wants to ask them: good for a question, and for nothing else
-    typed: frozenset[str]  # only what he typed for this message: a number there may be a price
+    typed: frozenset[str]  # the numbers he typed for this message that may be a price
     theirs: Said    # the other side's words, and who they are
     name: frozenset[str]  # the words of the shop's name and theirs, as they stand. "Works" in one says nothing of work
     yes: bool       # Hunter said that the shop takes the job
@@ -445,7 +459,7 @@ class Ground:
         mine = replace(mine, known=Known.of(f"{mine.known.text}\n{maybe}\n{facts.name}\n{facts.signature}"))
         to_ask = [m[0] for m in _TO_ASK.finditer(ask.say.replace("’", "'"))] + [s for s in sentences(ask.say) if s.rstrip().endswith("?")]
         return cls(mine, Said.of(maybe), Said.of(ruled_out), Said.of(*to_ask),
-                   Said.of(*_without_no(ask.say)[:2]).numbers, Said.of(*repeated),
+                   _prices("\n".join(_without_no(ask.say)[:2]), Said.of(ask.theirs, they_had_written)), Said.of(*repeated),
                    frozenset(_WORD.findall(f"{facts.name} {facts.signature} {ask.who}")),
                    said_yes and not no and not unsure, no or bool(re.search(r"\b(?:decline|pass on|turn (?:\w+ )?down)\b", say, re.I)))
 

@@ -276,6 +276,7 @@ async def test_the_facts_are_kept_in_a_file_only_he_can_read(client, place):
     res = await client.put("/api/ventures/shop/facts", json=FACTS.model_dump() | {"area": "  Exampleville "})
     assert res.status_code == 200 and res.json()["missing"] == [] and res.json()["facts"]["area"] == "Exampleville"
     assert stat.S_IMODE(place.stat().st_mode) == 0o600 and [p.name for p in place.parent.iterdir()] == ["shop.json"]
+    assert stat.S_IMODE(place.parent.stat().st_mode) == 0o700
     assert shop.load_facts().machines == FACTS.machines
 
 
@@ -293,7 +294,7 @@ async def test_a_file_that_cant_be_read_is_never_written_over(client, place, cap
 
 @pytest.mark.parametrize("body", [{"name": "x" * 201}, {"prices": "x"}, {"name": "a\x00b"}])
 async def test_what_the_facts_may_be(client, body, place):
-    assert (await client.put("/api/ventures/shop/facts", json=body)).status_code == 422
+    assert (await client.put("/api/ventures/shop/facts", json=FACTS.model_dump() | body)).status_code == 422
     assert not place.exists()
 
 
@@ -318,6 +319,12 @@ async def asked(client, **ask) -> dict:
     assert [job["problem"] for job in res.json()["jobs"]] == [None]
     await finished()
     return (await client.get("/api/ventures/drafts")).json()[-1]
+
+
+async def test_a_fact_left_out_is_not_taken_as_emptied(client):
+    shop.save_facts(FACTS)
+    res = await client.put("/api/ventures/shop/facts", json={"name": "Example Machine Works"})
+    assert res.status_code == 422 and "left out: work" in res.text and shop.load_facts() == FACTS
 
 
 async def test_from_a_lead_to_a_follow_up(client, model, told, db):  # noqa: F811

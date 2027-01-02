@@ -287,6 +287,16 @@ def test_what_he_leaves_open_backs_only_what_stays_open(say, no, fine):
     assert {s: w for s, w in marked(fine, found).items() if any("yes to the job" not in x for x in w)} == {}
 
 
+@pytest.mark.parametrize("say, prices, none", [
+    ("yes, 40 is fine, by March 3", [], ["40", "3"]), ("yes, $40", ["40"], []), ("yes. 450 for all 40", ["450"], ["40"]),
+    ("we can do it, 18 each, in 2 weeks", ["18"], ["2"]), ("900 is fine", ["900"], []), ("we can make 12 brackets for 300", ["300"], ["12"]),
+    ("two hundred dollars", ["200"], []), ("450", ["450"], [])])
+def test_which_of_his_numbers_are_a_price(say, prices, none):
+    found = ground(say)
+    assert unmarked([f"The price is ${n}." for n in none], found) == []
+    assert marked([f"The price is ${n}." for n in prices], found) == {}
+
+
 # ── Follow-ups ────────────────────────────────────────────────────
 
 def test_what_an_approved_message_repeated_stays_theirs_and_what_it_promised_is_his():

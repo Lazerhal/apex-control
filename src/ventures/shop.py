@@ -92,7 +92,7 @@ def load_facts() -> Facts:
 
 def save_facts(facts: Facts) -> None:
     path = _file()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # In one step, so that a crash leaves no half file. mkstemp makes it for this user alone (0600)
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:

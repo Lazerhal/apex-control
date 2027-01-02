@@ -111,6 +111,7 @@ async def made_up(client, db) -> dict[str, str]:
                 await session.get(Project, uuid.UUID(first["id"])))
     from src.ventures import shop
     res = await client.put("/api/ventures/shop/facts", json={
+        "machines": "", "more": "",
         "name": "Example Machine Works", "work": "Made-up brackets", "area": "Exampleville",
         "signature": "Example Owner"})
     assert res.status_code == 200, res.text

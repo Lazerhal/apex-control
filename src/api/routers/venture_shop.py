@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.routers.approvals import owner
@@ -37,7 +37,13 @@ class _Trimmed(RequestModel):
 
 
 class FactsChange(_Trimmed, shop.Facts):
-    """All of the shop's facts, as they are to be."""
+    """All of the shop's facts, as they are to be. Each has to be there: one left out isn't one to empty."""
+
+    @model_validator(mode="after")
+    def whole(self):
+        if left_out := [name for name in shop.Facts.model_fields if name not in self.model_fields_set]:
+            raise ValueError(f"left out: {', '.join(left_out)}")
+        return self
 
 
 class ShopAsk(_Trimmed, shop.Ask):
