@@ -271,6 +271,22 @@ def test_his_yes_and_his_no(say, yes, no):
     assert (ground(say).yes, ground(say).no) == (yes, no)
 
 
+@pytest.mark.parametrize("say, no, fine", [
+    ("Maybe we can weld.", ["We weld.", "We can weld it."], []),
+    ("We might do titanium. We do weld", ["We work in titanium."], ["We weld."]),
+    ("If they take 40, it's $18 each", ["The price is $18."], ["If you take 40, the price is $18 each."]),
+    ("yes, $450, ready in two weeks if they send the drawing by Friday", ["They will be ready in 2 weeks."], ["The price is $450."]),
+    ("We can anodize, if it's aluminum", ["We anodize."], ["If it is aluminum, we can anodize it."]),
+    ("not sure we can weld", ["We weld.", "We don't weld."], []),
+    ("I think it's $450", ["The price is $450."], []),
+])
+def test_what_he_leaves_open_backs_only_what_stays_open(say, no, fine):
+    found = Ground.of(Ask(kind="reply", theirs=LEAD, say=say), Facts(name="Example Machine Works"))
+    assert unmarked(no, found) == []
+    # Whether he takes the job is another matter than what he said of it
+    assert {s: w for s, w in marked(fine, found).items() if any("yes to the job" not in x for x in w)} == {}
+
+
 # ── Follow-ups ────────────────────────────────────────────────────
 
 def test_what_an_approved_message_repeated_stays_theirs_and_what_it_promised_is_his():
@@ -282,7 +298,8 @@ def test_what_an_approved_message_repeated_stays_theirs_and_what_it_promised_is_
 
 
 @pytest.mark.parametrize("before", ["We might be able to make them in April.",
-                                    "If you send a drawing by Friday, we can make your brackets."])
+                                    "If you send a drawing by Friday, we can make your brackets.",
+                                    "If we get the drawing, we can make these in April."])
 def test_an_approved_maybe_is_no_yes_later(before):
     found = ground(earlier=f"Hi Dana,\n\n{before}", wrote=LEAD)
     assert not found.yes

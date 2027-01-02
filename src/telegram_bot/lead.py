@@ -22,31 +22,31 @@ TOO_LONG = ("Telegram cuts long messages, so I may not have all of this one and 
 NO_MESSAGE = "I have your words but not theirs. Put their message on the lines under yours, in the same message."
 
 
-def _whose(text: str) -> dict:
-    """Theirs, all but what stands on the first line after "say"."""
-    if said := re.match(r"say:?[ \t]+([^\n]+)(.*)", text, re.IGNORECASE | re.DOTALL):
-        return {"say": said[1].strip(), "theirs": said[2].strip()}
-    return {"theirs": text}
+def _whose(after: str) -> dict:
+    """What follows the word or the number, line breaks and all. Theirs, but for what stands after "say" on
+    the command's own line: a message of theirs can begin with "say" too."""
+    line, _, more = after.partition("\n")
+    if said := re.match(r"\s+say:?\s+(\S.*)", line, re.IGNORECASE):
+        return {"say": said[1].strip(), "theirs": more.strip()}
+    return {"theirs": after.strip()}
 
 
 def parse(text: str) -> dict | str:
     """What POST /api/ventures/shop/drafts takes, or what to tell him instead."""
     if len(text.encode("utf-16-le", "surrogatepass")) // 2 >= CUT_AT:
         return TOO_LONG
-    verb, same_line, rest = re.match(r"\S*\s*(\S*)([ \t]*)(.*)", text.strip(), re.DOTALL).groups()
-    verb, rest = verb.lower().rstrip(":"), rest.strip()
-    if verb == "reply" and rest:
-        # Only right after "reply", on its line: a message of theirs can begin with "say" too
-        found = _whose(rest) if same_line else {"theirs": rest}
+    verb, after = re.match(r"\S*\s*(\S*)(.*)", "\n".join(text.strip().splitlines()), re.DOTALL).groups()
+    verb = verb.lower().rstrip(":")
+    if verb == "reply" and after.strip():
+        found = _whose(after)
         return {"kind": "reply", **found} if found["theirs"] else NO_MESSAGE
-    if verb == "followup" and (found := re.match(r"((?:a-?)?\d{1,9})(?!\S)([ \t]*)(.*)", rest, re.IGNORECASE | re.DOTALL)):
-        said = found[3].strip()
-        return {"kind": "followup", "follows": found[1], **(_whose(said) if found[2] else {"theirs": said})}
+    if verb == "followup" and (found := re.match(r"\s*((?:a-?)?\d{1,9})(?!\S)(.*)", after, re.IGNORECASE | re.DOTALL)):
+        return {"kind": "followup", "follows": found[1], **_whose(found[2])}
     if verb == "new":
-        who, colon, say = rest.partition(":")
+        who, _, rest = after.partition(":")
         # His words end with the line. What he pastes under them is the business's
-        say, _, theirs = say.strip().partition("\n")
-        if colon and who.strip() and say and "\n" not in who.strip():
+        say, _, theirs = rest.partition("\n")
+        if who.strip() and say.strip() and "\n" not in who.strip():
             return {"kind": "intro", "who": " ".join(who.split()), "say": say.strip(), "theirs": theirs.strip()}
     return USAGE
 

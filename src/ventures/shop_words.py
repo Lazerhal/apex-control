@@ -184,4 +184,4 @@ async def write(model, ask: Ask, facts: Facts, earlier: drafts.Stored | None) ->
     return drafts.Draft(
         role=ROLE, kind=ask.kind, where=f"To {who or 'them'}. You send it yourself: APEX has no address of theirs",
         subject=subject, text=f"{text}\n\n{signature or '[fill in: your name]'}", why=WHY[ask.kind],
-        sources=_sources(ask, facts), details={"ask": ask.model_dump(), "they_wrote": wrote})
+        sources=_sources(ask, facts), details={"ask": {**ask.model_dump(), "who": who}, "they_wrote": wrote})

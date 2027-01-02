@@ -1138,7 +1138,7 @@ a business. It reads no mailbox, looks up nobody and has no list. There is no qu
 
 **Where a promise may come from.** A price, a date, a tolerance, another number, a process or material the shop
 works with, and a yes or no to the job are taken only from the facts and from your own words. What you rule out ("no
-titanium", "don't take the job") backs nothing. What the other side wrote may only be repeated as theirs ("you asked
+titanium", "don't take the job") backs nothing, and a maybe or an "if" only a line that leaves it open too. What the other side wrote may only be repeated as theirs ("you asked
 for 40 by March 3"), also in later follow-ups. The model writes `[fill in: ...]` where it lacks something. Code then
 checks each sentence (`src/ventures/shop_checks.py`) and has the model try once more. What it still can't trace to you
 goes between `[check: ...]`: it marks whatever it can't tell, so a harmless line gets a mark now and then. The page

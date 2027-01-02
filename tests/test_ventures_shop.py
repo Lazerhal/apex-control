@@ -222,6 +222,20 @@ def test_a_thank_you_in_the_middle_is_no_closing():
     assert shop_words.read(json.dumps(said("Hi Dana,\n\nIs it steel?\n\nThanks,\nSam\nExample Works"))).text == "Hi Dana,\n\nIs it steel?"
 
 
+async def test_who_it_is_for_goes_on_over_several_follow_ups():
+    words = said("Hi Dana,\n\nHave you found the drawing?")
+    draft = await shop_words.write(Model(words), Ask(kind="reply", theirs=LEAD, who="Dana"), FACTS, None)
+    for who, now in (("", "Dana"), ("", "Dana"), ("Sam", "Sam"), ("", "Sam")):
+        draft = await shop_words.write(Model(words), Ask(kind="followup", follows="A-1", who=who), FACTS,
+                                       drafts.Stored.model_validate(draft.model_dump()))
+        assert draft.where.startswith(f"To {now}.") and draft.details["ask"]["who"] == now
+
+
+def test_the_database_log_shows_no_values():
+    from src.db.session import engine
+    assert engine.sync_engine.hide_parameters is True
+
+
 async def test_over_several_follow_ups_their_wishes_stay_theirs():
     asked = said("Hi Dana,\n\nYou asked for 40 stainless brackets, anodized. Could you send the drawing?")
     draft = await shop_words.write(Model(asked), Ask(kind="reply", theirs=LEAD), FACTS, None)
@@ -359,6 +373,24 @@ async def test_one_that_comes_to_nothing_says_so_and_keeps_what_he_typed(client,
     assert (await client.delete(f"/api/ventures/shop/jobs/{job['id']}")).json()["jobs"] == []
 
 
+@pytest.mark.parametrize("error, sure", [(ConnectionError("gone"), False), (ValueError("a key in it"), True)])
+async def test_a_draft_that_may_have_been_saved_is_not_called_lost(client, model, monkeypatch, error, sure):
+    messages, file = [], drafts.file
+    monkeypatch.setattr("src.approvals.tell_owner", lambda text: messages.append(text) or asyncio.sleep(0))
+
+    async def breaks_off(db, draft):
+        if not sure:
+            await file(db, draft)  # the commit went through, the answer to it didn't
+        raise error
+    monkeypatch.setattr(drafts, "file", breaks_off)
+    model.answers = [said("Hi Dana,\n\nCould you send the drawing?")]
+    await client.post("/api/ventures/shop/drafts", json={"kind": "reply", "theirs": LEAD})
+    await finished()
+    told = messages[-1]
+    assert ("Nothing was filed" in told) is sure and ("may not have been saved" in told) is not sure
+    assert ("Look among the drafts" in shop.jobs()[0].problem) is not sure
+
+
 async def test_only_so_many_are_written_at_once(client, model, monkeypatch):
     never = asyncio.Event()
     monkeypatch.setattr(shop_words, "write", lambda *a: never.wait())
@@ -426,6 +458,12 @@ async def test_the_friction_log_leaves_his_words_about_a_customer_out(client, mo
     ("/lead followup A-12 say yes\nCan you do $900?", {"kind": "followup", "follows": "A-12", "say": "yes", "theirs": "Can you do $900?"}),
     ("/lead followup A-12 Yes, $900 by Friday works", {"kind": "followup", "follows": "A-12", "theirs": "Yes, $900 by Friday works"}),
     ("/lead followup A-12\nsay yes, $900", {"kind": "followup", "follows": "A-12", "theirs": "say yes, $900"}),
+    # A space at the end of the command's line changes nothing
+    ("/lead reply \nsay the price is $50\nPlease quote", {"kind": "reply", "theirs": "say the price is $50\nPlease quote"}),
+    ("/lead reply \t\r\nsay $50", {"kind": "reply", "theirs": "say $50"}),
+    ("/lead reply\u2028say $50", {"kind": "reply", "theirs": "say $50"}),
+    ("/lead followup 12 \nsay the price is $50", {"kind": "followup", "follows": "12", "theirs": "say the price is $50"}),
+    ("/lead reply say \nwe pay $50", {"kind": "reply", "theirs": "say \nwe pay $50"}),
     ("/lead followup 12", {"kind": "followup", "follows": "12", "theirs": ""}),
     ("/lead new Example Farms: we do repair parts: ask for a call", {"kind": "intro", "who": "Example Farms", "say": "we do repair parts: ask for a call", "theirs": ""}),
     ("/lead new Example Farms: ask for a call\nWe pay $5 a part", {"kind": "intro", "who": "Example Farms", "say": "ask for a call",
@@ -435,7 +473,7 @@ def test_whose_words_are_whose(text, ask):
 
 
 @pytest.mark.parametrize("text", ["/lead", "/lead Hi, can you make this?", "/lead reply", "/lead followup Dana", "/lead followup A-12x",
-                                  "/lead new Example Farms", "/lead new : hello", "/lead new two\nlines: x"])
+                                  "/lead new Example Farms", "/lead new : hello", "/lead new Acme:\nWe pay $50 a part", "/lead new Acme: \nWe pay $50 a part", "/lead new two\nlines: x"])
 def test_anything_else_gets_the_usage(text):
     assert lead.parse(text) == lead.USAGE
 

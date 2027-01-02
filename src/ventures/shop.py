@@ -200,6 +200,7 @@ def start(ask: Ask, facts: Facts, earlier: drafts.Stored | None) -> Job:
 
 async def _write(job: Job, facts: Facts, earlier: drafts.Stored | None) -> None:
     from src.ventures import shop_words
+    draft, what = None, f"The draft you asked for ({NAMES[job.ask.kind].lower()})"
     try:
         draft = await shop_words.write(model(), job.ask, facts, earlier)
         async with AsyncSessionLocal() as db:
@@ -214,9 +215,15 @@ async def _write(job: Job, facts: Facts, earlier: drafts.Stored | None) -> None:
         # The error itself can quote the customer's words, so neither it nor its trace is logged
         logger.error("A draft for the shop could not be filed (%s)", type(e).__name__)
         job.problem = "something went wrong in APEX"
+        # Past these, the draft can be there: the connection may break after it was saved
+        if draft is not None and not isinstance(e, (ValueError, approvals.Refused)):
+            job.problem = ("or saved without APEX hearing of it: the database broke off. Look among the drafts "
+                           "before you ask again")
+            await approvals.tell_owner(f"{what} may not have been saved: the database broke off. Look among the "
+                                       "drafts before you ask again; what you typed is still on the Ventures page.")
+            return
     else:
         _jobs.pop(job.id, None)
         return
-    await approvals.tell_owner(f"The draft you asked for ({NAMES[job.ask.kind].lower()}) was not written: "
-                               f"{job.problem}. Nothing was filed. Ask for it again when you like; what you "
-                               "typed is still on the Ventures page.")
+    await approvals.tell_owner(f"{what} was not written: {job.problem}. Nothing was filed. Ask for it again when "
+                               "you like; what you typed is still on the Ventures page.")

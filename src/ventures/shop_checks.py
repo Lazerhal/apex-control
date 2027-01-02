@@ -204,6 +204,10 @@ _ABOUT_JOB = _words(rf"\b(?:{_DO}|take|help|jobs?|yes|say|promise|agree|commit|s
 _UNSURE = _words(r"\b(?:if|unless|depends?|until|maybe|might|probably|perhaps|unsure|hopefully|(?:have|need"
     r"|want) to (?:check|look|see|think)"
     r"|think about|too busy|pass on|skip|reject|turn (?:\w+ )?down|hold off|stall)\b")
+# A part of his words with one of these backs only a sentence that leaves it open as well: "maybe we can weld"
+_HEDGE = _words(r"\b(?:maybe|might|probably|perhaps|possibly|unsure|hopefully|not sure|i think|we'll see|(?:have|need|want) to (?:check|look|see|think))\b|\?")
+_CONDITION = _words(r"\b(?:if|unless|depend(?:s|ing)?|until|provided|assuming|as long as)\b")
+_LEAVES_OPEN = _words(rf"{_CONDITION.pattern}|{_HEDGE.pattern}|\b(?:may|once|when)\b")
 # Only where the same part is about the job: "can they send a drawing?" leaves his yes alone
 _ALSO_UNSURE = _words(r"\bwait\b|\?")
 # What he wants to ask them or find out says nothing of the shop: "ask if we can", "ask for a drawing"
@@ -325,6 +329,10 @@ class Said:
     abilities: frozenset[str]
     words: frozenset[str]
 
+    def __or__(self, other: "Said") -> "Said":
+        return replace(self, **{part: getattr(self, part) | getattr(other, part)
+                                for part in ("numbers", "money", "measures", "when", "abilities", "words")})
+
     @classmethod
     def of(cls, *texts: str) -> "Said":
         whole = "\n".join(texts).replace("’", "'")
@@ -338,16 +346,28 @@ class Said:
                    frozenset(re.sub(r"[ -]", "", a.lower()) for a in ABILITY.findall(text)), _stems(whole))
 
 
-def _without_no(text: str) -> tuple[str, str]:
-    """What he says, and what he rules out. What he only wants to ask is neither."""
-    says, rules_out = [], []
-    for part in re.split(r"(?<=[;\n])|(?<=[.,] )", _TO_ASK.sub(" ", _IDIOM.sub(" ", text.replace("’", "'")))):
-        if _NOT_NOW.search(part):
-            rules_out.append(part)
-            continue
-        says.append(part)
-    kept = "".join(says)
-    return _HIS_NO.sub(" ", kept), "\n".join([*rules_out, *_HIS_NO.findall(kept)])
+def _hedged(sentence: str) -> tuple[str, str]:
+    """A sentence of his in what he says and what he leaves open. A condition reaches to the part before its
+    comma, and over all of the sentence when it opens it."""
+    if _CONDITION.match(sentence.lstrip(" -*•")):
+        return "", sentence
+    says, open_, parts = [], [], re.split(r"(?<=, )", sentence)
+    for n, part in enumerate(parts):
+        condition = n + 1 < len(parts) and _CONDITION.match(parts[n + 1])
+        (open_ if condition or _HEDGE.search(part) or _CONDITION.search(part) else says).append(part)
+    return "".join(says), "".join(open_)
+
+
+def _without_no(text: str) -> tuple[str, str, str]:
+    """What he says, what he leaves open and what he rules out. What he only wants to ask is none of them."""
+    says, leaves_open, rules_out = [], [], []
+    for sentence in re.split(r"(?<=[;\n])|(?<=[.!?] )", _TO_ASK.sub(" ", _IDIOM.sub(" ", text.replace("’", "'")))):
+        said, open_ = _hedged(sentence)
+        leaves_open.append(open_)
+        for part in re.split(r"(?<=, )", said):
+            (rules_out if _NOT_NOW.search(part) else says).append(part)
+    kept, maybe = "".join(says), "\n".join(leaves_open)
+    return _HIS_NO.sub(" ", kept), _HIS_NO.sub(" ", maybe), "\n".join([*rules_out, *_HIS_NO.findall(kept)])
 
 
 def kind_of(text: str) -> Kind:
@@ -397,10 +417,11 @@ _NEED = _words(r"\b(?:do|does|did|would|will|are|is|should) (?:you|they|it|this|
 @dataclass(frozen=True)
 class Ground:
     """What a draft may rest on."""
-    own: Said       # what the shop's facts and Hunter say, without what they rule out
+    own: Said       # what the shop's facts and Hunter say, without what they rule out or leave open
+    maybe: Said     # what they leave open: it backs only a sentence that does so too
     ruled_out: Said
     to_ask: Said    # what he wants to ask them: good for a question, and for nothing else
-    typed: Said     # only what he typed for this message: a number there may be a price
+    typed: frozenset[str]  # only what he typed for this message: a number there may be a price
     theirs: Said    # the other side's words, and who they are
     name: frozenset[str]  # the words of the shop's name and theirs, as they stand. "Works" in one says nothing of work
     yes: bool       # Hunter said that the shop takes the job
@@ -412,18 +433,19 @@ class Ground:
         before, repeated = [], [ask.theirs, ask.who, they_had_written]
         for piece in sentences(drafts.MARK.sub(" ", earlier).replace("’", "'")):
             # "We might be able to" and "if you send a drawing, we can" were no promise, and don't become one
-            sure = not _UNSURE.search(_ONCE.sub(" ", piece))
+            sure = not _UNSURE.search(piece)
             (before if sure and _his(piece, Said.of(they_had_written)) else repeated).append(piece)
-        own, ruled_out = _without_no("\n".join([*facts.model_dump(exclude={"name", "signature"}).values(), ask.say, *before]))
+        own, maybe, ruled_out = _without_no("\n".join([*facts.model_dump(exclude={"name", "signature"}).values(), ask.say, *before]))
         say = _TO_ASK.sub(" ", _IDIOM.sub(" ", ask.say.replace("’", "'")))
         parts = [part for part in re.split(r"[.,;\n]|\bbut\b", say) if part.strip()]
         no = any(re.search(_NO, part, re.IGNORECASE) and _ABOUT_JOB.search(part) for part in parts)
         unsure = bool(_UNSURE.search(say)) or any(_ALSO_UNSURE.search(part) and _ABOUT_JOB.search(part) for part in parts)
         said_yes = bool(OWN_YES.search(digits(say)) or _JUST_OK.match(ask.say)) or any(_says_yes(_NO_PART.sub(" ", _IDIOM.sub(" ", p))) for p in before)
         mine = Said.of(own)
-        mine = replace(mine, known=Known.of(f"{mine.known.text}\n{facts.name}\n{facts.signature}"))
+        mine = replace(mine, known=Known.of(f"{mine.known.text}\n{maybe}\n{facts.name}\n{facts.signature}"))
         to_ask = [m[0] for m in _TO_ASK.finditer(ask.say.replace("’", "'"))] + [s for s in sentences(ask.say) if s.rstrip().endswith("?")]
-        return cls(mine, Said.of(ruled_out), Said.of(*to_ask), Said.of(_without_no(ask.say)[0]), Said.of(*repeated),
+        return cls(mine, Said.of(maybe), Said.of(ruled_out), Said.of(*to_ask),
+                   Said.of(*_without_no(ask.say)[:2]).numbers, Said.of(*repeated),
                    frozenset(_WORD.findall(f"{facts.name} {facts.signature} {ask.who}")),
                    said_yes and not no and not unsure, no or bool(re.search(r"\b(?:decline|pass on|turn (?:\w+ )?down)\b", say, re.I)))
 
@@ -457,6 +479,8 @@ def wrong_in(sentence: str, ground: Ground) -> list[str]:
         wrong.append("write no web or email address that the owner didn't give" + (f": {', '.join(addresses)}" if addresses else ""))
     text = LINK.sub(" ", ADDRESS.sub(" ", text))  # what is in one is no number or name of its own
     text = _POLITE.sub(" then ", text)  # a plain word, so that "I will get back to you" doesn't end as "I will"
+    if _LEAVES_OPEN.search(text):
+        ground = replace(ground, own=ground.own | ground.maybe)
     kind, own, theirs = kind_of(text), ground.own, ground.theirs
     # "Whether we can do it by March 3 is [fill in: ...]": left open, as it should be
     if left_open := bool(_LEFT_OPEN.match(sentence.replace("’", "'"))):
@@ -475,7 +499,7 @@ def wrong_in(sentence: str, ground: Ground) -> list[str]:
                          - (getattr(theirs, part) if as_theirs or part == "abilities" else frozenset())))
 
     report = kind == "report"
-    if prices := loose("money", report, ground.typed.numbers):
+    if prices := loose("money", report, ground.typed & own.numbers):
         wrong.append(f"the price {', '.join(prices)} isn't from the owner: write [fill in: the price]")
     elif kind == "claim" and _A_PRICE_IS.search(says) and not said.numbers and not drafts.MARK.search(sentence):
         wrong.append("the owner didn't say what it costs: write [fill in: the price]")
@@ -495,7 +519,7 @@ def wrong_in(sentence: str, ground: Ground) -> list[str]:
         wrong.append(f"the owner didn't say that the shop does or has this: {', '.join(can)}")
     if _NO_COST.search(text) and not {"cost", "charg", "fee", "deposit", "pay"} & ground.ruled_out.words & _stems(text):
         wrong.append("the owner didn't say that anything is free, or paid later")
-    if praise := [p for p in dict.fromkeys(PRAISE.findall(says)) if not own.known.has(p)]:
+    if praise := [p for p in dict.fromkeys(PRAISE.findall(says)) if not (own.known.has(p) and _stems(p) <= own.words)]:
         wrong.append(f"no praise of the shop, and no offers: {', '.join(praise)}")
     # With "can you" and "whether we can" out of the way
     offers = kind == "question" and bool(_OFFERS.search(text))
