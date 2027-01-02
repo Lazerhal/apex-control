@@ -261,6 +261,12 @@ async def test_articles_that_were_told_still_say_that_the_site_has_dates():
     assert await new_on(site, leave=frozenset({f"{SITE}/b"})) == []
 
 
+async def test_a_lists_date_says_nothing_of_the_articles():
+    site = Site()
+    site.sitemap(("/perch", 1, html("Perch under ice")), ("/category/fish", 1, html("Fish", published_at=day(1))), ("/old", 99, None))
+    assert [i.title for i in await new_on(site)] == ["Perch under ice"] and "/category/fish" not in site.asked
+
+
 async def test_lists_of_articles_are_no_articles():
     site = Site()
     site.sitemap(("/perch", 1, html("Perch under ice")), ("/category/fish", 1, html("Fish")), ("/authors/jane/", 1, html("Jane")),

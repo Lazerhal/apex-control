@@ -297,7 +297,8 @@ class Reader:
                 raise unclear
             if heads and not dated:
                 known = {one.url for one in fresh}
-                others = sorted((one for one in ours if one.at and one.url not in known),
+                others = sorted((one for one in ours if one.at and one.url not in known
+                                 and not A_LIST.search(urlsplit(one.url).path)),
                                 key=lambda one: one.at, reverse=True)
                 for one in others[:MOST_TRIED]:
                     dated = dated or bool((head := await self._head(one.url)) and head[2])
