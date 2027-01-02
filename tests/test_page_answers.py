@@ -7,9 +7,12 @@ again and commit the file:
 
     PAGE_ANSWERS=write python -m pytest tests/test_page_answers.py
 """
+import base64
 import json
 import os
 import re
+import struct
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -17,6 +20,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 
+from src import images
 from src.llm import ProviderError
 
 DASHBOARD = Path(__file__).parent.parent / "src" / "dashboard"
@@ -108,22 +112,72 @@ async def made_up(client, db) -> dict[str, str]:
     return {"project": first["id"], "idea": idea["id"]}
 
 
+def landscape(width: int, height: int) -> bytes:
+    """A made-up picture: a sun over two hills, as a small PNG."""
+    def at(x: int, y: int) -> bytes:
+        across, down = x / width, y / height
+        if down > 0.7 + 0.5 * (across - 0.3) ** 2:
+            return b"\x3b\x7a\x57"
+        if down > 0.5 + 0.9 * (across - 0.8) ** 2:
+            return b"\x6a\xa8\x7c"
+        if (x - width * 0.3) ** 2 + (y - height * 0.3) ** 2 < (min(width, height) * 0.12) ** 2:
+            return b"\xff\xd1\x66"
+        return b"\x9c\xd0\xee"
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + b"".join(at(x, y) for x in range(width)) for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+def made_up_images(store: images.Store, project_id: str) -> None:
+    """Three that were made, each in another shape, and one that wasn't."""
+    now = datetime.now(timezone.utc)
+    for number, (shape, prompt, project, error) in enumerate((
+            ("square", "A made-up lake at sunrise, soft light, no people", project_id, None),
+            ("wide", "Two green hills under a clear sky, wide view for the top of a made-up page, with room on "
+                     "the right for a headline, calm colours, early morning, a little fog in the valley", project_id, None),
+            ("portrait", "A tall made-up poster of the hills", None, None),
+            ("landscape", "A made-up market with a hundred stalls", project_id,
+             "The graphics card ran out of memory"))):
+        at = (now - timedelta(minutes=5 + 25 * number)).isoformat()
+        picture = images.Picture(
+            id=f"00000000-0000-4000-8000-00000000000{number}", prompt=prompt, shape=shape, created_at=at,
+            seed=number, requested_by="made-up", project_id=project, tries=1)
+        if error:
+            picture.status, picture.error = images.FAILED, error
+            store.save(picture)
+            continue
+        picture.status, picture.made_at, picture.seconds = images.MADE, at, 9.5
+        small = landscape(picture.size[0] // 8, picture.size[1] // 8)
+        store.keep(picture, small, small)
+
+
 @pytest.fixture
-async def answers(client, db):
+async def answers(app, client, db, tmp_path):
     if not WRITE:
         return json.loads(KEPT.read_text())
     ids, found = await made_up(client, db), {}
+    maker = images.Maker(images.Store(tmp_path / "images"))
+    made_up_images(maker.store, ids["project"])
+    app.dependency_overrides[images.get_maker] = lambda: maker
     for path in READS:
         res = await client.get(url(path, ids), params=NEEDED.get(path))
         assert res.status_code == 200, (path, res.text)
         found[path] = res.json()
+    pictures = {}
+    for image in found["/api/images"]["images"]:
+        if image["status"] == images.MADE:
+            path = f"/api/images/{image['id']}/file"
+            pictures[path] = base64.b64encode((await client.get(path)).content).decode()
+    del app.dependency_overrides[images.get_maker]
     # As on a PC where it runs: an error on the page would read as a broken page
     found["/api/machine/agent"].update(reachable=True, version="1.0.0", error=None, choices={
         "fan_config": ["normal", "quiet"], "rgb_profile": ["normal", "off"]})
     found["/api/images"]["on"] = True
     found["/api/costs/claude-code"]["logs_state"]["folders"] = ["/home/example/.claude/projects"]
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    kept = {"made_up_at": now, "answers": found}
+    kept = {"made_up_at": now, "answers": found, "pictures": pictures}
     KEPT.write_text(json.dumps(kept, indent=1, ensure_ascii=False) + "\n")
     return kept
 
@@ -177,13 +231,22 @@ async def test_every_page_has_its_answers(answers):
     assert len(asked) > 25 and not asked - set(answers["answers"]), "Add them to READS above"
 
 
+def test_there_is_a_picture_for_every_made_image():
+    kept = json.loads(KEPT.read_text())
+    shown = kept["answers"]["/api/images"]["images"]
+    assert {i["status"] for i in shown} == {images.MADE, images.FAILED}
+    assert set(kept["pictures"]) == {f"/api/images/{i['id']}/file" for i in shown if i["status"] == images.MADE}
+    assert all(base64.b64decode(p, validate=True).startswith(b"\x89PNG") for p in kept["pictures"].values())
+
+
 def test_they_hold_no_error():
     def errors(value):
         if isinstance(value, dict):
             return [item for name, item in value.items() if name in ("error", "last_error") and item] \
                 + [e for item in value.values() for e in errors(item)]
         return [e for item in value for e in errors(item)] if isinstance(value, list) else []
-    assert errors(json.loads(KEPT.read_text())) == []
+    # But for the one image that is there to show how a failed one looks
+    assert errors(json.loads(KEPT.read_text())) == ["The graphics card ran out of memory"]
 
 
 def test_nothing_in_them_is_real():

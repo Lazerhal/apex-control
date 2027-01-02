@@ -2557,7 +2557,7 @@ link and no @.
 `forge-pages.json` at the repo's top names each page's own files and how to run the site; what those files
 import is followed. A change that no page or more than four pages use, like the stylesheet, is looked
 at on the first page. The file is read from the branch the PR goes into, so a PR can't change what is run.
-A repo without it gets no pictures. The made-up answers are `src/dashboard/page-answers.json`. A test compares them with the API;
+A repo without it gets no pictures. The made-up answers, and the pictures for the Images page, are `src/dashboard/page-answers.json`. A test compares them with the API;
 when it fails, or a page asks for something new, write them again and commit the file:
 
 ```sh
