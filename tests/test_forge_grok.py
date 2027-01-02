@@ -662,9 +662,10 @@ def test_the_code_files_exist():
     root = Path(__file__).parent.parent
     assert [name for name in grok.CODE_FILES if not (root / name).is_file()] == []
     # A dashboard test that npm test does not run would check nothing
-    script = json.loads((root / "src/dashboard/package.json").read_text())["scripts"]["test"]
-    assert [name for name in grok.CODE_FILES if name.endswith(".mjs")
-            and name.removeprefix("src/dashboard/") not in script] == []
+    dashboard = root / "src/dashboard"
+    script = json.loads((dashboard / "package.json").read_text())["scripts"]["test"]
+    run = {file for part in script.split() if part.endswith(".test.mjs") for file in dashboard.glob(part)}
+    assert [name for name in grok.CODE_FILES if name.endswith(".mjs") and root / name not in run] == []
 
 
 def test_a_summary_hides_what_looks_like_a_key():

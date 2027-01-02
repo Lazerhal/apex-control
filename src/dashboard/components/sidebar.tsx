@@ -1,4 +1,5 @@
 'use client';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import { api } from '@/lib/api';
 
@@ -19,27 +20,22 @@ const NAV = [
   { href: '/dashboard/integrations', label: 'Integrations', icon: '⇄' },
 ];
 
-export default function Sidebar() {
+// As wide as the menu beside the page needs: app/globals.css has the same width
+const WIDE = '(min-width: 768px)';
+
+const barButton = {
+  width: '44px', height: '44px', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center',
+  background: 'transparent', border: 'none', color: 'var(--text-primary)', fontSize: '20px', cursor: 'pointer',
+} as const;
+
+// The logo, the pages and Sign out. stillIn: the last sign-out failed. onClose: only in the phone's
+// menu, which a picked page closes
+function Menu({ onSignOut, stillIn, onClose }: { onSignOut: () => void; stillIn: boolean; onClose?: () => void }) {
   const router = useRouter();
   const pathname = usePathname();
 
-  const handleLogout = async () => {
-    await api.logout();
-    localStorage.removeItem('apex_token');
-    router.replace('/login');
-  };
-
   return (
-    <aside style={{
-      width: '220px',
-      minHeight: '100vh',
-      background: 'var(--bg-surface)',
-      borderRight: '1px solid var(--border)',
-      display: 'flex',
-      flexDirection: 'column',
-      padding: '0',
-      flexShrink: 0,
-    }}>
+    <>
       {/* Logo */}
       <div style={{
         padding: '20px 20px 16px',
@@ -57,6 +53,11 @@ export default function Sidebar() {
             <div style={{ fontSize: '14px', fontWeight: '700', lineHeight: 1 }}>APEX</div>
             <div style={{ fontSize: '10px', color: 'var(--text-muted)', fontFamily: 'var(--mono)', lineHeight: 1.4 }}>v0.1.0</div>
           </div>
+          {onClose && (
+            <button onClick={onClose} aria-label="Close menu" style={{ ...barButton, margin: '-8px -8px -8px auto' }}>
+              <span aria-hidden>✕</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -67,7 +68,8 @@ export default function Sidebar() {
           return (
             <button
               key={item.href}
-              onClick={() => router.push(item.href)}
+              onClick={() => { onClose?.(); router.push(item.href); }}
+              aria-current={active ? 'page' : undefined}
               style={{
                 width: '100%',
                 display: 'flex',
@@ -86,7 +88,7 @@ export default function Sidebar() {
                 borderLeft: active ? '2px solid var(--accent)' : '2px solid transparent',
               }}
             >
-              <span style={{ fontSize: '14px', opacity: active ? 1 : 0.6 }}>{item.icon}</span>
+              <span aria-hidden style={{ fontSize: '14px', opacity: active ? 1 : 0.6 }}>{item.icon}</span>
               {item.label}
             </button>
           );
@@ -96,7 +98,7 @@ export default function Sidebar() {
       {/* Bottom */}
       <div style={{ padding: '12px 8px', borderTop: '1px solid var(--border)' }}>
         <button
-          onClick={handleLogout}
+          onClick={onSignOut}
           style={{
             width: '100%',
             padding: '9px 12px',
@@ -112,9 +114,65 @@ export default function Sidebar() {
             gap: '10px',
           }}
         >
-          <span>⬡</span> Sign out
+          <span aria-hidden>⬡</span> Sign out
         </button>
+        {stillIn && (
+          <p role="alert" style={{ margin: '4px 12px 0', fontSize: '12px', color: 'var(--danger)' }}>
+            Could not sign you out. Try again in a moment.
+          </p>
+        )}
       </div>
-    </aside>
+    </>
+  );
+}
+
+// Beside the page on a computer. On a phone a bar with a button that opens it over the page: a modal
+// dialog, so the browser closes it on Escape, keeps the keyboard and screen readers in it while it is
+// open, and gives the focus back to the button
+export default function Sidebar() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const [stillIn, setStillIn] = useState(false);
+  const phoneMenu = useRef<HTMLDialogElement>(null);
+  const close = () => phoneMenu.current?.close();
+
+  // While it is open nothing else on the page can be pressed. So it also closes when the page changes
+  // some other way (Back), and when the screen gets wide (a turned phone), where it isn't shown
+  useEffect(() => { phoneMenu.current?.close(); }, [pathname]);
+  useEffect(() => {
+    const wide = window.matchMedia(WIDE);
+    const onChange = () => { if (wide.matches) phoneMenu.current?.close(); };
+    wide.addEventListener('change', onChange);
+    return () => wide.removeEventListener('change', onChange);
+  }, []);
+
+  const signOut = async () => {
+    setStillIn(false);
+    try {
+      await api.logout();
+    } catch (e) {
+      // The browser still holds the login cookie, which only the API can take back
+      console.error(e);
+      setStillIn(true);
+      return;
+    }
+    localStorage.removeItem('apex_token');
+    router.replace('/login');
+  };
+
+  return (
+    <>
+      <aside className="side-menu"><Menu onSignOut={signOut} stillIn={stillIn} /></aside>
+      <header className="phone-bar">
+        <button onClick={() => phoneMenu.current?.showModal()} aria-label="Open menu" aria-haspopup="dialog" style={barButton}>
+          <span aria-hidden>☰</span>
+        </button>
+        <span style={{ fontSize: '14px', fontWeight: '700' }}>APEX</span>
+      </header>
+      {/* The menu fills the dialog, so a press on the dialog itself is one outside it */}
+      <dialog ref={phoneMenu} className="phone-menu" aria-label="Menu" onClick={e => { if (e.target === e.currentTarget) close(); }}>
+        <Menu onSignOut={signOut} stillIn={stillIn} onClose={close} />
+      </dialog>
+    </>
   );
 }
