@@ -28,26 +28,11 @@ const barButton = {
   background: 'transparent', border: 'none', color: 'var(--text-primary)', fontSize: '20px', cursor: 'pointer',
 } as const;
 
-// The logo, the pages and Sign out. onClose: only in the phone's menu, which a picked page closes
-function Menu({ onClose }: { onClose?: () => void }) {
+// The logo, the pages and Sign out. stillIn: the last sign-out failed. onClose: only in the phone's
+// menu, which a picked page closes
+function Menu({ onSignOut, stillIn, onClose }: { onSignOut: () => void; stillIn: boolean; onClose?: () => void }) {
   const router = useRouter();
   const pathname = usePathname();
-
-  const [stillIn, setStillIn] = useState(false);
-
-  const handleLogout = async () => {
-    setStillIn(false);
-    try {
-      await api.logout();
-    } catch (e) {
-      // The browser still holds the login cookie, which only the API can take back
-      console.error(e);
-      setStillIn(true);
-      return;
-    }
-    localStorage.removeItem('apex_token');
-    router.replace('/login');
-  };
 
   return (
     <>
@@ -113,7 +98,7 @@ function Menu({ onClose }: { onClose?: () => void }) {
       {/* Bottom */}
       <div style={{ padding: '12px 8px', borderTop: '1px solid var(--border)' }}>
         <button
-          onClick={handleLogout}
+          onClick={onSignOut}
           style={{
             width: '100%',
             padding: '9px 12px',
@@ -145,7 +130,9 @@ function Menu({ onClose }: { onClose?: () => void }) {
 // dialog, so the browser closes it on Escape, keeps the keyboard and screen readers in it while it is
 // open, and gives the focus back to the button
 export default function Sidebar() {
+  const router = useRouter();
   const pathname = usePathname();
+  const [stillIn, setStillIn] = useState(false);
   const phoneMenu = useRef<HTMLDialogElement>(null);
   const close = () => phoneMenu.current?.close();
 
@@ -159,9 +146,23 @@ export default function Sidebar() {
     return () => wide.removeEventListener('change', onChange);
   }, []);
 
+  const signOut = async () => {
+    setStillIn(false);
+    try {
+      await api.logout();
+    } catch (e) {
+      // The browser still holds the login cookie, which only the API can take back
+      console.error(e);
+      setStillIn(true);
+      return;
+    }
+    localStorage.removeItem('apex_token');
+    router.replace('/login');
+  };
+
   return (
     <>
-      <aside className="side-menu"><Menu /></aside>
+      <aside className="side-menu"><Menu onSignOut={signOut} stillIn={stillIn} /></aside>
       <header className="phone-bar">
         <button onClick={() => phoneMenu.current?.showModal()} aria-label="Open menu" aria-haspopup="dialog" style={barButton}>
           <span aria-hidden>☰</span>
@@ -170,7 +171,7 @@ export default function Sidebar() {
       </header>
       {/* The menu fills the dialog, so a press on the dialog itself is one outside it */}
       <dialog ref={phoneMenu} className="phone-menu" aria-label="Menu" onClick={e => { if (e.target === e.currentTarget) close(); }}>
-        <Menu onClose={close} />
+        <Menu onSignOut={signOut} stillIn={stillIn} onClose={close} />
       </dialog>
     </>
   );

@@ -111,7 +111,9 @@ body {
   html { scroll-padding-top: 56px; }
 
   /* Two lines an event: when and what, then from where and for which project */
-  .feed-row { grid-template-columns: 84px minmax(0, 1fr); }
+  .feed-row { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  /* A project's stage goes under a long name: app/dashboard/page.tsx and projects/page.tsx */
+  .card-top { flex-wrap: wrap; gap: 6px 12px; }
   .day-bars { gap: 1px; }
   .day-bars > div { min-width: 1px; }
   /* Under the chart: beside the line there is no room, and over it they hide the point */

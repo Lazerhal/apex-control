@@ -41,7 +41,7 @@ function ProjectCard({ project, onClick }: { project: Project; onClick: () => vo
       onMouseEnter={e => (e.currentTarget.style.borderColor = 'var(--border-bright)')}
       onMouseLeave={e => (e.currentTarget.style.borderColor = 'var(--border)')}
     >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
+      <div className="card-top" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
         <div>
           <div style={{ fontSize: '15px', fontWeight: '600', marginBottom: '4px' }}>{project.name}</div>
           <div style={{ fontSize: '11px', fontFamily: 'var(--mono)', color: 'var(--text-muted)' }}>{project.apex_id}</div>

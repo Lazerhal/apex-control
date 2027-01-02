@@ -131,11 +131,12 @@ describe('the menu on a phone', () => {
     await button(phoneMenu(fine.tree), 'Sign out').props.onClick();
     assert.deepEqual(fine.log, ['logout', 'forget apex_token', '/login']);
     const down = sidebar(async () => { throw new Error('API error: 502'); });
-    const alerts = tree => all(phoneMenu(tree), n => n.props.role === 'alert').map(words);
+    const alerts = tree => all(tree, n => n.props.role === 'alert').map(words);
     assert.deepEqual(alerts(down.tree), []);
     await button(phoneMenu(down.tree), 'Sign out').props.onClick();
     assert.deepEqual(down.log, []);
-    assert.deepEqual(alerts(down.go('/dashboard')), ['Could not sign you out. Try again in a moment.']);
+    // In both menus, so turning the phone doesn't take it away
+    assert.deepEqual(alerts(down.go('/dashboard')), Array(2).fill('Could not sign you out. Try again in a moment.'));
   });
 
   test('marks the page shown, for screen readers too', () => {
