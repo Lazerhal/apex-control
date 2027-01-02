@@ -2568,7 +2568,8 @@ async def move_step(idea: dict, to: str) -> str:
     """/build <ref> backlog, drop or resume."""
     done = await api_json("POST", f"/api/idea-gates/{idea['id']}/move", "move the idea", owner=True,
                           check_first=" /build shows where it is.", json={"to": to})
-    return (("" if done["changed"] else "It was there already. ")
+    already = "It isn't set aside. " if to == "resume" else "It was there already. "
+    return (("" if done["changed"] else already)
             + f"{one_line(idea['title'])} ({done['gate']['ref']}): {gate_next(done['gate'])}")
 
 

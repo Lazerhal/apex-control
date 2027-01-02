@@ -48,7 +48,7 @@ async def move(db: AsyncSession, idea: Idea, to: str) -> bool:
         raise BuildRefused(409, f"{name} is a project now, so it is the project that you park or go on with")
     if to == RESUME:
         if status not in idea_aside.ASIDE:
-            raise BuildRefused(409, f"{name} isn't set aside: /build shows its next step")
+            return False
         idea_aside.bring_back(idea)
         await db.commit()
         return True

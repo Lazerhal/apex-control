@@ -145,6 +145,20 @@ async def test_the_scheduled_job_runs_both(client, db, on_github, told):
 
 # ── Where an idea stands ──────────────────────────────────────────
 
+async def test_a_scaffold_job_that_fails_does_not_hold_up_a_first_build(monkeypatch):
+    from src.scheduler import jobs
+    ran = []
+    async def fails():
+        raise RuntimeError("the database went away")
+    async def builds():
+        ran.append(True)
+    monkeypatch.setattr(scaffold, "run_job", fails)
+    monkeypatch.setattr(first_build, "run_job", builds)
+    with pytest.raises(RuntimeError):  # the supervisor still hears of it
+        await jobs.idea_scaffolds()
+    assert ran
+
+
 async def test_no_other_way_files_a_first_build(client, app, on_github, db, told):
     """What he approves is what this module wrote, and a build that nobody approved is never queued."""
     for kind in (first_build.KIND, f"{first_build.KIND}.x"):
@@ -310,7 +324,8 @@ async def test_the_backlog_and_back_in_telegram(bot, client, idea, db):
     assert "isn't set aside" not in await send(bot, f"/build {name} resume")
     assert await db.fetchval("select status from ideas") == "new"
     assert "aside" not in (await row_of(idea)).clarification_state
-    assert "isn't set aside" in await send(bot, f"/build {name} resume")
+    reply = await send(bot, f"/build {name} resume")  # once more: it says where the idea is
+    assert reply.startswith("It isn't set aside. ") and "Yours to decide." in reply
     assert "Dropped." in await send(bot, f"/build {name} drop")
     assert await db.fetchval("select status from ideas") == "rejected"
     # Dropped, it gets no spec before he picks it up

@@ -161,8 +161,10 @@ async def idea_specs() -> None:
 
 async def idea_scaffolds() -> None:
     from src import first_build, scaffold
-    await scaffold.run_job()
-    await first_build.run_job()
+    try:
+        await scaffold.run_job()
+    finally:  # one that keeps failing doesn't keep the other from running
+        await first_build.run_job()
 
 
 async def ledger_income() -> None:
