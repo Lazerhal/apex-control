@@ -104,6 +104,8 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["subject
 LINK_MARK = "[link]"
 # An address without https:// too: tales.co.uk, tales.com/daily, me@tales.com, @tales
 ADDRESS = re.compile(r"[^\s@]*@[^\s@]+|(?<![\w.-])(?:[\w-]+\.)+[^\W\d_][\w-]+(?:[/:?#]\S*)?")
+# Only looks like one: Node.js, ASP.NET
+NO_ADDRESS = re.compile(r"\w\.(?:js|NET)$")
 # What a stranger would take as a promise or a fact about others. Only as the material has it
 CLAIMS = re.compile(
     r"\b(?:best|leading|top[- ]rated|number one|award\w*|trusted|loved|proven|guarantee\w*|revolutionary"
@@ -257,7 +259,10 @@ def problems_in(words: Words, material: Material) -> list[str]:
     if len(words.subject) > 100:
         wrong.append("the subject is too long: at most 100 characters")
     said = f"{words.subject}\n{text.replace(LINK_MARK, ' ')}"
-    addresses = [a for found in ADDRESS.findall(said) if not known.has(a := found.rstrip(".,;:!?)\"'”’"))]
+    # Others in the material don't belong in the draft either. Its own may be its name
+    own = Known.of(f"{material.project.name} {_address(material.project) or ''}")
+    addresses = [a for found in ADDRESS.findall(said) if "@" in (a := found.rstrip(".,;:!?)\"'”’"))
+                 or not (own.has(a) or NO_ADDRESS.search(a))]
     if LINK.search(said) or addresses:
         wrong.append("write no address yourself" + (f": {', '.join(addresses[:3])}" if addresses else ""))
     if SECRETS.search(said):

@@ -90,11 +90,15 @@ NEVER = {
 # Never moved up, however clean their record
 FIXED = ("money", "secrets", "deploy", "outreach",
          # The UPS power-loss shutdown is the one automatic shutdown
-         "machine.shutdown", "machine.reboot")
+         "machine.shutdown", "machine.reboot",
+         # A new repo always asks for his OK and a code (his word, Dec 31). Moved up, a failure would
+         # no longer drop it: its requests are filed at L3, and only one at the type's level counts
+         "idea.scaffold")
 
 # Fixed types that, dropped to L1 by a failure, Hunter may bring back to the master plan's
-# level with /promote (L3, with its confirm code), and never higher (his word, Dec 23)
-BACK_FROM_L1 = ("machine.shutdown", "machine.reboot")
+# level with /promote (L3, with its confirm code), and never higher (his word, Dec 23
+# and, for idea.scaffold, Dec 31)
+BACK_FROM_L1 = ("machine.shutdown", "machine.reboot", "idea.scaffold")
 
 # Clean runs in a row before Austin offers to move a type up a level
 PROMOTE_AFTER = 20

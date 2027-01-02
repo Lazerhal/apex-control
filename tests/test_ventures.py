@@ -283,6 +283,10 @@ async def test_the_cfo_view_has_ledgers_figures(client, apx, db):
             "projects": [{"project": "APX"}]})
         assert res.status_code == 201, res.text
     await db.execute("insert into income_sources (source, account, last_ok_at) values ('stripe', 'main', now())")
+    lines = [line["text"] for line in role_of(await page(client), "cfo")["lines"]]
+    assert lines[1] == ("Income of the projects: $0.00 net in the last 30 days, as far as it was read: "
+                        "some of it may be missing.")
+    await db.execute("update income_sources set read_through = now(), backfilled_at = now()")
     body = (await client.get("/api/ledger")).json()["totals"]
     lines = [line["text"] for line in role_of(await page(client), "cfo")["lines"]]
     month = body["projects_monthly_usd"] + body["shared_monthly_usd"]

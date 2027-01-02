@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { api, apiFetch, type Project } from '@/lib/api';
+import { isFinished } from '@/lib/tasks';
 import { ProjectChanges } from '@/components/project-changes';
 
 type Task = { id: string; apex_task_id: string; title: string; priority: string; type: string; status: string; description?: string; estimated_effort?: string; assigned_to?: string; created_at: string; };
@@ -83,8 +84,8 @@ export default function ProjectDetailPage() {
   if (!project) return <div style={{ color: 'var(--text-muted)' }}>Project not found</div>;
 
   const stageColor = STAGE_COLORS[project.stage] || '#6B7280';
-  const openTasks = tasks.filter(t => t.status === 'open');
-  const criticalTasks = tasks.filter(t => t.status === 'open' && t.priority === 'critical');
+  const openTasks = tasks.filter(t => !isFinished(t));
+  const criticalTasks = openTasks.filter(t => t.priority === 'critical');
 
   return (
     <div>
@@ -222,7 +223,7 @@ export default function ProjectDetailPage() {
                 <span style={{ fontSize: '11px', padding: '2px 7px', borderRadius: '4px', background: `${PRIORITY_COLORS[task.priority]}20`, color: PRIORITY_COLORS[task.priority], fontWeight: '600', whiteSpace: 'nowrap', marginTop: '2px' }}>
                   {task.priority}
                 </span>
-                <div style={{ flex: 1 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: '13px', fontWeight: '500', marginBottom: task.description ? '4px' : 0 }}>{task.title}</div>
                   {task.description && <div style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: '1.5' }}>{task.description}</div>}
                 </div>

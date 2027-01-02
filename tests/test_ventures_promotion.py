@@ -47,7 +47,7 @@ async def drafted(client) -> list[dict]:
 
 
 async def week_later(db):
-    await db.execute("update approval_requests set created_at = created_at - interval '7 days' + interval '20 minutes'")
+    await db.execute("update approval_requests set created_at = created_at - interval '7 days'")
 
 
 def material(way=0, **changes) -> promotion.Material:
@@ -99,6 +99,18 @@ def test_every_way_is_a_kind_of_the_cmo():
 def test_what_the_words_may_say(text, problem):
     wrong = promotion.problems_in(promotion.Words(text=text), material())
     assert (wrong == []) if problem is None else any(problem in one for one in wrong), wrong
+
+
+def test_no_other_address_of_the_material_goes_along():
+    found = material()
+    found.project.short_description += ". Was at old.example.com, ask me@example.com or @geartales. Made with Node.js"
+    for text, fine in (("Gear Tales was at old.example.com: [link]", False), ("Ask me@example.com. [link]", False),
+                       ("Follow @geartales. [link]", False), ("I made it with Node.js. [link]", True),
+                       ("It is at tales.example.com: [link]", True)):
+        wrong = promotion.problems_in(promotion.Words(text=text), found)
+        assert any("no address yourself" in one for one in wrong) is not fine, (text, wrong)
+    found.project.name = "Tales.com"
+    assert promotion.problems_in(promotion.Words(text="I made Tales.com. [link]"), found) == []
 
 
 def test_an_email_needs_a_subject_that_says_no_more_than_the_text_may():
@@ -164,6 +176,21 @@ async def test_the_ways_take_turns_and_a_reason_is_passed_on(client, db):
     assert "Reason 3\n- Reason 2\n- Reason 1" in model.asked[-1][1] and "Reason 0" not in model.asked[-1][1]
     email = next(d for d in await drafted(client) if d["kind"] == "email")
     assert email["subject"] == "A page for your readers"
+
+
+async def test_a_week_is_counted_in_whole_days(client, db):
+    from src.db.models import Project
+    from src.db.session import AsyncSessionLocal
+    made = await live(client, db)
+    await promotion.look(Model())
+    await client.post(f"/api/approvals/{(await drafted(client))[0]['key']}/reject")
+    # Filed some minutes after the look of that morning began
+    await db.execute("update approval_requests set created_at = '2027-01-04 15:20+00'")
+    async with AsyncSessionLocal() as session:
+        project = await session.get(Project, uuid.UUID(made["id"]))
+        found = [await promotion.gather(session, project, datetime(2027, 1, day, 15, 0, tzinfo=timezone.utc))
+                 for day in (10, 11)]
+    assert found[0] == "it had one in the last 7 days" and isinstance(found[1], promotion.Material)
 
 
 async def test_asked_for_by_hand_it_need_not_wait_a_week(client, db):

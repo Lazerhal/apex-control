@@ -41,7 +41,7 @@ function ProjectCard({ project, onClick }: { project: Project; onClick: () => vo
       onMouseEnter={e => (e.currentTarget.style.borderColor = 'var(--border-bright)')}
       onMouseLeave={e => (e.currentTarget.style.borderColor = 'var(--border)')}
     >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
+      <div className="card-top" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
         <div>
           <div style={{ fontSize: '15px', fontWeight: '600', marginBottom: '4px' }}>{project.name}</div>
           <div style={{ fontSize: '11px', fontFamily: 'var(--mono)', color: 'var(--text-muted)' }}>{project.apex_id}</div>
@@ -120,7 +120,7 @@ export default function DashboardPage() {
         <h2 style={{ fontSize: '14px', fontWeight: '600', color: 'var(--text-secondary)', margin: '0 0 14px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
           Active Projects
         </h2>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '14px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(320px, 100%), 1fr))', gap: '14px' }}>
           {projects.filter(p => p.stage !== 'parked').map(p => <ProjectCard key={p.id} project={p} onClick={() => router.push(`/dashboard/projects/${p.id}`)} />)}
         </div>
       </div>

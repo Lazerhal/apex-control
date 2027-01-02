@@ -78,6 +78,8 @@ os.environ.update(
     TELEGRAM_OWNER_CHAT_ID="1",
     VENTURES_SHOP_FILE=os.path.join(tempfile.gettempdir(), f"apex-test-{uuid.uuid4().hex}", "shop.json"),
     SCRIBE_DOCS_DIR=tempfile.mkdtemp(prefix="apex-test-docs-"),  # never the real documents
+    SCAFFOLD_DIR=tempfile.mkdtemp(prefix="apex-test-repos-"),  # nor the real repos
+    SCAFFOLD_TEMPLATES_DIR="/nonexistent/apex-project-templates",
     DEBUG="false",
     ENVIRONMENT="test",
 )
