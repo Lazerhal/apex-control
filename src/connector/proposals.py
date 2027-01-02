@@ -114,12 +114,12 @@ async def _file(db: AsyncSession, project: Project, kind: str, what: str, title:
     ours = ApprovalRequest.type.startswith(f"{PREFIX}.", autoescape=True)
     waiting = list(await db.scalars(select(ApprovalRequest).where(
         ours, ApprovalRequest.status.in_(tuple(rules.OPEN)))))
-    action = {"project": label(project), **action}
     under_way = await db.scalars(select(ApprovalRequest).where(
         ours, ApprovalRequest.status == "approved", ApprovalRequest.level != "L1",
         ApprovalRequest.outcome.is_(None)))
     for req in (*waiting, *under_way):
-        proposed = {name: value for name, value in req.proposed_action.items() if name != "made"}
+        # Not by what the project was called then: one that gets its first key is still the same
+        proposed = {name: value for name, value in req.proposed_action.items() if name not in ("project", "made")}
         if req.type == kind and req.project_id == project.id and proposed == action:
             return _filed(req)  # the same again, as after a lost answer: one request is enough
     if len(waiting) >= MOST_WAITING:
@@ -139,7 +139,7 @@ async def _file(db: AsyncSession, project: Project, kind: str, what: str, title:
     req = await approvals.create(
         db, kind=kind, title=f"Claude proposes {what} for {label(project)}: {title}"[:200],
         description=f"{then}\n\n{text}",
-        requested_by=REQUESTED_BY, proposed_action=action, project_id=project.id,
+        requested_by=REQUESTED_BY, proposed_action={"project": label(project), **action}, project_id=project.id,
         expires_in_minutes=int(EXPIRES.total_seconds() // 60),
         # L2 whatever happens to the type's level, and never approved as it is filed
         max_level="L2", automatic=False)

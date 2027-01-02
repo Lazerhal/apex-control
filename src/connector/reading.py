@@ -32,6 +32,7 @@ from src.scribe.store import Store
 
 TEXT = 2_000          # one field in a list
 LONG_TEXT = 20_000    # one field of a single thing
+ENTRIES = 6_000       # all entries of a list within one thing, such as what a task waits for
 ANSWER = 40_000       # a whole list: Claude Code writes an answer over 50,000 characters to a file
 MOST_UNDER_WAY = 30
 NOT_OPEN_TASKS = ("done", "cancelled")
@@ -66,8 +67,10 @@ ENCLOSED_PATH = re.compile(
     rf"""|(?<=`)[^`\r\n]{{1,300}}(?=`)|(?<=\()[^()\r\n]{{1,300}}(?=\))|(?<=<)[^<>\r\n]{{1,300}}(?=>)"""
     rf"""|(?<=\[)[^\[\]\r\n]{{1,300}}(?=\]))""")
 PATH_SHOWN = "[a path on this PC]"
-# An address on the network at home or on Tailscale. Not 127.0.0.1, which says nothing
-HOME_ADDRESS = re.compile(r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))"
+# An address on the network at home or on Tailscale, old (192.168.1.20) or new (fd7a:..., fe80:...). Not
+# 127.0.0.1 or ::1, which say nothing
+HOME_ADDRESS = re.compile(r"(?i)(?<![\w.])(?:f[cd][\da-f]{2}|fe[89ab][\da-f])(?::[\da-f]{0,4}){2,7}(?:(?:\.\d{1,3}){3})?(?:%[\w-]+)?"
+                          r"|(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))"
                           r"(?:\.\d{1,3}){2}(?![\d.]*\d)")
 ADDRESS_SHOWN = "[an address at home]"
 # A line of a handoff APEX wrote itself that quotes one of the project's notes (src/scribe/handoff.py)
@@ -143,12 +146,25 @@ def shown(value: Any, limit: int = TEXT) -> Any:
     return value if value is None or isinstance(value, (bool, int, float)) else shown(str(value), limit)
 
 
+def _fitting(value: Any, whole: bool) -> Any:
+    """A list within a row as far as it fits, and how many entries that leaves out: a row can't be asked
+    for in parts, so one long list would make the answer too long whatever the limit."""
+    if not isinstance(value, list):
+        return value
+    size = 0
+    for n, entry in enumerate(value):
+        size += len(json.dumps(entry, ensure_ascii=False))
+        if n and size > (LONG_TEXT if whole else ENTRIES):
+            return [*value[:n], f"({len(value) - n} more left out)"]
+    return value
+
+
 def page(name: str, rows: list[dict], args: Paged) -> dict:
     """The rows as one answer. rows holds one more than asked for if there are more; fewer than asked
     for are given when they would make the answer too long."""
     given, size = [], 0
     for row in rows[:args.limit]:
-        row = {field: shown(value, LONG_TEXT if args.whole_texts else TEXT)
+        row = {field: _fitting(shown(value, LONG_TEXT if args.whole_texts else TEXT), args.whole_texts)
                for field, value in row.items() if value not in (None, "", [])}
         size += len(json.dumps(row, ensure_ascii=False))
         if given and size > ANSWER:
