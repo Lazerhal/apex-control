@@ -3274,7 +3274,8 @@ as for Claude. The trial is 5 to 10 small jobs on APX; `/forge grok` counts the 
 someone else had to rescue and the allowance used. More than about 3 in 10 rescued ends it. A request
 that failed before Grok started, or that a restart of the worker cut off, is not held against it.
 Hiding a request does not take it out of this count. A fix made while solving a merge conflict is not
-seen: only commits of their own are.
+seen: only commits of their own are. Grok's own figure for the allowance lags, so the worker reads it again
+ten minutes or more after each job, and leaves a job out if a review or anything else used Grok meanwhile.
 
 Public code only, checked as for Forge Lite (so APX alone; on private repos Grok only reviews).
 **Don't put anything private in a `/forge grok` request.** What holds it in, the strongest first:
@@ -3292,7 +3293,9 @@ Public code only, checked as for Forge Lite (so APX alone; on private repos Grok
   grok.com login: never an API key, which would be paid by use.
 - The worker refuses to commit a change to any file but docs and the ones in `CODE_FILES`
   (`src/forge_worker/grok.py`): nothing about sign-in, approvals, money, migrations, secrets, power or
-  Forge. It also refuses one that holds the login or anything shaped like a key, or is over 600 lines.
+  Forge. Most of the dashboard's pages are in it: the PR's checks build a page, but nothing looks at it,
+  so open it after the deploy. It also refuses a change that holds the login or anything shaped like a
+  key, or is over 600 lines.
 - Grok never reviews its own PR (see [Automatic Grok reviews](#automatic-grok-reviews)).
 
 Reviews come first. Before each job the worker asks Grok how much of the plan's allowance is used

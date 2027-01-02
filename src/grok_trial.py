@@ -10,6 +10,7 @@ the result. More than about 3 in 10 rescued ends the trial (the master plan); th
 Hunter's.
 """
 from collections import Counter
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,14 +27,28 @@ async def _payloads(session: AsyncSession, kind: str) -> list[dict]:
     return [payload for payload in rows if isinstance(payload, dict)]
 
 
-def _allowance_used(runs: list[dict]) -> float | None:
-    """Percent of the plan's allowance the jobs used, about: a review at the same moment counts in
-    it too. None if Grok never said."""
-    known = [(run["allowance_before"], run["allowance_after"]) for run in runs
-             if isinstance(run.get("allowance_before"), (int, float))
-             and isinstance(run.get("allowance_after"), (int, float))]
-    # Less afterwards: a new period began during the job
-    return round(sum(after - before if after >= before else after for before, after in known), 1) if known else None
+async def _readings(session: AsyncSession) -> list[dict]:
+    """What Grok said was used before and after each job, without the jobs during which a review or
+    anything else used Grok too: they share the allowance, and its figure does not say who used what.
+    Looked up here and not as the worker reads it, as a review is only logged once it ends."""
+    rows = (await session.execute(select(Event.payload, Event.created_at).where(
+        Event.kind == "forge.grok_allowance").order_by(Event.seq))).all()
+    others = (await session.execute(select(ModelRun.created_at, ModelRun.duration_ms).where(
+        ModelRun.provider == "xai", ModelRun.task_type != "forge.grok"))).all() if rows else []
+    return [payload for payload, read in rows if not any(
+        ended >= datetime.fromisoformat(payload["since"])
+        and ended - timedelta(milliseconds=took or 0) <= read for ended, took in others)]
+
+
+def _allowance_used(readings: list[dict]) -> tuple[float | None, int]:
+    """Percent of the plan's allowance the jobs used, about, and for how many jobs that is known. None
+    if for none."""
+    known = [(one["allowance_before"], one["allowance_after"]) for one in readings
+             if isinstance(one.get("allowance_before"), (int, float))
+             and isinstance(one.get("allowance_after"), (int, float))]
+    # Less afterwards: a new period began in the meantime
+    used = sum(after - before if after >= before else after for before, after in known)
+    return (round(used, 2) if known else None), len(known)
 
 
 async def summary(session: AsyncSession) -> dict:
@@ -59,6 +74,7 @@ async def summary(session: AsyncSession) -> dict:
         func.count(), func.coalesce(func.sum(ModelRun.input_tokens), 0),
         func.coalesce(func.sum(ModelRun.output_tokens), 0))
         .where(ModelRun.task_type == "forge.grok"))).one()
+    used, used_by = _allowance_used(await _readings(session))
     rescued, judged = helped + failed + closed, finished - unknown
     return {
         "jobs": len(requests), "finished": finished,
@@ -70,5 +86,5 @@ async def summary(session: AsyncSession) -> dict:
         "closed": closed, "rescued": rescued, "judged": judged,
         "over_limit": judged >= TRIAL_JOBS[0] and rescued / judged > RESCUED_LIMIT,
         "runs": tokens[0], "input_tokens": int(tokens[1]), "output_tokens": int(tokens[2]),
-        "allowance_used": _allowance_used(runs),
+        "allowance_used": used, "allowance_jobs": used_by,
     }
