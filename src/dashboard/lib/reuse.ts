@@ -259,6 +259,17 @@ export function patchOf(initial: AssetForm, form: AssetForm): { body: Partial<As
   return { body };
 }
 
+// The registry in a line: how many entries, and how far they reach
+export function summaryLine(assets: Pick<ReuseAsset, 'found_in' | 'used_by'>[]): string {
+  const several = assets.filter(a => a.found_in.length > 1).length;
+  const used = assets.filter(a => a.used_by.length > 0).length;
+  return [
+    `${assets.length} ${assets.length === 1 ? 'entry' : 'entries'}`,
+    several && `${several} found in several projects`,
+    used && `${used} used by another project`,
+  ].filter(Boolean).join(' · ');
+}
+
 export function assetPath(id?: string): string {
   return id ? `/api/reuse/${encodeURIComponent(id)}` : '/api/reuse';
 }

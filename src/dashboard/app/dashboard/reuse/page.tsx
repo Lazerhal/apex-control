@@ -1,5 +1,5 @@
 'use client';
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import SuggestionsSection from './suggestions-section';
 import { ApiError, apiFetch } from '@/lib/api';
 import { ago } from '@/lib/findings';
@@ -20,29 +20,9 @@ import {
   projectLabel,
   projectOptions,
   saveError,
+  summaryLine,
 } from '@/lib/reuse';
 import PromptSection from './prompt-section';
-
-function Chip({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
-  return (
-    <button onClick={onClick} aria-pressed={active} style={{
-      padding: '6px 14px', borderRadius: '20px', border: '1px solid',
-      borderColor: active ? 'var(--accent)' : 'var(--border-bright)',
-      background: active ? 'var(--accent)' : 'transparent',
-      color: active ? '#fff' : 'var(--text-secondary)',
-      fontSize: '12px', cursor: 'pointer', fontWeight: active ? '600' : '400',
-    }}>{label}</button>
-  );
-}
-
-function Stat({ label, value, color }: { label: string; value: number; color?: string }) {
-  return (
-    <div style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '14px 18px', minWidth: '110px' }}>
-      <div style={{ fontSize: '22px', fontWeight: '700', fontFamily: 'var(--mono)', color: color || 'var(--text-primary)' }}>{value}</div>
-      <div style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{label}</div>
-    </div>
-  );
-}
 
 function Field({ label, children, wide }: { label: string; children: ReactNode; wide?: boolean }) {
   return (
@@ -65,6 +45,13 @@ const input = {
   padding: '8px 12px', borderRadius: '7px', border: '1px solid var(--border-bright)',
   background: 'var(--bg-surface)', color: 'var(--text-primary)', fontSize: '13px', fontFamily: 'inherit',
 } as const;
+
+const muted = { fontSize: '12px', color: 'var(--text-muted)' } as const;
+const link = { color: 'var(--accent)', fontFamily: 'var(--mono)', overflowWrap: 'anywhere' } as const;
+// What an entry is, in its first two lines: the rest shows when it is open
+const twoLines: CSSProperties = {
+  display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, overflow: 'hidden', overflowWrap: 'anywhere',
+};
 
 function Badge({ children, color }: { children: ReactNode; color?: string }) {
   return (
@@ -118,8 +105,7 @@ function AssetEditor({ initial, saving, error, onSave, onCancel }: {
 }
 
 export default function ReusePage() {
-  const [data, setData] = useState<ReuseData>({ assets: [], checks: [], suggestions: [] });
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<ReuseData | null>(null); // null: nothing has loaded yet
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [type, setType] = useState('all');
@@ -142,13 +128,11 @@ export default function ReusePage() {
         if (id !== latestLoad.current) return;
         setData(body);
         setLoadError(null);
-        setLoading(false);
       },
       (e: unknown) => {
         if (id !== latestLoad.current) return;
         console.error(e);
-        setLoadError('Could not load the reuse registry.');
-        setLoading(false);
+        setLoadError('Could not load the registry and the suggestions.');
       },
     );
   }, []);
@@ -198,18 +182,19 @@ export default function ReusePage() {
     setBusy(prev => { const next = new Set(prev); next.delete(asset.id); return next; });
   };
 
-  const shown = filterAssets(data.assets, { type, project, search });
-  const counts = countByType(data.assets);
-  const projects = projectOptions(data.assets);
-  const types = TYPES.filter(t => counts[t]);
-  const filtered = type !== 'all' || project !== 'all' || search.trim() !== '';
-
-  if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
+  const assets = data?.assets ?? [];
+  const shown = filterAssets(assets, { type, project, search });
+  const counts = countByType(assets);
+  // A filter that is set stays in its list, also once the last entry it fits is gone
+  const types = TYPES.filter(t => counts[t] || t === type);
+  const projects = projectOptions(assets);
+  if (project !== 'all' && !projects.includes(project)) projects.push(project);
+  const showAll = () => { setType('all'); setProject('all'); setSearch(''); };
 
   return (
     <div>
-      <div style={{ marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
-        <div style={{ flex: 1 }}>
+      <div style={{ marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
+        <div style={{ flex: '1 1 240px' }}>
           <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Reuse</h1>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
             Shared code, components and prompts, and where else they could go
@@ -219,20 +204,7 @@ export default function ReusePage() {
         <button onClick={() => { setEditing('new'); setFormError(null); }} style={primaryButton} disabled={editing === 'new' || saving}>Add entry</button>
       </div>
 
-      <div style={{ display: 'flex', gap: '12px', marginBottom: '20px', flexWrap: 'wrap' }}>
-        <Stat label="Entries" value={data.assets.length} />
-        <Stat label="In several projects" value={data.assets.filter(a => a.found_in.length > 1).length} color="#F59E0B" />
-        <Stat label="In use elsewhere" value={data.assets.filter(a => a.used_by.length > 0).length} color="#10B981" />
-        <Stat label="Suggestions" value={data.suggestions.length} color="#8B5CF6" />
-      </div>
-
-      {data.checks.length > 0 && (
-        <div style={{ margin: '-8px 0 20px', fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.6 }}>
-          {checkLines(data.checks).map(line => <div key={line}>{line}</div>)}
-        </div>
-      )}
-
-      {[actionError, loadError].filter(Boolean).map(message => (
+      {[actionError, loadError && (data ? `${loadError} This is what the page showed last.` : `${loadError} Refresh tries again.`)].filter(Boolean).map(message => (
         <div key={message} role="alert" style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
           {message}
         </div>
@@ -242,102 +214,114 @@ export default function ReusePage() {
         <AssetEditor initial={emptyForm()} saving={saving} error={formError} onSave={save} onCancel={() => setEditing(null)} />
       )}
 
-      <SuggestionsSection suggestions={data.suggestions} reload={load} />
+      {!data ? !loadError && <div style={{ ...muted, fontSize: '13px' }}>Loading the registry and the suggestions...</div> : (
+        <>
+          {/* First, since these wait for an answer */}
+          <SuggestionsSection suggestions={data.suggestions} reload={load} />
 
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <Chip label="any type" active={type === 'all'} onClick={() => setType('all')} />
-        {Array.from(new Set([...types, ...(type === 'all' ? [] : [type])])).map(t => (
-          <Chip key={t} label={`${t} (${counts[t] ?? 0})`} active={type === t} onClick={() => setType(t)} />
-        ))}
-      </div>
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <Chip label="all projects" active={project === 'all'} onClick={() => setProject('all')} />
-        {Array.from(new Set([...projects, ...(project === 'all' ? [] : [project])])).map(p => (
-          <Chip key={p} label={p} active={project === p} onClick={() => setProject(p)} />
-        ))}
-        <input
-          value={search}
-          onChange={e => setSearch(e.target.value)}
-          placeholder="Search the registry"
-          aria-label="Search the registry"
-          style={{ ...input, marginLeft: 'auto', minWidth: '200px', padding: '7px 12px' }}
-        />
-      </div>
+          <section aria-labelledby="registry-title">
+            <h2 id="registry-title" style={{ fontSize: '17px', fontWeight: '700', margin: '0 0 4px' }}>Registry</h2>
+            <div style={{ ...muted, lineHeight: 1.6, marginBottom: '14px' }}>
+              {assets.length > 0 && <div style={{ fontSize: '13px' }}>{summaryLine(assets)}</div>}
+              {checkLines(data.checks).map(line => <div key={line}>{line}</div>)}
+            </div>
 
-      {loadError && shown.length === 0 ? null : shown.length === 0 ? (
-        <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px', lineHeight: 1.6 }}>
-          {data.assets.length === 0 ? (
-            <>
-              The registry is empty.<br />
-              Add what one project has that another could use. The known patterns, such as sign-in and billing, come in with the next hourly check.
-            </>
-          ) : filtered ? 'Nothing in the registry matches.' : 'Nothing to show.'}
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          {shown.map(a => {
-            if (editing === a.id) {
-              return <AssetEditor key={a.id} initial={editBase ?? formOf(a)} saving={saving} error={formError} onSave={save} onCancel={() => setEditing(null)} />;
-            }
-            const expanded = open === a.id;
-            const working = busy.has(a.id);
-            return (
-              <div key={a.id} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '12px 16px' }}>
-                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '4px' }}>
-                      <button
-                        onClick={() => setOpen(expanded ? null : a.id)}
-                        aria-expanded={expanded}
-                        style={{ background: 'none', border: 'none', padding: 0, color: 'var(--text-primary)', fontSize: '14px', fontWeight: '500', cursor: 'pointer', textAlign: 'left' }}
-                      >{a.name}</button>
-                      <Badge>{a.type}</Badge>
-                      {a.quality_score !== null && <Badge color="#10B981">{'★'.repeat(a.quality_score)} {QUALITY_LABELS[a.quality_score]}</Badge>}
-                    </div>
-                    <div style={{ display: 'flex', gap: '10px', fontSize: '12px', color: 'var(--text-muted)', flexWrap: 'wrap', alignItems: 'center' }}>
-                      {a.source_project
-                        ? <span>from <span style={{ fontFamily: 'var(--mono)', color: 'var(--accent)' }}>{projectLabel(a.source_project)}</span></span>
-                        : <span>no source project</span>}
-                      {a.repo_path && (a.repo_url
-                        ? <a href={a.repo_url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--accent)', fontFamily: 'var(--mono)', overflowWrap: 'anywhere' }}>{a.repo_path}</a>
-                        : <span style={{ fontFamily: 'var(--mono)', overflowWrap: 'anywhere' }}>{a.repo_path}</span>)}
-                      {a.path_missing && <span style={{ color: '#F59E0B' }}>not in this PC&apos;s copy of the main branch</span>}
-                      {a.found_in.length > 0 && <span>found in {a.found_in.map(f => projectLabel(f.project)).join(', ')}</span>}
-                      {a.used_by.length > 0 && <span>used by {a.used_by.map(projectLabel).join(', ')}</span>}
-                      {a.used_by_gone > 0 && <span>+{a.used_by_gone} deleted</span>}
-                      {a.tags.map(t => <span key={t}>#{t}</span>)}
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-                    <button style={smallButton} disabled={working || saving} onClick={() => { setEditing(a.id); setEditBase(formOf(a)); setFormError(null); }}>Edit</button>
-                    <button style={{ ...smallButton, cursor: working ? 'wait' : 'pointer' }} disabled={working} onClick={() => remove(a)}>Delete</button>
-                  </div>
-                </div>
-                {expanded && (
-                  <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border)', fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                    {a.description}
-                    {a.found_in.length > 0 && (
-                      <ul style={{ margin: '10px 0 0', padding: 0, listStyle: 'none', whiteSpace: 'normal', fontSize: '12px' }}>
-                        {a.found_in.map(f => (
-                          <li key={f.project.id} style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '4px' }}>
-                            <span style={{ fontFamily: 'var(--mono)', color: 'var(--accent)' }}>{projectLabel(f.project)}</span>
-                            {f.places.map(p => p.url
-                              ? <a key={p.path} href={p.url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--text-secondary)', fontFamily: 'var(--mono)' }}>{p.path}</a>
-                              : <span key={p.path} style={{ fontFamily: 'var(--mono)' }}>{p.path}</span>)}
-                            {f.more > 0 && <span style={{ color: 'var(--text-muted)' }}>and {f.more} more</span>}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                    <div style={{ marginTop: '8px', fontSize: '11px', color: 'var(--text-muted)' }}>
-                      {a.last_validated ? `Last checked ${a.last_validated}` : 'Never checked'} · updated {ago(a.updated_at ?? a.created_at)}
-                    </div>
-                  </div>
+            {assets.length > 0 && (
+              <div style={{ display: 'flex', gap: '8px', marginBottom: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
+                <input
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                  placeholder="Search the registry"
+                  aria-label="Search the registry"
+                  style={{ ...input, flex: 1, minWidth: '200px' }}
+                />
+                <select value={type} onChange={e => setType(e.target.value)} aria-label="Type" style={input}>
+                  <option value="all">any type</option>
+                  {types.map(t => <option key={t} value={t}>{t} ({counts[t] ?? 0})</option>)}
+                </select>
+                <select value={project} onChange={e => setProject(e.target.value)} aria-label="Project" style={input}>
+                  <option value="all">any project</option>
+                  {projects.map(p => <option key={p} value={p}>{p}</option>)}
+                </select>
+              </div>
+            )}
+
+            {shown.length === 0 ? (
+              <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px', lineHeight: 1.6 }}>
+                {assets.length === 0 ? (
+                  <>
+                    The registry is empty.<br />
+                    Add what one project has that another could use. The known patterns, such as sign-in and billing, come in with the next hourly check.
+                  </>
+                ) : (
+                  <>Nothing in the registry matches. <button onClick={showAll} style={{ ...smallButton, marginLeft: '8px' }}>Show all {assets.length}</button></>
                 )}
               </div>
-            );
-          })}
-        </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {shown.map(a => {
+                  if (editing === a.id) {
+                    return <AssetEditor key={a.id} initial={editBase ?? formOf(a)} saving={saving} error={formError} onSave={save} onCancel={() => setEditing(null)} />;
+                  }
+                  const expanded = open === a.id;
+                  const working = busy.has(a.id);
+                  return (
+                    <div key={a.id} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '12px 16px' }}>
+                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '4px' }}>
+                        <button
+                          onClick={() => setOpen(expanded ? null : a.id)}
+                          aria-expanded={expanded}
+                          style={{ background: 'none', border: 'none', padding: 0, color: 'var(--text-primary)', fontSize: '14px', fontWeight: '500', cursor: 'pointer', textAlign: 'left', overflowWrap: 'anywhere' }}
+                        ><span aria-hidden style={{ color: 'var(--text-muted)' }}>{expanded ? '▾' : '▸'}</span> {a.name}</button>
+                        <Badge>{a.type}</Badge>
+                        {a.quality_score !== null && <Badge color="#10B981">{'★'.repeat(a.quality_score)} {QUALITY_LABELS[a.quality_score]}</Badge>}
+                      </div>
+                      <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '6px', ...(expanded ? { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } : twoLines) }}>{a.description}</div>
+                      <div style={{ ...muted, display: 'flex', gap: '2px 14px', flexWrap: 'wrap' }}>
+                        <span>
+                          {a.source_project ? <>From <span style={{ fontFamily: 'var(--mono)', color: 'var(--accent)' }}>{projectLabel(a.source_project)}</span></> : 'No source project'}
+                          {a.repo_path && <> · {a.repo_url
+                            ? <a href={a.repo_url} target="_blank" rel="noopener noreferrer" style={link}>{a.repo_path}</a>
+                            : <span style={{ fontFamily: 'var(--mono)', overflowWrap: 'anywhere' }}>{a.repo_path}</span>}</>}
+                        </span>
+                        {a.found_in.length > 0 && <span>Found in {a.found_in.map(f => projectLabel(f.project)).join(', ')}</span>}
+                        {(a.used_by.length > 0 || a.used_by_gone > 0) && (
+                          <span>Used by {[...a.used_by.map(projectLabel), ...(a.used_by_gone > 0 ? [`${a.used_by_gone} deleted`] : [])].join(', ')}</span>
+                        )}
+                        {a.path_missing && <span style={{ color: '#F59E0B' }}>Not in this PC&apos;s copy of the main branch</span>}
+                      </div>
+                      {expanded && (
+                        <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--border)', overflowWrap: 'anywhere' }}>
+                          {a.found_in.length > 0 && (
+                            <ul style={{ margin: '0 0 10px', padding: 0, listStyle: 'none', fontSize: '12px', color: 'var(--text-secondary)' }}>
+                              {a.found_in.map(f => (
+                                <li key={f.project.id} style={{ display: 'flex', gap: '2px 10px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                                  <span style={{ fontFamily: 'var(--mono)', color: 'var(--accent)' }}>{projectLabel(f.project)}</span>
+                                  {f.places.map(p => p.url
+                                    ? <a key={p.path} href={p.url} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--text-secondary)', fontFamily: 'var(--mono)' }}>{p.path}</a>
+                                    : <span key={p.path} style={{ fontFamily: 'var(--mono)' }}>{p.path}</span>)}
+                                  {f.more > 0 && <span style={{ color: 'var(--text-muted)' }}>and {f.more} more</span>}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                          <div style={{ ...muted, display: 'flex', gap: '2px 10px', flexWrap: 'wrap' }}>
+                            <span>{a.last_validated ? `Last checked ${a.last_validated}` : 'Never checked'} · updated {ago(a.updated_at ?? a.created_at)}</span>
+                            {a.tags.map(t => <span key={t}>#{t}</span>)}
+                          </div>
+                          <div style={{ display: 'flex', gap: '6px', marginTop: '10px' }}>
+                            <button style={smallButton} disabled={working || saving} onClick={() => { setEditing(a.id); setEditBase(formOf(a)); setFormError(null); }}>Edit</button>
+                            <button style={{ ...smallButton, cursor: working ? 'wait' : 'pointer' }} disabled={working} onClick={() => remove(a)}>Delete</button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </>
       )}
 
       <PromptSection />

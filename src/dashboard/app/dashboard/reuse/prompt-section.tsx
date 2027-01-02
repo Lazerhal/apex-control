@@ -254,8 +254,7 @@ export default function PromptSection() {
         <div style={{ flex: 1, minWidth: '240px' }}>
           <h2 id="prompts-title" style={{ fontSize: '17px', fontWeight: '700', margin: '0 0 4px' }}>Prompts that worked</h2>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
-            Every Forge request you merged, the Scout answers you kept, and what you add here, with
-            what each gave and which model did it
+            Merged Forge requests, Scout answers you kept and what you add, with what each gave and its model
           </p>
         </div>
         <button style={button} onClick={() => load()}>Refresh</button>
@@ -298,11 +297,11 @@ export default function PromptSection() {
       {said && <div role={said.ok ? 'status' : 'alert'} style={{ marginBottom: '12px', fontSize: '13px', color: said.ok ? 'var(--text-secondary)' : '#EF4444' }}>{said.text}</div>}
       {failed && (
         <div role="alert" style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '8px', border: '1px solid #EF444460', background: '#EF444415', color: '#EF4444', fontSize: '13px' }}>
-          {list ? 'Could not load the prompts again, so this list may be out of date.' : 'Could not load the prompts.'}
+          {list ? 'Could not load the prompts again, so this list may be out of date.' : 'Could not load the prompts. Refresh tries again.'}
         </div>
       )}
 
-      {!items ? (!failed &&<div style={muted}>Loading...</div>) : items.length === 0 ? (
+      {!items ? (!failed &&<div style={muted}>Loading the prompts...</div>) : items.length === 0 ? (
         <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
           {filtered ? 'No archived prompt matches.' : 'Nothing is archived yet. Merged Forge requests come in within the hour.'}
         </div>
