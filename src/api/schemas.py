@@ -720,6 +720,15 @@ class ScoutResearchRequest(RequestModel):
             raise ValueError("cannot be blank")
         return value.strip()
 
+class ScoutScanRequest(RequestModel):
+    """One scan of a live project (src/scout/scans.py)."""
+    model_config = ConfigDict(extra="forbid")
+
+    project: ProjectKeyRef
+    kind: Literal["growth", "competitors"]
+    # True: Austin sends what came of it to Telegram
+    tell: bool = False
+
 class ScoutSource(BaseModel):
     title: str
     url: str
