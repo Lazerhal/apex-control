@@ -208,6 +208,20 @@ async def test_an_ok_at_the_same_moment_is_seen(client, shop, db):
     assert (await client.get(f"/api/projects/{shop['id']}")).status_code == 200
 
 
+async def test_a_retry_at_the_same_moment_waits_for_the_removal(client, shop, db):
+    cr = (await client.post(CRS, json={"project": "QTR", "text": "Make it blue"})).json()
+    await db.execute("update change_requests set status = 'failed'")
+    async with db.transaction():
+        await db.execute("select id from projects for update")  # as a removal holds it
+        retry = asyncio.create_task(client.patch(f"{CRS}/{cr['key']}", json={"status": "queued"}))
+        await waits(db)
+        await db.execute("update projects set deleted_at = now()")
+    assert (await retry).status_code == 404
+    assert await db.fetchval("select status from change_requests") == "failed"
+    await restore(client, shop)
+    assert (await client.patch(f"{CRS}/{cr['key']}", json={"status": "queued"})).json()["status"] == "queued"
+
+
 async def test_not_apex_itself(client, db, told):  # noqa: F811
     apex = await new(client, "APX", "APEX Control")
     assert "This is APEX itself" in await ask(client, apex, 409)
@@ -323,6 +337,23 @@ async def test_two_with_one_folder_do_not_both_come_back(client, shop, db):
     assert len(await removed(client)) == 1
 
 
+async def test_an_approved_removal_from_before_does_not_run_again(client, shop, told):  # noqa: F811
+    await client.post("/api/control/pause", json={})
+    filed = await ask(client, shop)
+    await confirm(client, filed["key"])
+    await run()
+    assert (await client.delete(f"/api/projects/{shop['id']}")).status_code == 200  # at once, and not by the job
+    await restore(client, shop)
+    assert told[-1].startswith(f"{filed['key']} is over") and "you brought it back" in told[-1]
+    await client.post("/api/control/resume", json={})
+    await run()
+    assert (await client.get(f"/api/projects/{shop['id']}")).status_code == 200 and await removed(client) == []
+    assert (await client.get(f"/api/approvals/{filed['key']}")).json()["outcome"] == "failed"
+    levels = {row["type"]: row for row in (await client.get("/api/approvals/levels")).json()}
+    assert levels["oracle.park_project"]["level"] == "L3"
+    await remove(client, shop)  # a new one is done as ever
+
+
 async def test_its_idea_goes_back_and_comes_along(client, shop, idea, db):  # noqa: F811
     project, one = uuid.UUID(shop["id"]), uuid.UUID(idea["id"])
     await db.execute("update ideas set status = 'promoted', promoted_to_project_id = $1 where id = $2", project, one)
@@ -380,7 +411,10 @@ async def test_in_telegram(client, bot, shop, told):  # noqa: F811
     await run()
     assert "No project with the key QTR" in await send(bot, "/project QTR")
     assert "Quote tracker (QTR), removed " in await send(bot, "/project removed")
+    assert await send(bot, "/project QTR restore", edited=True) == bot.NOT_DONE_AGAIN
     assert await send(bot, "/project QTR restore") == "Quote tracker (QTR) is back in APEX, in planning, as it was."
+    assert await send(bot, "/project QTR remove", edited=True) == bot.NOT_DONE_AGAIN
+    assert (await client.get("/api/approvals", params={"status": "open"})).json() == []
     assert (await send(bot, "/project QTR")).startswith("Quote tracker (QTR)\nStage: planning")
     for text in ("/project", "/project QTR remove now", "/project QTR delete"):
         assert (await send(bot, text)).startswith("Usage:")

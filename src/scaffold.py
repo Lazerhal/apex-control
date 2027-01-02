@@ -48,7 +48,7 @@ from src import scaffold_files as starter
 from src.config import get_settings
 from src.db.models import ApprovalRequest, Decision, DocSyncState, Idea, Project, Task
 from src.events import emit
-from src.forge_rules import PROJECT_KEY_PATTERN
+from src.forge_rules import PROJECT_KEY_PATTERN, key_refusal
 from src.forge_worker.runner import run_command
 from src.github_ingest import GitHubError, NotFound, gh_api
 from src.idea_build import BuildRefused, ref
@@ -235,8 +235,8 @@ async def _key(db: AsyncSession, given: str | None, name: str) -> str:
         return found
     if not re.fullmatch(PROJECT_KEY_PATTERN, given):
         raise BuildRefused(422, "A project key is two to five letters, such as DCL")
-    if given in starter.RESERVED_KEYS:
-        raise BuildRefused(422, f"{given} can't be a project key: it is a word in Austin's commands")
+    if refusal := key_refusal(given):
+        raise BuildRefused(422, refusal)
     if any(key == given and gone is None for key, gone in keys):
         raise BuildRefused(409, f"The project key {given} is taken. Choose another: key=ABC")
     return given

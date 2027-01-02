@@ -128,6 +128,11 @@ async def create_approval(data: ApprovalCreate, request: Request, db: AsyncSessi
             command = "/project KEY remove" if kind == REMOVAL else "/build"
             raise HTTPException(status_code=422, detail=f"{kind} is filed with {command} "
                                                         f"(POST /api/{path})")
+    # So is a Claude session's proposal: the connector files it, and its job does what it says
+    from src.connector.proposals import PREFIX as CONNECTOR
+    if data.type == CONNECTOR or data.type.startswith(CONNECTOR + "."):
+        raise HTTPException(status_code=422, detail=f"{data.type} is filed only through the Claude "
+                                                    "connector")
     # An L4 is approved as it is filed, so only APEX's own parts (the bot key) and the owner
     # file one that way; anyone else's waits for an OK
     automatic = user.get("type") == "bot"

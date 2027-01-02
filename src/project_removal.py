@@ -271,6 +271,12 @@ async def restore(db: AsyncSession, project_id: uuid.UUID, actor: str) -> tuple[
     """Brings a project back as it was. Returns it, and its ideas that didn't come along since they moved on."""
     # One at a time: two that had the same folder would both find it free
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.project_restore'))"))
+    # An approved removal that never got its turn, since the project left another way meanwhile (DELETE while
+    # APEX is paused): it would take the project out again. Locked before the project, as carry_out() takes them
+    late = list(await db.scalars(select(ApprovalRequest).where(
+        ApprovalRequest.type == KIND, ApprovalRequest.project_id == project_id, ApprovalRequest.level != "L1",
+        ApprovalRequest.status == "approved", ApprovalRequest.outcome.is_(None))
+        .order_by(ApprovalRequest.number).with_for_update()))
     project = await _project(db, project_id, removed=True, lock=True)
     if project is None:
         there = await _project(db, project_id) is not None
@@ -289,6 +295,8 @@ async def restore(db: AsyncSession, project_id: uuid.UUID, actor: str) -> tuple[
             idea.status, idea.promoted_to_project_id = "promoted", project.id
         else:
             elsewhere.append(idea)
+    for req in late:  # as carry_out() ends one whose project is gone: not counted either way
+        req.outcome, req.outcome_by, req.outcome_at = "failed", ACTOR + approvals.NOT_COUNTED, approvals.now()
     project.deleted_at = None
     _keep(project, None)
     key, label = project.key, name_of(project)
@@ -304,6 +312,10 @@ async def restore(db: AsyncSession, project_id: uuid.UUID, actor: str) -> tuple[
         await db.refresh(idea)
     await emit("project.restored", "api", module="core", project_id=project.id, actor=actor[:50],
                payload={"apex_id": project.apex_id, "name": project.name})
+    for req in late:
+        await approvals.approval_event("approval.outcome_failed", req, ACTOR)
+        await _tell(f"{rules.key(req.number)} is over: {name_of(project)} had left APEX before its turn came, and "
+                    "you brought it back.")
     return project, elsewhere
 
 

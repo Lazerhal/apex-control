@@ -6,6 +6,7 @@ from src.db.session import get_db
 from src.db.models import Project, DocSyncState
 from src.api.schemas import ProjectCreate, ProjectUpdate, ProjectResponse, MessageResponse, SafeText
 from src.events import emit
+from src.forge_rules import key_refusal
 from src import project_removal
 from src.api.routers.project_removals import hunter
 from datetime import datetime, timezone
@@ -19,6 +20,12 @@ APEX_ID_TAKEN = "projects_apex_id_key"
 # The random part of an apex_id has 65,536 values a month, so a clash is rare and five in a
 # row is next to impossible; a fresh id is drawn for each try
 APEX_ID_TRIES = 5
+
+
+def _check_new_key(key: str | None) -> None:
+    """A project may not get a key that Austin reads as a word of a command."""
+    if key and (refusal := key_refusal(key)):
+        raise HTTPException(status_code=422, detail=refusal)
 
 
 async def _key_taken(db: AsyncSession, e: IntegrityError, key: str | None) -> NoReturn:
@@ -88,6 +95,7 @@ async def list_projects(stage: SafeText | None = None, type: SafeText | None = N
 
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
 async def create_project(data: ProjectCreate, db: AsyncSession = Depends(get_db)):
+    _check_new_key(data.key)
     await _key_is_free(db, data.key)
     project = await _add_with_free_apex_id(db, data)
     doc_sync = DocSyncState(project_id=project.id, sync_status="in_sync", last_db_write=datetime.now(timezone.utc))
@@ -127,7 +135,8 @@ async def update_project(project_id: uuid.UUID, data: ProjectUpdate, db: AsyncSe
     if "key" in changes and project.key is not None and changes["key"] != project.key:
         raise HTTPException(status_code=409,
                             detail=f"Project key {project.key} cannot be changed once set")
-    if changes.get("key") != project.key:
+    if project.key is None:
+        _check_new_key(changes.get("key"))
         await _key_is_free(db, changes.get("key"))
     for field, value in changes.items():
         setattr(project, field, value)

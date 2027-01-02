@@ -3,7 +3,7 @@ import logging
 
 from src.config import get_settings
 from src.db.session import AsyncSessionLocal
-from src.machine import alerts, store
+from src.machine import alerts, fan_watch, morpheus, store
 from src.machine.collect import CollectorError, collect
 
 logger = logging.getLogger(__name__)
@@ -19,6 +19,13 @@ async def take_readings() -> None:
     readings, problems = await collect(settings.machine_disk_list)
     async with AsyncSessionLocal() as db:
         await store.save(db, readings)
+        if settings.fan_check and morpheus.configured():
+            try:
+                await store.save(db, await fan_watch.watch(db))
+            except Exception as e:  # the alerts on the readings themselves still go out
+                await db.rollback()
+                logger.exception("The fan watch failed")
+                problems.append(f"the fan watch failed ({type(e).__name__})")
         if settings.machine_alerts:
             await alerts.evaluate(db)
             if unsent := await alerts.tell_all(db):
@@ -32,7 +39,6 @@ async def take_readings() -> None:
 async def morpheus_actions() -> None:
     """Every minute: carries out the approved Morpheus requests (src/machine/morpheus.py).
     Nothing to do while APEX_MORPHEUS_KEY is not set."""
-    from src.machine import morpheus
     if not morpheus.configured():
         return
     async with AsyncSessionLocal() as db:

@@ -31,6 +31,7 @@ export default function ProjectsPage() {
   const [filter, setFilter] = useState<string>('all');
 
   const [failed, setFailed] = useState(false);
+  const [returned, setReturned] = useState(0); // one that came back may have a score too: they load again
 
   const load = () => api.getProjects().then(
     loaded => { setProjects(loaded); setFailed(false); },
@@ -95,8 +96,8 @@ export default function ProjectsPage() {
         })}
       </div>
 
-      <PrototypeSection />
-      <RemovedSection onRestored={load} />
+      <PrototypeSection key={returned} />
+      <RemovedSection onRestored={() => { load(); setReturned(n => n + 1); }} />
     </div>
   );
 }
