@@ -159,6 +159,11 @@ async def idea_specs() -> None:
     await draft_specs()
 
 
+async def idea_scores() -> None:
+    from src.idea_score import score_ideas
+    await score_ideas()
+
+
 async def idea_scaffolds() -> None:
     from src.scaffold import run_job
     await run_job()
@@ -456,6 +461,13 @@ JOBS = (
         # Two specs a round, each a few minutes on the local model at most (llm deadline 185 s,
         # plus a minute's wait for the GPU)
         run=idea_specs, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
+    JobSpec(
+        id="idea-scores", name="Idea scores",
+        description="Scores each idea on ten factors when it is new or its text changed, on the "
+                    "local model; your own values stay. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
+        # Three ideas a round, each as long as a spec at most (idea-specs, above)
+        run=idea_scores, timeout_seconds=900, grace_seconds=10 * 60, module="oracle", quiet=True),
     JobSpec(
         id="idea-scaffolds", name="Idea scaffolds",
         description="Makes the repo and project of each approved spec Hunter confirmed with /build "
