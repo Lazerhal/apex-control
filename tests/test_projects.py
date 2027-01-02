@@ -2,6 +2,9 @@ import uuid
 
 import pytest
 
+from src.forge_rules import RESERVED_KEYS
+from src.telegram_bot import bot
+
 NOWHERE = "00000000-0000-0000-0000-000000000000"
 
 
@@ -117,6 +120,26 @@ async def test_key_format(client, project, key):
     assert (await client.post("/api/projects", json={"name": "v", "type": "saas", "key": key})
             ).status_code == 422
     assert (await client.patch(f"/api/projects/{project['id']}", json={"key": key})).status_code == 422
+
+
+@pytest.mark.parametrize("key", sorted(RESERVED_KEYS))
+async def test_a_word_of_austins_commands_is_no_key(client, project, key):
+    created = await client.post("/api/projects", json={"name": "v", "type": "saas", "key": key})
+    patched = await client.patch(f"/api/projects/{project['id']}", json={"key": key})
+    for res in (created, patched):
+        assert res.status_code == 422 and "a word in Austin's commands" in res.json()["detail"]
+    assert len((await client.get("/api/projects")).json()) == 1
+
+
+async def test_a_project_that_has_such_a_key_already_can_still_be_changed(client, project, db):
+    await db.execute("update projects set key = 'GROK'")
+    res = await client.patch(f"/api/projects/{project['id']}", json={"key": "GROK", "goal": "g"})
+    assert res.status_code == 200 and res.json()["goal"] == "g"
+
+
+def test_every_builder_austin_can_name_is_reserved():
+    """/forge GROK Add a page is Grok's job, never one for a project GROK."""
+    assert {lane.upper() for lane in bot.FORGE_LANES} <= RESERVED_KEYS
 
 
 async def test_key_is_unique_among_live_projects(client, project, db):

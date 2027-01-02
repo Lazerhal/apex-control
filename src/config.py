@@ -100,6 +100,10 @@ class Settings(BaseSettings):
     # How long one try may take: a slow try is stopped and the question asked again, within
     # scout_grok_timeout in all. At least the start wait too
     scout_grok_try_timeout: int = Field(90, ge=60, le=600)
+    # Scout's scans of the live projects (src/scout/scans.py): where their audience is, and what their
+    # competitors do, each again after this many days, at most one scan a day. false: only when asked
+    scout_scans: bool = True
+    scout_scan_days: int = Field(30, ge=7, le=365)
     # Where Scribe keeps each project's documents as files. Not inside a project's repo
     scribe_docs_dir: str = "~/.local/state/apex/docs"
     # Scribe's context packs (src/scribe/context_pack.py): each project's repo in one file for
@@ -205,6 +209,9 @@ class Settings(BaseSettings):
     # none are taken. MACHINE_ALERTS=false keeps the readings and sends no alerts
     machine_monitor: bool = True
     machine_alerts: bool = True
+    # The fan curve check every 15 minutes and the watch over the cooling every minute
+    # (src/machine/fan_check.py, fan_watch.py). They only look and tell. false: neither runs
+    fan_check: bool = True
     # The disks to read, as paths, comma separated (e.g. "/,/mnt/f")
     machine_disks: str = "/"
     # The Windows-side agent, Morpheus (windows/morpheus_agent, src/machine/morpheus.py). Its own
@@ -328,6 +335,14 @@ class Settings(BaseSettings):
     posthog_url: str = "https://us.posthog.com"
     posthog_key: str = ""
     posthog_projects: str = ""
+    # The Claude connector (src/connector): Claude sessions on this PC read APEX with the first key and
+    # propose changes, each waiting for Hunter's approval, with the second. Two keys of their own,
+    # which open nothing else. Empty: that half is off
+    apex_connector_read_key: str = ""
+    apex_connector_propose_key: str = ""
+    # Projects it says nothing about, by key, comma separated: at first those whose questions Scout
+    # too keeps on this PC (src/scout/pipeline.py LOCAL_ONLY_KEYS)
+    apex_connector_leave_out: str = "VLF,BAT"
     jwt_algorithm: str = "HS256"
     jwt_expire_hours: int = 24
     environment: str = "development"
@@ -341,7 +356,8 @@ class Settings(BaseSettings):
         return value
 
     @field_validator("apex_internal_key", "apex_owner_bot_key", "apex_morpheus_key",
-                     "apex_claude_otel_key", "litellm_claude_key")
+                     "apex_claude_otel_key", "litellm_claude_key", "apex_connector_read_key",
+                     "apex_connector_propose_key")
     @classmethod
     def internal_key_is_long_enough(cls, value: str, info) -> str:
         name = info.field_name.upper()
@@ -397,6 +413,24 @@ class Settings(BaseSettings):
         if key and key in others:
             raise ValueError("LITELLM_CLAUDE_KEY must be a new key of its own, not another setting's")
         return self
+
+    @model_validator(mode="after")
+    def connector_keys_are_their_own(self):
+        """Claude Code keeps these in its own settings, so each opens its half and nothing else."""
+        for mine in ("apex_connector_read_key", "apex_connector_propose_key"):
+            key = getattr(self, mine).strip()
+            others = {str(getattr(self, name)).strip() for name in type(self).model_fields if name != mine}
+            if key and key in others:
+                raise ValueError(f"{mine.upper()} must be a new key of its own, not another setting's")
+        return self
+
+    @field_validator("apex_connector_leave_out")
+    @classmethod
+    def left_out_projects_are_keys(cls, value: str) -> str:
+        keys = [key.strip().upper() for key in value.split(",") if key.strip()]
+        if not all(re.fullmatch(PROJECT_KEY_PATTERN, key) for key in keys):
+            raise ValueError("APEX_CONNECTOR_LEAVE_OUT must be project keys, comma separated, e.g. VLF,BAT")
+        return ",".join(keys)
 
     @field_validator("morpheus_url")
     @classmethod
@@ -685,6 +719,11 @@ class Settings(BaseSettings):
             seen.add(project_id)
             keys.add(key.upper())
         return value
+
+    @property
+    def connector_left_out(self) -> list[str]:
+        """APEX_CONNECTOR_LEAVE_OUT as a list of project keys."""
+        return [key for key in self.apex_connector_leave_out.split(",") if key]
 
     @property
     def gpu_backlog_window(self) -> tuple[int, int]:

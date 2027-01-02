@@ -375,6 +375,45 @@ async def test_what_changed_and_what_scout_found_go_along(client, db):
     assert [s["label"].split(",")[0] for s in draft["sources"]] == ["GGD's own description", "#12", "Scout"]
 
 
+async def test_a_draft_names_the_places_that_scout_found_for_it(client, db):
+    from src.events import emit
+    from src.scout import scans
+    from src.scout.scan_rules import Claim, Place, Scan
+    made = await live(client, db)
+    today = datetime.now(timezone.utc).date()
+
+    def place(name, kind="community", promotion="limited", rules="Share it in the Friday thread"):
+        def claim(quote):
+            return Claim(quote=quote, url="https://f.example.com/rules", page="Rules", read_on=today, whole=True)
+        return Place(name=name, kind=kind, url="https://f.example.com", named_by=2, what=claim(f"{name} is for bowhunters"),
+                     fit=None, rules=claim(rules) if rules else None, promotion=promotion)
+
+    async def scan(private=False):
+        found = Scan(kind="growth", project="GGD", name="Gear Tales", on=today, result="good", notes=[], about="", searches=[],
+                     pages_read=3, private=private, models=["m"], places=[
+                         place("Bow Forum"), place("No Ads Forum", promotion="forbidden"), place("Quiet Forum", rules=None),
+                         place("Site List", kind="directory")])
+        await emit(scans.KIND, scans.EVENT_SOURCE, project_id=uuid.UUID(made["id"]), payload=found.model_dump(mode="json"))
+
+    async def next_draft(model):
+        await promotion.look(model)
+        draft = next(d for d in await drafted(client) if d["state"] == "waiting")
+        await client.post(f"/api/approvals/{draft['key']}/reject")
+        await week_later(db)
+        return draft
+    await scan()
+    post = await next_draft(model := Model())
+    assert "Bow Forum is for bowhunters" in model.asked[0][1] and len(post["sources"]) == 1  # a post goes to his own accounts
+    forum = await next_draft(model := Model("Bow Forum has it: [link]", GOOD))
+    assert "not in the material: Forum" in model.asked[1][1] and "Friday thread" not in model.asked[0][1]
+    assert [(s["label"].split(": ")[1], s["text"], s["url"]) for s in forum["sources"][1:]] == [
+        ("Bow Forum", "On promotion it says: Share it in the Friday thread", "https://f.example.com"),
+        ("Quiet Forum", "It wasn't found what it says about promotion", "https://f.example.com")]
+    await scan(private=True)
+    email = await next_draft(model := Model())
+    assert "bowhunters" not in model.asked[0][1] and len(email["sources"]) == 1
+
+
 # ── The job ───────────────────────────────────────────────────────
 
 async def test_the_job_says_how_it_went_on_the_page(client, db, monkeypatch):

@@ -451,8 +451,8 @@ async def test_research_needs_auth(anon, fake_scout):
 def api(monkeypatch, app):
     """The bot's API calls go to the real app, in process."""
     real = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(**kw) if kw else real(
-        transport=httpx.ASGITransport(app=app)))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(**kw) if set(kw) - {"trust_env"} else real(
+        transport=httpx.ASGITransport(app=app), **kw))
 
 
 def message(text):

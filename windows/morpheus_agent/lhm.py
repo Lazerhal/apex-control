@@ -20,6 +20,7 @@ core temperature, load and memory, through nvidia-smi) are left out.
 import json
 import re
 import urllib.request
+from collections import Counter
 
 # Hardware kinds, from the first part of a SensorId (/amdcpu/0/...) or from the icon's name
 ID_KINDS = {
@@ -129,7 +130,8 @@ def scan(tree: dict) -> tuple[list[dict], list[dict]]:
                 kind, key = ID_KINDS.get(maker, "other"), sensor_id.rsplit("/", 2)[0]
             sort = str(node.get("Type") or "").lower() or GROUP_TYPES.get(group) \
                 or UNIT_TYPES.get(parsed[1])
-            found.append({"hardware": hw["name"], "key": key, "maker": maker, "kind": kind,
+            found.append({"id": sensor_id if isinstance(sensor_id, str) else None,
+                          "hardware": hw["name"], "key": key, "maker": maker, "kind": kind,
                           "node": hw["key"], "type": sort, "name": text, "value": parsed[0],
                           "unit": parsed[1]})
             return
@@ -162,6 +164,57 @@ def _pick(items: list[dict], names: tuple[str, ...]) -> dict | None:
     return None
 
 
+def _named_fans(all_sensors: list[dict], ignore: set[str]) -> list[tuple[str, dict]]:
+    """Every fan but the GPU's, with APEX's name for it: its label, and two with the same label get
+    _2, _3."""
+    out: dict[str, dict] = {}
+    for fan in all_sensors:
+        if fan["type"] != "fan" or fan["unit"] != "rpm" or fan["kind"] == "gpu" \
+                or fan["name"].lower() in ignore:
+            continue
+        base = slug(fan["name"]) or "fan"
+        name, n = f"fan.{base}.rpm", 1
+        while name in out:
+            n += 1
+            name = f"fan.{base}_{n}.rpm"
+        out[name] = fan
+    return list(out.items())
+
+
+def plain_id(sensor_id: str) -> str:
+    """A fan chip's sensor id without the chip's number, which LibreHardwareMonitor's newer versions
+    have and Fan Control's files don't: /lpc/nct6799d/0/fan/1 is /lpc/nct6799d/fan/1."""
+    return re.sub(r"^(/lpc/[^/]+)/\d+(/[a-z]+/\d+)$", r"\1\2", sensor_id.lower())
+
+
+def fan_ids(tree: dict, ignore_fans: tuple[str, ...] = ()) -> dict[str, str]:
+    """APEX's name for each of those fans, by its plain_id, which is also how Fan Control names a
+    fan's speed sensor. Left out: one that two chips share, since it doesn't say which fan is meant.
+    Older versions of LibreHardwareMonitor give no ids."""
+    sensors, ignore = scan(tree)[0], {f.lower() for f in ignore_fans}
+    times = Counter(plain_id(s["id"]) for s in sensors if s["type"] == "fan" and s["id"])
+    return {ident: name for name, fan in _named_fans(sensors, ignore)
+            if fan["id"] and times[ident := plain_id(fan["id"])] == 1}
+
+
+def _cpu_temp(all_sensors: list[dict]) -> tuple[dict | None, bool]:
+    """The CPU's temperature as APEX takes it, and whether that is always this one sensor: without
+    one for the whole CPU it is the hottest core, whichever that is."""
+    cpu = next((s["key"] for s in all_sensors if s["kind"] == "cpu"), None)
+    temps = [s for s in all_sensors if s["kind"] == "cpu" and s["type"] == "temperature" and s["key"] == cpu]
+    if temp := _pick(temps, CPU_TEMPS):
+        return temp, True
+    cores = [t for t in temps if t["name"].lower().startswith(("core", "ccd"))]
+    return (max(cores, key=lambda t: t["value"]) if cores else None), False
+
+
+def cpu_temp_id(tree: dict) -> str | None:
+    """The id of the sensor cpu.temp_c comes from, which Fan Control's files name the same way. A
+    CPU has several, and a curve on another one doesn't follow what APEX sees."""
+    temp, always = _cpu_temp(scan(tree)[0])
+    return temp["id"].lower() if temp is not None and always and temp["id"] else None
+
+
 def readings(tree: dict, drive_letters: dict[str, str] | None = None,
              ignore_fans: tuple[str, ...] = ()) -> list[tuple[str, float]]:
     """The readings to send, as (sensor, value), in a steady order."""
@@ -179,11 +232,7 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
 
     cpu = first_hardware("cpu")
     if cpu is not None:
-        temps = of("cpu", "temperature", cpu)
-        temp = _pick(temps, CPU_TEMPS)
-        if temp is None:
-            cores = [t for t in temps if t["name"].lower().startswith(("core", "ccd"))]
-            temp = max(cores, key=lambda t: t["value"]) if cores else None
+        temp, _ = _cpu_temp(all_sensors)
         if temp is not None:
             out["cpu.temp_c"] = temp["value"]
         if power := _pick(of("cpu", "power", cpu), CPU_POWER):
@@ -204,16 +253,7 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
         fans = [f for f in gpu_sensors if f["type"] == "fan" and f["unit"] == "rpm"]
         if fans:
             out["gpu0.fan.rpm"] = fans[0]["value"]
-    # Every other fan, by its label: two with the same label get _2, _3
-    for fan in all_sensors:
-        if fan["type"] != "fan" or fan["unit"] != "rpm" or fan["kind"] == "gpu" \
-                or fan["name"].lower() in ignore:
-            continue
-        base = slug(fan["name"]) or "fan"
-        name, n = f"fan.{base}.rpm", 1
-        while name in out:
-            n += 1
-            name = f"fan.{base}_{n}.rpm"
+    for name, fan in _named_fans(all_sensors, ignore):
         out[name] = fan["value"]
     # Each drive by its own id, so two of the same model stay two (the second gets _2). Its
     # letter comes from drive_letters, by its id (e.g. /nvme/1) or its name

@@ -99,6 +99,11 @@ async def machine_readings() -> None:
     await take_readings()
 
 
+async def fan_check() -> str | None:
+    from src.machine.fan_check import run_job
+    return await run_job()
+
+
 async def machine_history() -> None:
     from src.machine.jobs import keep_history
     await keep_history()
@@ -177,11 +182,21 @@ async def idea_scaffolds() -> None:
         await first_build.run_job()
 
 
+async def connector_proposals() -> None:
+    from src.connector.proposals import do_approved
+    await do_approved()
+
+
 async def ledger_income() -> None:
     # Every account is read and saved first; then a failed read makes the job fail, so the
     # supervisor says so
     from src.ledger.sync import raise_if_failed, sync_all
     raise_if_failed(await sync_all())
+
+
+async def scout_scans() -> str | None:
+    from src.scout.scans import run_job
+    return await run_job()
 
 
 async def reuse_check() -> None:
@@ -310,6 +325,14 @@ JOBS = (
         # A minute late is no longer this minute's reading
         run=machine_readings, timeout_seconds=50, grace_seconds=60, module="sentinel", quiet=True),
     JobSpec(
+        id="fan-check", name="Fan curve check",
+        description="Sets each Fan Control profile's temperatures against its targets and suggests "
+                    "what to change in its curves. It only suggests. Does nothing until "
+                    "APEX_MORPHEUS_KEY is set; off when FAN_CHECK is false.",
+        trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
+        # One call to the agent, a week of readings and at most a few messages
+        run=fan_check, timeout_seconds=120, grace_seconds=10 * 60, module="sentinel", quiet=True),
+    JobSpec(
         id="machine-history", name="Machine history",
         description="Keeps each hour of machine readings as one row per sensor, and deletes "
                     "readings, hours and ended alerts past their time.",
@@ -349,6 +372,16 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(minutes=30, timezone=tz),
         run=service_ingest, timeout_seconds=10 * 60, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
+    JobSpec(
+        id="scout-scans", name="Scout's scans",
+        description="At most one scan a day: where a live project's audience is, or what its "
+                    "competitors do, each again after SCOUT_SCAN_DAYS. Reads public pages only, as "
+                    "their sites allow, and makes at most two findings a scan. Off when SCOUT_SCANS "
+                    "is false.",
+        # Away from the overnight batch (1:30) and the looks that start at 5:10
+        trigger=lambda tz: CronTrigger(hour=4, minute=40, timezone=tz),
+        # It begins nothing new after 35 minutes, and is given up after 55 (MOST_SECONDS)
+        run=scout_scans, timeout_seconds=3600, grace_seconds=2 * 3600, module="scout", quiet=True),
     JobSpec(
         id="reuse-check", name="Reuse registry",
         description="Puts the known cross-project patterns in the reuse registry, finds where each "
@@ -507,4 +540,10 @@ JOBS = (
                     "Forge a project's first build once he approved it. Waits while APEX is paused.",
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
         run=idea_scaffolds, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
+    JobSpec(
+        id="connector-proposals", name="Claude's proposals",
+        description="Makes the notes, tasks and change requests that Claude sessions proposed through "
+                    "the connector and Hunter approved. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        run=connector_proposals, timeout_seconds=120, grace_seconds=10 * 60, quiet=True),
 )

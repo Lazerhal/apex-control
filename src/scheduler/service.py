@@ -241,6 +241,12 @@ async def stop_scheduler(scheduler: Scheduler) -> None:
         await stop_reviews()
     except Exception as e:
         logger.error("Grok's reviews could not be stopped: %s", type(e).__name__)
+    # A scan that Hunter asked Scout for, too
+    from src.scout.scans import stop_background as stop_scans
+    try:
+        await stop_scans()
+    except Exception as e:
+        logger.error("Scout's scan could not be stopped: %s", type(e).__name__)
     if scheduler.lock:
         scheduler.lock.close()
 

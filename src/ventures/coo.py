@@ -72,4 +72,5 @@ async def view(db: AsyncSession) -> list[Line]:
 COO = Role(
     id="coo", name="COO", title="Operations", who="Sentinel and Forge",
     about="What runs, what is stuck and what Forge has ready for you.",
-    approvals=("forge", "sentinel", "machine", "deploy", "core", "scribe", "hermes", "secrets"), view=view)
+    approvals=("forge", "sentinel", "machine", "deploy", "core", "scribe", "hermes", "secrets",
+               "connector"), view=view)
