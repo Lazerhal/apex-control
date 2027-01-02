@@ -238,6 +238,7 @@ case "$*" in
   "show $CRASHING -p InvocationID --value")
     asked=$(grep -cxF "systemctl $*" "$LOG")
     echo "run-$((asked < CRASHES ? asked : CRASHES))"; exit ;;
+  "show $NO_ID -p InvocationID --value") exit 1 ;;
   "show $ONCE -p InvocationID --value")
     [ "$(grep -cxF "systemctl $*" "$LOG")" -lt 4 ] && echo run-1 || echo run-2; exit ;;
   "show "*" -p InvocationID --value") echo run-1; exit ;;
@@ -309,7 +310,8 @@ class Deploy:
             "/home/lazerhal/repos/apex-control": str(self.live),
             "/mnt/f/APEX-backups": str(self.f)})
 
-    def env(self, stop_at="", down="", api_tries=0, f_error="", crashing="", crashes=99, once="") -> dict:
+    def env(self, stop_at="", down="", api_tries=0, f_error="", crashing="", crashes=99, once="",
+            no_id="") -> dict:
         who = {f"GIT_{role}_{part}": "t@example.com" for role in ("AUTHOR", "COMMITTER")
                for part in ("NAME", "EMAIL")}
         # Without any GIT_ setting from outside (a git hook sets GIT_DIR): git would use that repo
@@ -318,7 +320,7 @@ class Deploy:
                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                 "LOG": str(self.log), "STATE": str(self.state), "STOP_AT": stop_at,
                 "F": str(self.f), "DOWN": down, "API_TRIES": str(api_tries), "F_ERROR": f_error,
-                "CRASHING": crashing, "CRASHES": str(crashes), "ONCE": once}
+                "CRASHING": crashing, "CRASHES": str(crashes), "ONCE": once, "NO_ID": no_id}
 
     def git(self, folder: Path, *args) -> str:
         return subprocess.run(["git", *args], cwd=folder, env=self.env(), check=True,
@@ -492,6 +494,15 @@ def test_a_service_that_was_steady_is_not_asked_again(deploy):
     deploy.merge({"src/main.py": "b"})
     done, _ = deploy.run(crashing="apex-bot", crashes=3, once="apex-dashboard")
     assert done.returncode == 0 and "keeps restarting" not in done.stdout
+
+
+def test_a_service_without_an_id_is_not_taken_for_steady(deploy):
+    deploy.merge({"src/main.py": "b"})
+    done, _ = deploy.run(no_id="apex-bot")
+    assert done.returncode == 1 and "STOP: not everything runs" in done.stdout
+    assert "apex-bot: active, but systemd doesn't say whether it restarted\n" in done.stdout
+    assert "apex-api: active\n" in done.stdout
+    assert deploy.run()[0].returncode == 0
 
 
 def test_a_newer_pr_after_the_stop_brings_both(deploy):

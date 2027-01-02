@@ -106,7 +106,7 @@ for round in 1 2 3; do
   AGAIN=()
   for unit in "${UNSTEADY[@]}"; do
     NOW=$(run_id "$unit")
-    if [ "$NOW" != "${RUN[$unit]}" ] || ! systemctl is-active -q "$unit"; then AGAIN+=("$unit"); fi
+    if [ -z "$NOW" ] || [ "$NOW" != "${RUN[$unit]}" ] || ! systemctl is-active -q "$unit"; then AGAIN+=("$unit"); fi
     RUN[$unit]=$NOW
   done
   UNSTEADY=("${AGAIN[@]}")
@@ -114,7 +114,11 @@ for round in 1 2 3; do
 done
 for unit in "${UNITS[@]}"; do
   NOW=$(systemctl is-active "$unit") || RUNS=no
-  if [ "$NOW" = active ] && [[ " ${UNSTEADY[*]} " == *" $unit "* ]]; then NOW="active, but it keeps restarting"; RUNS=no; fi
+  if [ "$NOW" = active ] && [[ " ${UNSTEADY[*]} " == *" $unit "* ]]; then
+    if [ -n "${RUN[$unit]}" ]; then NOW="active, but it keeps restarting"
+    else NOW="active, but systemd doesn't say whether it restarted"; fi
+    RUNS=no
+  fi
   echo "$unit: $NOW"
 done
 [ "$RUNS" = yes ] || { echo "STOP: not everything runs. Once that is fixed, deploy again: it does these steps again"; exit 1; }
