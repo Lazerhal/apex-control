@@ -403,11 +403,12 @@ describe('machine modes', () => {
       { action: 'rgb_profile', value: 'quiet_build', set_up: false },
     ];
     const mode = { name: 'quiet_build', label: 'Quiet Build', about: '', steps: [], extras };
-    assert.equal(m.extrasNote(mode, true), 'Not set up on Windows yet, so left out: lights (quiet_build).');
-    assert.equal(m.extrasNote({ ...mode, extras: extras.map(e => ({ ...e, set_up: true })) }, true), '');
-    assert.match(m.extrasNote({ ...mode, extras: extras.map(e => ({ ...e, set_up: null })) }, false), /once Morpheus answers: fans \(quiet_build\), lights \(quiet_build\)/);
+    assert.equal(m.extrasNote(mode), 'Not set up on Windows yet, so left out: lights (quiet_build).');
+    assert.equal(m.extrasNote({ ...mode, extras: extras.map(e => ({ ...e, set_up: true })) }), '');
+    // null while Morpheus isn't answering: nothing is known to be missing
+    assert.equal(m.extrasNote({ ...mode, extras: extras.map(e => ({ ...e, set_up: null })) }), '');
     // An API from before fans and lights: no extras, no line
-    assert.equal(m.extrasNote({ ...mode, extras: undefined }, true), '');
+    assert.equal(m.extrasNote({ ...mode, extras: undefined }), '');
     // The API's own field names
     assert.ok(router.includes('agent_reachable=state["reachable"]'));
     assert.ok(py('machine/modes.py').includes('"extras":'));
@@ -500,5 +501,53 @@ describe('the Power section', () => {
     assert.equal(m.canCancel({ ...out, stage: 'running' }), false);
     assert.equal(m.canCancel({ ...out, cancelled_at: '2026-12-22T00:59:00Z' }), false);
     assert.equal(m.canCancel({ ...out, due_at: null }), false);
+  });
+});
+
+describe('what is easy to miss', () => {
+  const waiting = status => ({ modes: [], agent_reachable: true, current: null, waiting: { mode: 'covert_sleep', label: 'Covert', key: 'A-9', status, at: null } });
+  test('a mode waits for him until he has approved it', () => {
+    assert.equal(m.modeNeeds({ ...waiting('pending'), waiting: null }), null);
+    assert.equal(m.modeNeeds(waiting('pending')), 'The switch to Covert waits for your OK (A-9).');
+    assert.equal(m.modeNeeds(waiting('awaiting_confirm')), 'The switch to Covert waits for your confirm code (A-9).');
+    assert.equal(m.modeNeeds(waiting('approved')), null);
+  });
+  test('open changes to the fan curves, not the ones he answered', () => {
+    const fans = { enabled: true, advice: [{ label: 'Normal', state: 'open' }, { label: 'Covert', state: 'made' }, { label: 'Quiet Build', state: 'open' }] };
+    assert.equal(m.fanNeeds(fans), 'Fan curves to change: Normal, Quiet Build.');
+    assert.equal(m.fanNeeds({ ...fans, enabled: false }), null);
+    assert.equal(m.fanNeeds({ ...fans, advice: fans.advice.slice(1, 2) }), null);
+  });
+  test('a part that could not be loaded says so, and marks what it said before', () => {
+    assert.equal(m.saidAtTop(null, null), null);
+    assert.equal(m.saidAtTop('Power out.', null), 'Power out.');
+    assert.equal(m.saidAtTop(null, 'The UPS could not be loaded.'), 'The UPS could not be loaded.');
+    assert.match(m.saidAtTop('Power out.', 'The UPS could not be loaded.'), /^Power out\. This is what it said last/);
+  });
+  test('sleep timers fold away only when each is a fresh Never', () => {
+    const now = Date.parse('2026-12-22T01:00:00Z');
+    const timer = (value = 0, extra = {}) => ({ sensor: 'power.plan.balanced.sleep_ac_min', value, unit: 'min', source: 'windows', taken_at: '2026-12-22T00:59:30Z', ...extra });
+    assert.equal(m.allNever([timer(), timer(0, { sensor: 'power.guard.unseen' })], now), true);
+    assert.equal(m.allNever([timer(), timer(30)], now), false);
+    assert.equal(m.allNever([timer(), timer(1, { sensor: 'power.guard.unseen' })], now), false);
+    assert.equal(m.allNever([timer(0, { taken_at: '2026-12-22T00:40:00Z' })], now), false);
+    assert.equal(m.allNever([timer(0, { sensor: 'gpu0.util_pct' })], now), false);
+    assert.equal(m.allNever([], now), false);
+    // The guard's own count says nothing about a timer when none came
+    assert.equal(m.allNever([timer(0, { sensor: 'power.guard.unseen' })], now), false);
+  });
+  test('a short list never hides an open alert', () => {
+    const alerts = [...Array(12)].map((_, i) => ({ ended_at: i < 11 ? null : 'x' }));
+    assert.equal(m.firstShown(alerts, 10), 11);
+    assert.equal(m.firstShown(alerts.slice(9), 10), 10);
+  });
+  test('an alert that has been open for long stays in the list', () => {
+    const [old, recent] = [{ id: 'old' }, { id: 'recent' }];
+    assert.deepEqual(m.withOpen([recent], [recent, old]), [recent, old]);
+    // As it is now, also when the list could not be loaded again
+    assert.deepEqual(m.withOpen([{ id: 'old', peak: 88 }, recent], [{ id: 'old', peak: 93 }]), [{ id: 'old', peak: 93 }, recent]);
+  });
+  test('a narrow chart has fewer times under it', () => {
+    assert.deepEqual([296, 400, 640].map(m.timeSteps), [2, 3, 4]);
   });
 });

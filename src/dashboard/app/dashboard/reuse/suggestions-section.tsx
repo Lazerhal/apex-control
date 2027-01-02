@@ -43,8 +43,11 @@ export default function SuggestionsSection({ suggestions, reload }: {
 
   if (suggestions.length === 0 && !dismissed && !error) return null;
   return (
-    <div style={{ marginBottom: '24px' }}>
-      <h2 style={{ fontSize: '14px', fontWeight: '600', margin: '0 0 10px' }}>Oracle&apos;s suggestions</h2>
+    <section aria-labelledby="suggestions-title" style={{ marginBottom: '28px' }}>
+      <h2 id="suggestions-title" style={{ fontSize: '17px', fontWeight: '700', margin: '0 0 4px' }}>
+        Suggestions{suggestions.length > 0 && <span style={{ fontWeight: '400', color: 'var(--text-muted)' }}> {suggestions.length}</span>}
+      </h2>
+      <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '0 0 10px' }}>What Oracle found in one project that would help another</p>
       {error && <div role="alert" style={{ marginBottom: '8px', color: '#EF4444', fontSize: '13px' }}>{error}</div>}
       {dismissed && (
         <div role="status" style={{ marginBottom: '8px', fontSize: '12px', color: 'var(--text-muted)' }}>
@@ -55,16 +58,18 @@ export default function SuggestionsSection({ suggestions, reload }: {
       <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
         {suggestions.map(s => {
           const expanded = open === s.id;
+          // The first says it in short; the rest is there once it is open
+          const reasons = reasonsOf(s).slice(0, expanded ? undefined : 1);
           return (
             <div key={s.id} style={{ background: 'var(--bg-surface)', border: '1px solid var(--border)', borderRadius: '10px', padding: '10px 16px', borderLeft: `3px solid ${SEVERITY_COLORS[s.severity] || '#6B7280'}` }}>
-              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
-                <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px 12px', flexWrap: 'wrap' }}>
+                <div style={{ flex: '1 1 240px', minWidth: 0 }}>
                   <button
                     onClick={() => setOpen(expanded ? null : s.id)}
                     aria-expanded={expanded}
                     style={{ ...link, color: 'var(--text-primary)', fontSize: '13px', fontWeight: '500', textAlign: 'left', marginBottom: '3px' }}
                   >{s.title}</button>
-                  {reasonsOf(s).map(reason => (
+                  {reasons.map(reason => (
                     <div key={reason} style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px', overflowWrap: 'anywhere' }}>{reason}</div>
                   ))}
                   {expanded && (
@@ -80,7 +85,7 @@ export default function SuggestionsSection({ suggestions, reload }: {
                     {s.estimated_effort && <span>{EFFORT_WORDS[s.estimated_effort] ?? s.estimated_effort}</span>}
                     {statusOf(s) !== 'new' && <span>{statusOf(s)}</span>}
                     <span>{ago(s.generated_at ?? s.created_at)}</span>
-                    <button onClick={() => setOpen(expanded ? null : s.id)} style={link}>{expanded ? 'Less' : 'Evidence'}</button>
+                    <button onClick={() => setOpen(expanded ? null : s.id)} style={link}>{expanded ? 'Less' : 'Details'}</button>
                     <button onClick={() => router.push('/dashboard/findings')} style={link}>Mark on Findings</button>
                   </div>
                 </div>
@@ -90,6 +95,6 @@ export default function SuggestionsSection({ suggestions, reload }: {
           );
         })}
       </div>
-    </div>
+    </section>
   );
 }
