@@ -545,6 +545,14 @@ def test_a_new_address_that_fails_for_a_moment_is_tried_again(workshop, pc, chec
     assert "Done." in capsys.readouterr().out
 
 
+def test_the_setup_shows_what_the_check_says_of_itself(workshop, pc, check, monkeypatch, caplog):
+    real = outside_check.post
+    monkeypatch.setattr(outside_check, "post", lambda config, path, *args: (
+        {"trouble": ["schedule"]} if path == "/signal" else real(config, path, *args)))
+    assert outside_check.main(["setup"]) == 0
+    assert "has stopped looking" in caplog.text
+
+
 def test_a_first_signal_that_never_comes_leaves_the_rest_to_the_timer(workshop, pc, check, monkeypatch, capsys):
     real = outside_check.post
 

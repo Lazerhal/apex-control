@@ -194,8 +194,7 @@ def send_signal() -> int:
             print("The outside check isn't set up on this PC: no signal sent")
             return 0
         answer = post(config, "/signal", {"boot": boot_id(), "supervisor_late": supervisor_late()})
-        troubles = [code for code in answer["trouble"] if isinstance(code, str) and code in TROUBLE]
-        failed = False
+        troubles, failed = _known(answer), False
     except CheckFailed as e:
         logger.error("The outside check didn't get the signal: %s", e)
         troubles, failed = [e.code], True
@@ -205,6 +204,10 @@ def send_signal() -> int:
     if not failed:
         print("Signal sent" + ("" if troubles else ", and the check works"))
     return int(failed)
+
+
+def _known(answer: dict) -> list[str]:
+    return [code for code in answer["trouble"] if isinstance(code, str) and code in TROUBLE]
 
 
 def follow(troubles: list[str], now: float | None = None) -> None:
@@ -454,10 +457,11 @@ def wait_for_test(config: dict) -> None:
 
 
 def wait_for_signal(config: dict) -> str:
-    """What is wrong if no signal got through, else ""."""
+    """What is wrong if no signal got through, else "". What the check says of itself is shown."""
     def attempt() -> str:
         try:
-            post(config, "/signal", {"boot": boot_id(), "supervisor_late": supervisor_late()})
+            for code in _known(post(config, "/signal", {"boot": boot_id(), "supervisor_late": supervisor_late()})):
+                logger.warning("%s", TROUBLE[code])
             return ""
         except CheckFailed as e:
             return _what_failed(e)
