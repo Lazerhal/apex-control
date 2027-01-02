@@ -52,12 +52,15 @@ async function handler(request: NextRequest, { params }: { params: Promise<{ pat
 
   let res: Response;
   let isEventStream: boolean;
-  let data: ReadableStream<Uint8Array> | string | null;
+  let isPng: boolean;
+  let data: ReadableStream<Uint8Array> | ArrayBuffer | string | null;
   try {
     res = await fetch(url, init);
     // Server-Sent Events never end, so pass the body through instead of buffering it
     isEventStream = res.headers.get('content-type')?.startsWith('text/event-stream') ?? false;
-    data = isEventStream ? res.body : await res.text();
+    // A made image (/api/images/{id}/file): as text its bytes would be lost
+    isPng = res.headers.get('content-type') === 'image/png';
+    data = isEventStream ? res.body : isPng ? await res.arrayBuffer() : await res.text();
   } catch (err) {
     // Only stream requests carry a signal: the browser left, so there is nobody to respond to
     if (init.signal?.aborted && (err as Error).name === 'AbortError') {
@@ -77,6 +80,13 @@ async function handler(request: NextRequest, { params }: { params: Promise<{ pat
         // no-transform keeps Next.js compression from buffering the stream
         'Cache-Control': 'no-cache, no-transform',
         'X-Accel-Buffering': 'no',
+      }
+    : isPng
+    ? {
+        'Content-Type': 'image/png',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Disposition': res.headers.get('content-disposition') ?? 'inline',
+        'Cache-Control': res.headers.get('cache-control') ?? 'private',
       }
     : { 'Content-Type': 'application/json' };
 

@@ -61,6 +61,9 @@ def owner(request: Request, user: dict) -> tuple[str, str]:
 def _response(req: ApprovalRequest, project_key: str | None, code: str | None = None):
     fields = {name: getattr(req, name) for name in ApprovalResponse.model_fields
               if name not in ("key", "project_key", "apex_may_act")}
+    # A private Ventures draft's words, and what Hunter said of them, are only on /api/ventures
+    if req.type in drafts.PRIVATE_TYPES:
+        fields |= {"proposed_action": drafts.for_everyone(req), "response_note": None}
     model = ApprovalDecisionResponse if code else ApprovalResponse
     extra = {"confirm_code": code} if code else {}
     return model(**fields, key=rules.key(req.number), project_key=project_key,
@@ -133,7 +136,7 @@ async def create_approval(data: ApprovalCreate, request: Request, db: AsyncSessi
                                                     "connector")
     # A Ventures draft is filed only by its role (src/ventures/drafts.py), so that the words Austin
     # shows Hunter are always the ones he approves
-    if data.type.startswith("outreach.") and "draft" in data.proposed_action:
+    if data.type in drafts.PRIVATE_TYPES or data.type.startswith("outreach.") and "draft" in data.proposed_action:
         raise HTTPException(status_code=422, detail="Only a Ventures role files a draft")
     # An L4 is approved as it is filed, so only APEX's own parts (the bot key) and the owner
     # file one that way; anyone else's waits for an OK

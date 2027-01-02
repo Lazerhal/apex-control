@@ -25,7 +25,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules as rules
-from src import approvals, gpu_broker, idea_gates
+from src import approvals, gpu_broker, idea_gates, nexus
 from src.api.routers.integrations import feed_from_row, github_status
 from src.db.models import ApprovalRequest, ChangeRequest, Idea, Project, RepoActivity, ServiceRead, not_parked
 from src.forge_rules import PUBLIC_REPOS
@@ -459,10 +459,10 @@ async def build(db: AsyncSession) -> dict:
             jobs.append(await _of_request(cr, project, known))
     jobs.sort(key=lambda job: (STATES.index(job.state), -(job.changed_at.timestamp() if job.changed_at else 0), job.id))
 
-    # A game, or a PC that is shutting down: the page then moves nothing and asks rarely
-    rest = hold is not None and (hold.level == gpu_broker.GAMING or hold.source == "ups")
+    # A game, or a PC that is shutting down: where the map draws nothing, this page moves nothing and asks rarely
+    pace = nexus.pace(hold, 0, None, None)
     return {
-        "days": DAYS, "cut": cut, "paused": known.paused, "rest": hold.describe() if rest else None, "backlog": backlog,
+        "days": DAYS, "cut": cut, "paused": known.paused, "rest": pace.why if pace.level == "off" else None, "backlog": backlog,
         "other_approvals": await _others_waiting(db, {job.request for job in jobs if job.request}, now),
         "stages": [vars(stage) for stage in STAGES], "jobs": [vars(job) for job in jobs],
     }

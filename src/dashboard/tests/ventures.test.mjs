@@ -51,6 +51,11 @@ test('a draft has a name, with its project when it has one', () => {
   assert.equal(lib.draftName(draft({ project_key: null })), 'CMO: Social post');
 });
 
+test('he sends a newsletter and posts the rest', () => {
+  assert.equal(lib.postedLabel(draft({ kind: 'newsletter' })), 'I’ve sent it');
+  assert.equal(lib.postedLabel(draft()), 'I’ve posted it');
+});
+
 test('the words and the subject are copied apart', () => {
   const email = draft({ subject: 'Hello', text: 'Hi,\n\nHave a look' });
   assert.equal(lib.copyValue(email, 'subject'), 'Hello');
@@ -84,6 +89,9 @@ describe('a step', () => {
     assert.equal(lib.canMarkPosted(draft()), false);
     assert.equal(lib.canMarkPosted(draft({ state: 'ready' })), true);
     assert.equal(lib.canMarkPosted(draft({ state: 'ready', level: 'L1' })), false);
+    const letter = { state: 'ready', kind: 'newsletter' };
+    assert.equal(lib.canMarkPosted(draft(letter)), false);
+    assert.equal(lib.canMarkPosted(draft({ ...letter, handed: { words: null, url: null, problem: 'Not there' } })), true);
   });
   test('that fails says why', () => {
     assert.match(lib.stepError('A-7', 'approve', null), /^No answer came back/);

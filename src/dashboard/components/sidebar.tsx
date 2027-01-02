@@ -5,6 +5,7 @@ import { api } from '@/lib/api';
 
 const NAV = [
   { href: '/dashboard', label: 'Portfolio', icon: '◈' },
+  { href: '/dashboard/map', label: 'Map', icon: '✶' },
   { href: '/dashboard/projects', label: 'Projects', icon: '⬡' },
   { href: '/dashboard/tasks', label: 'Tasks', icon: '◻' },
   { href: '/dashboard/workflow', label: 'Workflow', icon: '⇉' },
@@ -16,6 +17,7 @@ const NAV = [
   { href: '/dashboard/reports', label: 'Reports', icon: '▤' },
   { href: '/dashboard/forge', label: 'Forge', icon: '⚒' },
   { href: '/dashboard/scout', label: 'Scout', icon: '⌕' },
+  { href: '/dashboard/images', label: 'Images', icon: '▨' },
   { href: '/dashboard/ventures', label: 'Ventures', icon: '◐' },
   { href: '/dashboard/approvals', label: 'Approvals', icon: '✓' },
   { href: '/dashboard/machine', label: 'Machine', icon: '▣' },
