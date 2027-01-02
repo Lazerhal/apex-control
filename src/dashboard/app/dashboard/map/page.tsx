@@ -2,7 +2,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import NexusView from '@/components/nexus-view';
-import NexusWall from '@/components/nexus-wall';
+import NexusWall, { WALL_EDGE } from '@/components/nexus-wall';
 import { apiFetch } from '@/lib/api';
 import {
   drawing, headline, linkWords, LOAD_MS, projectColor, STATES, startLive, WAITING_COLOR, type NexusMap, type NexusTrip,
@@ -149,14 +149,10 @@ export default function MapPage() {
     setFullNow(true);
     document.documentElement.requestFullscreen?.().catch(() => {});
   };
-  const closeFull = useCallback(() => {
-    setFullNow(false);
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  }, []);
   useEffect(() => {
     if (!full) return;
     const changed = () => { if (!document.fullscreenElement) setFullNow(false); };
-    const pressed = (e: KeyboardEvent) => { if (e.key === 'Escape') closeFull(); };
+    const pressed = (e: KeyboardEvent) => { if (e.key === 'Escape') setFullNow(false); };
     document.addEventListener('fullscreenchange', changed);
     document.addEventListener('keydown', pressed);
     const before = document.body.style.overflow;
@@ -166,8 +162,10 @@ export default function MapPage() {
       document.removeEventListener('fullscreenchange', changed);
       document.removeEventListener('keydown', pressed);
       document.body.style.overflow = before;
+      // Also where the browser's Back leads to another page
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     };
-  }, [full, closeFull]);
+  }, [full]);
 
   const pick = useCallback((id: string | null) => setSelected(was => (was === id ? null : id)), []);
   const stop = (next: boolean) => {
@@ -193,11 +191,11 @@ export default function MapPage() {
       )}
       {draw.show && mine && <button style={button} onClick={() => setSelected(null)}>Back to the whole map</button>}
       {draw.show && (draw.moving || still) && <button style={button} onClick={() => stop(!still)}>{still ? 'Let it move' : 'Stand still'}</button>}
-      {full ? <button ref={leave} style={button} onClick={closeFull}>Leave full screen</button> : <button style={button} onClick={openFull}>Full screen</button>}
+      {full ? <button ref={leave} style={button} onClick={() => setFullNow(false)}>Leave full screen</button> : <button style={button} onClick={openFull}>Full screen</button>}
     </>
   );
   const view = map && draw?.show && (
-    <NexusView map={map} trips={trips} moving={draw.moving} selected={selected} full={full} aside={sides ? sides + 30 : 0} onSelect={pick} onProblem={setProblem} />
+    <NexusView map={map} trips={trips} moving={draw.moving} selected={selected} full={full} aside={sides && sides + WALL_EDGE} onSelect={pick} onProblem={setProblem} />
   );
 
   return (

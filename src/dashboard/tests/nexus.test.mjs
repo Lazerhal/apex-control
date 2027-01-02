@@ -103,6 +103,12 @@ describe('the words', () => {
     assert.equal(nexus.headline(map), 'No module needs a look. 1 request waits for your OK. 1 event passed between modules in the last 24 hours.');
     assert.match(nexus.headline(mapOf({ numbers: { waiting: 2 } })), /2 requests wait for your OK/);
   });
+  test('a reading says what there is', () => {
+    assert.equal(nexus.reading(41.6, 52), '42%, 52 °C');
+    assert.equal(nexus.reading(0), '0%');
+    assert.equal(nexus.reading(null, 52), '52 °C');
+    assert.equal(nexus.reading(null, null), 'No reading');
+  });
   test('the headline names what needs a look', () => {
     assert.equal(nexus.headline(mapOf()), 'No module needs a look. Nothing passed between modules in the last 24 hours.');
     const map = mapOf({ modules: [mod('core', { state: 'trouble' }), mod('oracle')], links: [link('core', 'oracle')] });

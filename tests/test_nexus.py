@@ -325,6 +325,16 @@ async def test_projects_keep_their_color_and_the_stalest_are_left_out(client, db
     found = (await client.get("/api/nexus")).json()
     colors = {p["key"]: p["color"] for p in found["projects"]}
     assert (colors["PA"], colors["PM"], colors["PN"]) == (0, 1, 2)  # PM's own is PA's now
+    # One that waits for an OK is never left out for one that only changed later
+    assert "PB" not in colors
+    res = await client.post("/api/approvals", json={"type": "newsletter.send", "title": "x", "description": "x",
+                                                    "project": "PB", "requested_by": "sentinel"})
+    assert res.status_code == 201, res.text
+    await db.execute("update projects set updated_at = now() - interval '1 day' where key = 'PB'")
+    found = (await client.get("/api/nexus")).json()
+    assert [w["node"] for w in found["waiting"]] == ["project:PB"]
+    assert (len(found["projects"]), found["projects_left_out"]) == (nexus.PROJECTS, 2)
+    assert next(p for p in found["projects"] if p["key"] == "PB")["state"] == "waiting"
 
 
 async def test_what_waits_for_an_ok_stands_at_its_project_or_who_asked(client, db, shop):

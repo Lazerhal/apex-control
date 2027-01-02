@@ -429,14 +429,22 @@ class OnMap:
     waiting: int = 0
 
 
-async def choose_projects(db: AsyncSession) -> tuple[dict[Any, OnMap], int]:
+def _waits(now: datetime) -> tuple:
+    """An approval request that still waits for an answer."""
+    return (ApprovalRequest.status.in_(approval_rules.OPEN),
+            ApprovalRequest.expires_at.is_(None) | (ApprovalRequest.expires_at > now))
+
+
+async def choose_projects(db: AsyncSession, now: datetime) -> tuple[dict[Any, OnMap], int]:
     """The projects shown, by their database id and in the order they were made, and how many are left
-    out: those nothing changed in for the longest."""
+    out: those nothing changed in for the longest. One that is being built or waits for an OK goes first."""
+    busy = set(await db.scalars(select(ApprovalRequest.project_id).where(*_waits(now))))
+    busy |= set(await db.scalars(select(ChangeRequest.project_id).where(ChangeRequest.status == "building")))
     # Deleted ones too: they keep their place in the order
     rows = (await db.execute(select(Project.id, Project.key, Project.apex_id, Project.name, Project.updated_at,
                                     Project.deleted_at).order_by(Project.created_at, Project.apex_id))).all()
     live = sorted((row for row in rows if row.deleted_at is None),
-                  key=lambda row: (row.updated_at is not None, row.updated_at), reverse=True)
+                  key=lambda row: (row.id in busy, row.updated_at is not None, row.updated_at), reverse=True)
     keep = {row.id for row in live[:PROJECTS]}
     out: dict[Any, OnMap] = {}
     free = set(range(PROJECTS))
@@ -473,9 +481,7 @@ async def waiting(db: AsyncSession, now: datetime, projects: dict[Any, OnMap]) -
     rows = await db.execute(
         select(ApprovalRequest.number, ApprovalRequest.project_id, ApprovalRequest.requested_by,
                ApprovalRequest.created_at)
-        .where(ApprovalRequest.status.in_(approval_rules.OPEN),
-               ApprovalRequest.expires_at.is_(None) | (ApprovalRequest.expires_at > now))
-        .order_by(ApprovalRequest.created_at))
+        .where(*_waits(now)).order_by(ApprovalRequest.created_at))
     out = []
     for row in rows:
         project = projects.get(row.project_id)
@@ -505,7 +511,7 @@ async def machine_now(db: AsyncSession, now: datetime) -> dict[str, float | None
 async def build(db: AsyncSession) -> dict:
     """Everything the page shows, for GET /api/nexus."""
     now = datetime.now(timezone.utc)
-    projects, left_out = await choose_projects(db)
+    projects, left_out = await choose_projects(db, now)
     found = await traffic(db, now, {row_id: project.id for row_id, project in projects.items()})
     requests = await waiting(db, now, projects)
     facts = Facts(now=now, paused=await is_paused(db))

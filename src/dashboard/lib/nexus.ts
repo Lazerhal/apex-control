@@ -154,6 +154,10 @@ export function drawing(
 // ── The list ──────────────────────────────────────────────────────
 
 export const isProject = (id: string): boolean => id.startsWith('project:');
+// The graphics card's two sensors come one by one, so one can be missing
+export const reading = (pct: number | null, celsius: number | null = null): string =>
+  [pct === null ? '' : `${Math.round(pct)}%`, celsius === null ? '' : `${Math.round(celsius)} °C`].filter(Boolean).join(', ') || 'No reading';
+
 export const nameOf = (id: string, map: NexusMap): string => [...map.modules, ...map.projects].find(m => m.id === id)?.name ?? id;
 
 // The links of a module or project in words: ['From Core: 12, 1 with an error', 'To Hermes: 3']

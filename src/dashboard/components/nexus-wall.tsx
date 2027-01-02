@@ -1,10 +1,11 @@
 'use client';
-import { nameOf, projectColor, STATES, WAITING_COLOR, type NexusMap } from '@/lib/nexus';
+import { nameOf, projectColor, reading, STATES, WAITING_COLOR, type NexusMap } from '@/lib/nexus';
 
 // The live numbers at the sides of the full-screen map, for a TV or a spare monitor. Sizes are in em: the
 // page sets the text's size by the screen's height
 const heading = { fontSize: '1em', fontWeight: 600, color: 'var(--text-secondary)', margin: '0 0 0.5em' } as const;
 const side = { position: 'absolute', top: '2em', bottom: '4.5em', display: 'flex', flexDirection: 'column', gap: '2.4em', overflow: 'hidden' } as const;
+export const WALL_EDGE = 32; // pixels from the numbers to the edge of the screen
 const NAMED = 5; // requests named one by one
 
 function Count({ value, what, color }: { value: number; what: string; color?: string }) {
@@ -16,12 +17,12 @@ function Count({ value, what, color }: { value: number; what: string; color?: st
   );
 }
 
-function Meter({ what, pct, extra = '' }: { what: string; pct: number | null; extra?: string }) {
+function Meter({ what, pct, celsius }: { what: string; pct: number | null; celsius?: number | null }) {
   return (
     <div style={{ marginBottom: '0.7em' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', fontVariantNumeric: 'tabular-nums' }}>
         <span style={{ color: 'var(--text-secondary)' }}>{what}</span>
-        <span>{pct === null ? 'No reading' : `${Math.round(pct)}%${extra}`}</span>
+        <span>{reading(pct, celsius)}</span>
       </div>
       <div style={{ height: '3px', marginTop: '0.35em', borderRadius: '2px', background: 'var(--border)' }}>
         <div style={{ height: '100%', width: `${Math.min(100, Math.max(0, pct ?? 0))}%`, borderRadius: '2px', background: 'var(--text-secondary)' }} />
@@ -36,7 +37,7 @@ export default function NexusWall({ map, loadedAt, width }: { map: NexusMap; loa
   const rest = n.waiting - Math.min(NAMED, map.waiting.length);
   return (
     <>
-      <div style={{ ...side, left: '2em', width }}>
+      <div style={{ ...side, left: WALL_EDGE, width }}>
         <div>
           <div style={{ fontSize: '1.9em', fontWeight: 700, lineHeight: 1.2 }}>APEX</div>
           <div style={{ color: 'var(--text-secondary)' }}>{new Date(loadedAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}</div>
@@ -66,7 +67,7 @@ export default function NexusWall({ map, loadedAt, width }: { map: NexusMap; loa
           <Count value={n.errors} what="of them went wrong" color={STATES.trouble.color} />
         </section>
       </div>
-      <div style={{ ...side, right: '2em', width }}>
+      <div style={{ ...side, right: WALL_EDGE, width }}>
         {bad.length > 0 && (
           <section>
             <h2 style={heading}>Needs a look</h2>
@@ -95,7 +96,7 @@ export default function NexusWall({ map, loadedAt, width }: { map: NexusMap; loa
         )}
         <section style={{ marginTop: 'auto' }}>
           <h2 style={heading}>This PC</h2>
-          <Meter what="Graphics card" pct={n.gpu_pct} extra={n.gpu_c === null ? '' : `, ${Math.round(n.gpu_c)} °C`} />
+          <Meter what="Graphics card" pct={n.gpu_pct} celsius={n.gpu_c} />
           <Meter what="Processor" pct={n.cpu_pct} />
           <Meter what="Memory" pct={n.memory_pct} />
         </section>
