@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -201,11 +201,13 @@ class Removed:
 
 async def take_out(db: AsyncSession, project: Project, by: str) -> Removed:
     """Takes a project out of APEX. project must be locked. The caller commits, then calls told()."""
+    # The idea before the requests, as its own steps take them. And both before anything is decided: an OK
+    # at the same moment is over by now, and in_the_way() sees it, or it waits and finds the request cancelled
+    await db.execute(select(Idea.id).where(Idea.promoted_to_project_id == project.id).with_for_update())
+    cancelled = list(await db.scalars(_waiting(project.id).with_for_update()))
     if why := await in_the_way(db, project):
         raise RemovalRefused(409, f"{name_of(project)} can't be removed now. {why}")
-    # The idea before the requests, as its own steps take them
     ideas = await scaffold.release_idea(db, project.id)
-    cancelled = list(await db.scalars(_waiting(project.id).with_for_update()))
     for req in cancelled:
         req.status, req.decided_by, req.responded_at = "cancelled", by[:100], approvals.now()
         req.response_note = req.response_note or "Its project was removed from APEX"
@@ -267,6 +269,8 @@ async def list_removed(db: AsyncSession) -> list[tuple[Project, str | None]]:
 
 async def restore(db: AsyncSession, project_id: uuid.UUID, actor: str) -> tuple[Project, list[Idea]]:
     """Brings a project back as it was. Returns it, and its ideas that didn't come along since they moved on."""
+    # One at a time: two that had the same folder would both find it free
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.project_restore'))"))
     project = await _project(db, project_id, removed=True, lock=True)
     if project is None:
         there = await _project(db, project_id) is not None

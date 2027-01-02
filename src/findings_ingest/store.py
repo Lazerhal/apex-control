@@ -112,6 +112,14 @@ async def take_turns(db: AsyncSession) -> None:
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('apex.findings_ingest'))"))
 
 
+async def removed_keys(db: AsyncSession) -> set[str]:
+    """The keys of projects Hunter took out of APEX, in capitals. The settings may go on naming them: that
+    is no mistake, and nothing is read for them."""
+    here = select(func.upper(Project.key)).where(Project.deleted_at.is_(None), Project.key.is_not(None))
+    return set(await db.scalars(select(func.upper(Project.key)).where(
+        Project.deleted_at.is_not(None), Project.key.is_not(None), func.upper(Project.key).not_in(here))))
+
+
 async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = None,
                covered: list[tuple[str, str]] = (), keys_read: list[str] = (),
                made_by: str = "findings-ingest") -> dict:
@@ -127,14 +135,11 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
     unknown: set[str] = set()
     keys = ({d.project_key.upper() for d in drafts} | {key.upper() for key, _ in covered}
             | {key.upper() for key in keys_read})
-    projects, gone = {}, set()
+    projects = {}
     if keys:
         rows = (await db.execute(select(Project.key, Project.id).where(
             func.upper(Project.key).in_(keys), Project.deleted_at.is_(None)))).all()
         projects = {key.upper(): pid for key, pid in rows}
-        # The settings may go on naming a project that Hunter took out of APEX: no mistake in them
-        gone = {key.upper() for key in await db.scalars(select(Project.key).where(
-            func.upper(Project.key).in_(keys - set(projects)), Project.deleted_at.is_not(None)))}
     by_ref: dict[tuple, Recommendation] = {}
     by_project: dict = defaultdict(list)
     if projects:
@@ -157,8 +162,7 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
     for draft in drafts:
         project_id = projects.get(draft.project_key.upper())
         if project_id is None:
-            if draft.project_key.upper() not in gone:
-                unknown.add(draft.project_key)
+            unknown.add(draft.project_key)
             continue
         if (project_id, draft.ref) in seen:
             continue
@@ -200,7 +204,7 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
 
     for key, start in covered:
         project_id = projects.get(key.upper())
-        if project_id is None and key.upper() not in gone:
+        if project_id is None:
             unknown.add(key)
         for finding in by_project.get(project_id, []) if project_id else []:
             if id(finding) in touched or not (finding.status in OPEN or finding.status is None):
@@ -208,8 +212,11 @@ async def save(db: AsyncSession, drafts: list[Draft], now: datetime | None = Non
             if (ref_of(finding.supporting_signals) or "").startswith(start) and quiet(finding, now):
                 counts["quieted"] += 1
     for key in keys_read:
-        if key.upper() not in projects and key.upper() not in gone:
+        if key.upper() not in projects:
             unknown.add(key)
+    if unknown:
+        gone = await removed_keys(db)
+        unknown = {key for key in unknown if key.upper() not in gone}
     await db.commit()
 
     for kind, items in (("finding.created", made), ("finding.reopened", reopened)):

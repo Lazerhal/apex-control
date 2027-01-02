@@ -7,7 +7,7 @@ import uuid
 import httpx
 import pytest
 
-from src import approval_rules, project_removal
+from src import approval_rules, approvals, project_removal, scaffold
 from src.scheduler.jobs import JOBS
 from tests.conftest import INTERNAL_KEY
 from tests.test_approvals import told  # noqa: F401 (fixture)
@@ -183,6 +183,31 @@ async def test_what_forge_has_in_hand_comes_first(client, shop, db, told):  # no
     assert "the pull request of QTR-1 stays open" in (await ask(client, shop))["description"]
 
 
+async def waits(db):
+    """Until something in the database waits for a lock that db holds."""
+    for _ in range(200):
+        if await db.fetchval("select count(*) from pg_stat_activity where wait_event_type = 'Lock' "
+                             "and datname = current_database()"):
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("nothing waited")
+
+
+async def test_an_ok_at_the_same_moment_is_seen(client, shop, db):
+    from src.db.session import AsyncSessionLocal
+    async with AsyncSessionLocal() as s:
+        name = approval_rules.key((await approvals.create(
+            s, kind=scaffold.GITHUB_KIND, max_level="L3", title="Put QTR on GitHub", description="As a private repo",
+            requested_by="test", proposed_action={"project_id": shop["id"]})).number)
+    async with db.transaction():
+        await db.execute("update approval_requests set status = 'approved'")
+        out = asyncio.create_task(client.delete(f"/api/projects/{shop['id']}"))
+        await waits(db)
+    res = await out
+    assert res.status_code == 409 and f"{name} is approved and being carried out" in res.json()["detail"]
+    assert (await client.get(f"/api/projects/{shop['id']}")).status_code == 200
+
+
 async def test_not_apex_itself(client, db, told):  # noqa: F811
     apex = await new(client, "APX", "APEX Control")
     assert "This is APEX itself" in await ask(client, apex, 409)
@@ -281,6 +306,21 @@ async def test_not_over_another_projects_key_or_folder(client, shop, db):
     assert "is New one's folder in APEX now" in await restore(client, shop, 409)
     await db.execute("update projects set local_path = '~/repos/new' where key = 'NEW'")
     assert (await restore(client, shop))["key"] == "QTR"
+
+
+async def test_two_with_one_folder_do_not_both_come_back(client, shop, db):
+    other = await new(client, "NEW", "New one")
+    await remove(client, shop)
+    await remove(client, other)
+    await db.execute("update projects set local_path = '~/repos/quote-tracker'")
+    async with db.transaction():
+        await db.execute("select id from projects for update")
+        both = [asyncio.create_task(client.post(f"/api/projects/{one['id']}/restore")) for one in (shop, other)]
+        await waits(db)
+        await asyncio.sleep(0.2)  # the other one too
+    answers = await asyncio.gather(*both)
+    assert sorted(res.status_code for res in answers) == [200, 409]
+    assert len(await removed(client)) == 1
 
 
 async def test_its_idea_goes_back_and_comes_along(client, shop, idea, db):  # noqa: F811

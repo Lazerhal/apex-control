@@ -445,9 +445,13 @@ async def test_a_removed_projects_key_in_the_settings_is_no_mistake(client, sess
     await new_project(client, "GearGame Daily", "GGD")
     await new_project(client, "DIY Cutlist", "DCL")
     await db.execute("update projects set deleted_at = now() where key = 'DCL'")
-    world = World({"geargamedaily": [issue("4001")], "diycutlist": [issue("4002")]})
-    counts = await ingest(session, world, **SENTRY_BOTH)
+    world = World({"geargamedaily": [issue("4001")]}, sentry_status={"diycutlist-backend": 403})
+    counts = await ingest(session, world, **{
+        **SENTRY_BOTH, **PLAUSIBLE, "plausible_sites": "DCL=diycutlist.com", "posthog_key": "phx_" + "a" * 43,
+        "posthog_projects": "DCL=123"})
     assert counts["made"] == 1 and counts["unknown_projects"] == counts["errors"] == []
+    assert counts["read"] == {"sentry": 1, "plausible": 0, "posthog": 0}
+    assert len(world.calls) == 1  # nothing is asked about it
 
 
 async def test_save_with_nothing_to_save(session):
