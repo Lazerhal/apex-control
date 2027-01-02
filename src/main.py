@@ -13,6 +13,7 @@ from src.api.routers import (approvals, change_requests, costs, docs, findings, 
 from src.api.routers import (decisions, kill_score, prompt_archive, prototype_scores, reports,
                              reuse, search)
 from src.api.routers import auth as auth_router
+from src.api.routers import workflow
 from src.api.routers import claude_tokens, credit_watchdog, gpu_backlog, ledger
 from src.api.routers import (austin, connector, friction, grok, idea_intake, idea_scores,
                              images, nexus, venture_shop, ventures, weekly)
@@ -103,6 +104,7 @@ app.include_router(ideas.router, dependencies=[Depends(get_current_user_or_bot)]
 app.include_router(idea_specs.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(idea_repos.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(idea_gates.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(workflow.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(ventures.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(venture_shop.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(dashboard.router, dependencies=[Depends(get_current_user_or_bot)])

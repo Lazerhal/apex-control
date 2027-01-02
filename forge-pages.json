@@ -27,6 +27,7 @@
     "/dashboard/scout": ["app/dashboard/scout/"],
     "/dashboard/tasks": ["app/dashboard/tasks/"],
     "/dashboard/ventures": ["app/dashboard/ventures/"],
+    "/dashboard/workflow": ["app/dashboard/workflow/"],
     "/login": ["app/login/"]
   }
 }

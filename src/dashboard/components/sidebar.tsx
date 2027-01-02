@@ -8,6 +8,7 @@ const NAV = [
   { href: '/dashboard/map', label: 'Map', icon: '✶' },
   { href: '/dashboard/projects', label: 'Projects', icon: '⬡' },
   { href: '/dashboard/tasks', label: 'Tasks', icon: '◻' },
+  { href: '/dashboard/workflow', label: 'Workflow', icon: '⇉' },
   { href: '/dashboard/ideas', label: 'Ideas', icon: '◇' },
   { href: '/dashboard/decisions', label: 'Decisions', icon: '◆' },
   { href: '/dashboard/costs', label: 'Costs', icon: '◎' },

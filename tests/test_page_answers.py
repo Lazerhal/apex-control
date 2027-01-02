@@ -30,7 +30,7 @@ WRITE = os.environ.get("PAGE_ANSWERS") == "write"
 # What the pages read. {id} is the first project's, or the idea's (url())
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
 /api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/score /api/ideas/{id}/spec
-/api/ideas/{id}/spec/versions/{id} /api/ideas/{id}/repo /api/idea-gates /api/events
+/api/ideas/{id}/spec/versions/{id} /api/ideas/{id}/repo /api/idea-gates /api/workflow /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
 /api/decisions /api/findings
@@ -166,6 +166,19 @@ async def made_up(client, db) -> dict[str, str]:
         for sensor, value in (("gpu0.temp_c", 52 + minutes % 40 / 10), ("cpu.util_pct", 21 + minutes % 30)):
             await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                              "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
+    # A change request at each of Forge's steps, for the Workflow page. The merged one runs on Railway
+    for text, values in (("Show the delivery day", "status = 'building'"),
+                         ("Keep the cart for a week", "status = 'review', pr_number = 13"),
+                         ("Say when something is sold out", "status = 'merged', pr_number = 12, finished_at = now()")):
+        asked = await post("/api/change-requests", project="EXS", text=text)
+        await db.execute(f"update change_requests set {values} where key = $1", asked["key"])
+    await db.execute("update change_requests set pr_url = 'https://github.com/example/shop/pull/' || pr_number "
+                     "where pr_number is not null")
+    await db.execute("insert into service_reads (id, project_id, source, target, name, health, status, checked_at, "
+                     "ok_at, facts) values (gen_random_uuid(), $1, 'railway', 'example', 'shop', 'good', 'SUCCESS', "
+                     "now(), now(), $2)", first["id"], json.dumps([{
+                         "label": "Live", "value": "SUCCESS aaaaaaa Say when something is sold out (#12)",
+                         "at": datetime.now(timezone.utc).isoformat()}]))
     await db.execute("insert into jobs_registry (id, apscheduler_id, name, last_run, last_result) values "
                      "(gen_random_uuid(), 'heartbeat', 'Scheduler heartbeat', now(), 'ok')")
     await fans(db)
