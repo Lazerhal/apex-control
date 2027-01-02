@@ -20,9 +20,11 @@ export async function open(path, answer, hash = '') {
   let changed = false;
   let effects = [];
   const asked = [];
+  let seen = new Set();
   const hook = first => {
     const { place, n } = at;
     at.n++;
+    seen.add(place);
     if (!cells.has(place)) cells.set(place, []);
     const mine = cells.get(place);
     if (!(n in mine)) mine[n] = first();
@@ -74,7 +76,7 @@ export async function open(path, answer, hash = '') {
       return load([`${base}.ts`, `${base}.tsx`].find(existsSync));
     };
     new Function('require', 'module', 'exports', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'document', 'window', 'console', outputText)(
-      from, compiled, compiled.exports, () => 0, () => {}, () => 0, () => {}, { visibilityState: 'visible', getElementById: id => ({ scrollIntoView: () => shown.scrolled.push(id) }) }, { confirm: () => true, location: { hash } }, { error() {} });
+      from, compiled, compiled.exports, () => 0, () => {}, () => 0, () => {}, { visibilityState: 'visible', getElementById: id => (all(shown.tree, n => n.props.id === id).length ? { scrollIntoView: () => shown.scrolled.push(id) } : null) }, { confirm: () => true, location: { hash } }, { error() {} });
     return compiled.exports;
   };
 
@@ -94,7 +96,12 @@ export async function open(path, answer, hash = '') {
     for (let round = 0; round < 50; round++) {
       changed = false;
       effects = [];
+      seen = new Set();
       shown.tree = expand({ type: Page, props: {} }, '');
+      // A component that is gone is forgotten, so one that comes back starts afresh
+      for (const [place, hooks] of cells) {
+        if (!seen.has(place)) { cells.delete(place); hooks.forEach(h => h.undo?.()); }
+      }
       effects.forEach(run => run());
       for (let i = 0; i < 20; i++) await new Promise(setImmediate);
       if (!changed) return shown;

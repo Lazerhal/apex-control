@@ -63,6 +63,18 @@ describe('the Reuse page', () => {
     assert.ok(page.asked.some(([method, url]) => method === 'DELETE' && url === '/api/reuse/a'));
   });
 
+  test('a form that was closed opens empty again', async () => {
+    const page = await show({ '/api/reuse': full });
+    const name = () => all(page.tree, n => n.type === 'input' && n.props.maxLength === 100)[0].props;
+    await page.press('Add entry');
+    name().onChange({ target: { value: 'Half typed' } });
+    await page.settle();
+    assert.equal(name().value, 'Half typed');
+    await page.press('Cancel');
+    await page.press('Add entry');
+    assert.equal(name().value, '');
+  });
+
   test('filters that fit nothing say so, and come off in one press', async () => {
     const page = await show({ '/api/reuse': full });
     const pick = async (label, value) => { one(page.tree, n => n.props['aria-label'] === label).props.onChange({ target: { value } }); await page.settle(); };
@@ -106,6 +118,7 @@ describe('the Machine page', () => {
   test('an address that names a part goes there once the part is on the page', async () => {
     assert.deepEqual((await show({}, '#alerts')).scrolled, ['alerts']);
     assert.deepEqual((await show({ '/api/machine/now': down }, '#alerts')).scrolled, []);
+    assert.deepEqual((await show({}, '#no-such-part')).scrolled, []);
     assert.deepEqual((await show({})).scrolled, []);
   });
 
