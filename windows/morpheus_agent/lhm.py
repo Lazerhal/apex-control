@@ -129,7 +129,8 @@ def scan(tree: dict) -> tuple[list[dict], list[dict]]:
                 kind, key = ID_KINDS.get(maker, "other"), sensor_id.rsplit("/", 2)[0]
             sort = str(node.get("Type") or "").lower() or GROUP_TYPES.get(group) \
                 or UNIT_TYPES.get(parsed[1])
-            found.append({"hardware": hw["name"], "key": key, "maker": maker, "kind": kind,
+            found.append({"id": sensor_id if isinstance(sensor_id, str) else None,
+                          "hardware": hw["name"], "key": key, "maker": maker, "kind": kind,
                           "node": hw["key"], "type": sort, "name": text, "value": parsed[0],
                           "unit": parsed[1]})
             return
@@ -160,6 +161,36 @@ def _pick(items: list[dict], names: tuple[str, ...]) -> dict | None:
         if name in by_name:
             return by_name[name]
     return None
+
+
+def _named_fans(all_sensors: list[dict], ignore: set[str]) -> list[tuple[str, dict]]:
+    """Every fan but the GPU's, with APEX's name for it: its label, and two with the same label get
+    _2, _3."""
+    out: dict[str, dict] = {}
+    for fan in all_sensors:
+        if fan["type"] != "fan" or fan["unit"] != "rpm" or fan["kind"] == "gpu" \
+                or fan["name"].lower() in ignore:
+            continue
+        base = slug(fan["name"]) or "fan"
+        name, n = f"fan.{base}.rpm", 1
+        while name in out:
+            n += 1
+            name = f"fan.{base}_{n}.rpm"
+        out[name] = fan
+    return list(out.items())
+
+
+def plain_id(sensor_id: str) -> str:
+    """A fan chip's sensor id without the chip's number, which LibreHardwareMonitor's newer versions
+    have and Fan Control's files don't: /lpc/nct6799d/0/fan/1 is /lpc/nct6799d/fan/1."""
+    return re.sub(r"^(/lpc/[^/]+)/\d+(/[a-z]+/\d+)$", r"\1\2", sensor_id.lower())
+
+
+def fan_ids(tree: dict, ignore_fans: tuple[str, ...] = ()) -> dict[str, str]:
+    """APEX's name for each of those fans, by its plain_id, which is also how Fan Control names a
+    fan's speed sensor. Older versions of LibreHardwareMonitor give no ids."""
+    ignore = {f.lower() for f in ignore_fans}
+    return {plain_id(fan["id"]): name for name, fan in _named_fans(scan(tree)[0], ignore) if fan["id"]}
 
 
 def readings(tree: dict, drive_letters: dict[str, str] | None = None,
@@ -204,16 +235,7 @@ def readings(tree: dict, drive_letters: dict[str, str] | None = None,
         fans = [f for f in gpu_sensors if f["type"] == "fan" and f["unit"] == "rpm"]
         if fans:
             out["gpu0.fan.rpm"] = fans[0]["value"]
-    # Every other fan, by its label: two with the same label get _2, _3
-    for fan in all_sensors:
-        if fan["type"] != "fan" or fan["unit"] != "rpm" or fan["kind"] == "gpu" \
-                or fan["name"].lower() in ignore:
-            continue
-        base = slug(fan["name"]) or "fan"
-        name, n = f"fan.{base}.rpm", 1
-        while name in out:
-            n += 1
-            name = f"fan.{base}_{n}.rpm"
+    for name, fan in _named_fans(all_sensors, ignore):
         out[name] = fan["value"]
     # Each drive by its own id, so two of the same model stay two (the second gets _2). Its
     # letter comes from drive_letters, by its id (e.g. /nvme/1) or its name

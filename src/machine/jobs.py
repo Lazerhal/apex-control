@@ -3,7 +3,7 @@ import logging
 
 from src.config import get_settings
 from src.db.session import AsyncSessionLocal
-from src.machine import alerts, store
+from src.machine import alerts, fan_watch, store
 from src.machine.collect import CollectorError, collect
 
 logger = logging.getLogger(__name__)
@@ -19,6 +19,13 @@ async def take_readings() -> None:
     readings, problems = await collect(settings.machine_disk_list)
     async with AsyncSessionLocal() as db:
         await store.save(db, readings)
+        if settings.fan_check:
+            try:
+                await store.save(db, await fan_watch.watch(db))
+            except Exception as e:  # the alerts on the readings themselves still go out
+                await db.rollback()
+                logger.exception("The fan watch failed")
+                problems.append(f"the fan watch failed ({type(e).__name__})")
         if settings.machine_alerts:
             await alerts.evaluate(db)
             if unsent := await alerts.tell_all(db):

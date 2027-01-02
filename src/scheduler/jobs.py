@@ -99,6 +99,11 @@ async def machine_readings() -> None:
     await take_readings()
 
 
+async def fan_check() -> str | None:
+    from src.machine.fan_check import run_job
+    return await run_job()
+
+
 async def machine_history() -> None:
     from src.machine.jobs import keep_history
     await keep_history()
@@ -286,6 +291,14 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
         # A minute late is no longer this minute's reading
         run=machine_readings, timeout_seconds=50, grace_seconds=60, module="sentinel", quiet=True),
+    JobSpec(
+        id="fan-check", name="Fan curve check",
+        description="Sets each Fan Control profile's temperatures against its targets and suggests "
+                    "what to change in its curves. It only suggests. Does nothing until "
+                    "APEX_MORPHEUS_KEY is set; off when FAN_CHECK is false.",
+        trigger=lambda tz: IntervalTrigger(minutes=15, timezone=tz),
+        # One call to the agent, a week of readings and at most a few messages
+        run=fan_check, timeout_seconds=120, grace_seconds=10 * 60, module="sentinel", quiet=True),
     JobSpec(
         id="machine-history", name="Machine history",
         description="Keeps each hour of machine readings as one row per sensor, and deletes "

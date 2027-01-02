@@ -4,6 +4,8 @@ import { ApiError, apiFetch } from '@/lib/api';
 import {
   type AgentStatus,
   type Chart,
+  type FanAdvice,
+  type FanOverview,
   type GpuStatus,
   type MachineAlert,
   type MachineHistory,
@@ -15,6 +17,7 @@ import {
   type ModeFiled,
   type PowerAction,
   type PowerStatus,
+  FAN_VERDICT,
   GROUP_LABELS,
   LEVEL_STYLE,
   LINE_COLORS,
@@ -32,11 +35,16 @@ import {
   describeSensor,
   detailOf,
   extrasNote,
+  fanHeatLine,
+  fanHeatOver,
   fanLightChoices,
+  fanResult,
   fmtTick,
+  fmtLimit,
   fmtReading,
   fmtValue,
   groupReadings,
+  isWatch,
   historyQuery,
   hoverPoints,
   isStale,
@@ -308,6 +316,122 @@ function FansLightsSection({ loadedAt }: { loadedAt: number }) {
             {row('Fans', 'fan_config', fans, 'No Fan Control configs in its settings yet (fan_control.configs).')}
             {row('Lights', 'rgb_profile', lights, 'No OpenRGB profiles in its settings yet (openrgb.profiles, after the device test).')}
             {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '4px 0 0' }}>{note}</p>}
+          </>
+        )}
+    </Section>
+  );
+}
+
+// The fan curve check: each Fan Control profile's temperatures, the changes APEX suggests and what
+// came of those already made. He makes them in Fan Control: nothing here changes a curve
+function FanCurvesSection({ loadedAt }: { loadedAt: number }) {
+  const [state, setState] = useState<FanOverview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [answering, setAnswering] = useState<string | null>(null);
+  const answeringNow = useRef(false);
+  const latestLoad = useRef(0);
+
+  const load = useCallback(() => {
+    const id = ++latestLoad.current;
+    return apiFetch('/api/machine/fans')
+      .then((fans: FanOverview) => { if (id === latestLoad.current) { setState(fans); setError(null); } })
+      .catch(e => { console.error(e); if (id === latestLoad.current) setError('The fan curve check could not be loaded.'); });
+  }, []);
+
+  useEffect(() => { load(); }, [load, loadedAt]);
+
+  async function answer(advice: FanAdvice, done: boolean) {
+    if (answeringNow.current) return;
+    answeringNow.current = true;
+    setAnswering(advice.id);
+    setNote(null);
+    try {
+      const fans: FanOverview = await apiFetch(`/api/machine/fans/${encodeURIComponent(advice.profile)}`, { method: 'POST', body: JSON.stringify({ done }) });
+      latestLoad.current++;  // a load still on its way is older than this answer
+      setState(fans);
+      setNote(done ? `Noted. ${advice.label} is checked again from now on.` : `Skipped. It isn\u2019t suggested again for ${advice.label} until its curves change.`);
+    } catch (e) {
+      setNote(e instanceof ApiError && e.detail ? e.detail : 'That could not be noted.');
+      load();
+    } finally {
+      answeringNow.current = false;
+      setAnswering(null);
+    }
+  }
+
+  const open = state?.advice.filter(a => a.state === 'open') ?? [];
+  const past = state?.advice.filter(a => a.state !== 'open') ?? [];
+  return (
+    <Section title="Fan curves" note="How warm each Fan Control profile lets the PC get in normal use, looked at every 15 minutes, and what to change in its curves. You make the changes in Fan Control; APEX only suggests. /fans in Austin shows the same.">
+      {/* A later load that failed: the last state stays, marked as possibly old */}
+      {state && error && <p role="alert" style={{ fontSize: '12px', color: 'var(--danger)', margin: '0 0 8px' }}>{error} This is what it showed last.</p>}
+      {!state ? <Empty>{error ?? 'Loading...'}</Empty>
+        : !state.enabled ? <Empty>The fan curve check is off (FAN_CHECK).</Empty>
+        : (
+          <>
+            {state.problem && <p style={{ fontSize: '12px', color: 'var(--warning)', margin: '0 0 8px' }}>{state.problem}</p>}
+            {state.profiles.length === 0 ? !state.problem && <Empty>Nothing looked at yet. The first look comes within 15 minutes.</Empty> : (
+              <>
+                <div style={{ fontSize: '13px', marginBottom: '10px', color: 'var(--text-secondary)' }}>
+                  {state.active
+                    ? <>On now: <b>{state.active.label ?? 'a profile APEX does not know'}</b></>
+                    : 'Which profile is on isn\u2019t known until you switch to a mode once.'}
+                  {state.looked_at && ` · looked at ${ago(state.looked_at, loadedAt)}`}
+                </div>
+                {open.map(a => (
+                  <div key={a.id} style={{ ...card, borderColor: 'var(--warning)', marginBottom: '12px' }}>
+                    <div style={{ fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>{a.label}: change this in Fan Control</div>
+                    {a.why.map(w => <div key={w} style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.5 }}>{w}</div>)}
+                    <ol style={{ margin: '8px 0', paddingLeft: '20px', listStyle: 'decimal', fontSize: '13px', lineHeight: 1.6, overflowWrap: 'anywhere' }}>
+                      {a.changes.map(c => <li key={c}>{c}</li>)}
+                    </ol>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <button onClick={() => answer(a, true)} disabled={answering !== null} style={{ ...smallButton, cursor: answering ? 'wait' : 'pointer' }}>I made it</button>
+                      <button onClick={() => answer(a, false)} disabled={answering !== null} style={{ ...smallButton, cursor: answering ? 'wait' : 'pointer' }}>Skip it</button>
+                      <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Once Fan Control saves it, it is seen without a press. Suggested {ago(a.at, loadedAt)}.</span>
+                    </div>
+                  </div>
+                ))}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '12px' }}>
+                  {state.profiles.map(p => {
+                    const verdict = FAN_VERDICT[p.verdict] ?? FAN_VERDICT.watching;
+                    return (
+                      <div key={p.name} style={card}>
+                        <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '4px' }}>
+                          <span style={{ flex: 1, fontSize: '13px', fontWeight: 600 }}>{p.label}</span>
+                          <span style={{ fontSize: '12px', color: verdict.color }}>{verdict.label}</span>
+                        </div>
+                        {p.heat.map(h => (
+                          <div key={h.part} style={{ fontSize: '12px', lineHeight: 1.6, color: fanHeatOver(h) ? 'var(--warning)' : 'var(--text-secondary)' }}>{fanHeatLine(h)}</div>
+                        ))}
+                        {p.verdict !== 'change' && p.verdict !== 'good' && <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px', lineHeight: 1.5 }}>{p.summary}</div>}
+                      </div>
+                    );
+                  })}
+                </div>
+                {past.length > 0 && (
+                  <div style={{ overflowX: 'auto', marginTop: '12px' }}>
+                    <table style={table}>
+                      <thead><tr><th style={th}>Profile</th><th style={th}>Change</th><th style={th}>What came of it</th></tr></thead>
+                      <tbody>
+                        {past.map(a => (
+                          <tr key={a.id}>
+                            <td style={{ ...td, whiteSpace: 'nowrap' }}>{a.label}</td>
+                            <td style={{ ...td, overflowWrap: 'anywhere' }}>{a.changes.map(c => <div key={c}>{c}</div>)}</td>
+                            <td style={td}>
+                              {a.state_words}{a.closed_at ? `, ${ago(a.closed_at, loadedAt)}` : ''}
+                              {fanResult(a) && <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{fanResult(a)}</div>}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            )}
+            {note && <p role="status" style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: '10px 0 0' }}>{note}</p>}
           </>
         )}
     </Section>
@@ -767,7 +891,7 @@ export default function MachinePage() {
               {/* An open alert can be back under its limit and still waiting to clear, so it says
                   how long it has been open, not how long it has been over */}
               {alertTitle(a, rules)}: now <b style={{ fontFamily: 'var(--mono)' }}>{fmtReading(a.sensor, a.value, describeUnit(a.sensor, rules, now))}</b>,
-              limit {fmtReading(a.sensor, a.threshold, describeUnit(a.sensor, rules, now))}, open for {lasted(a.started_at, null, loadedAt)}
+              {!isWatch(a.sensor) && ` limit ${fmtLimit(a.sensor, a.threshold, describeUnit(a.sensor, rules, now))},`} open for {lasted(a.started_at, null, loadedAt)}
             </div>
           ))}
         </div>
@@ -853,6 +977,7 @@ export default function MachinePage() {
 
       <ModeSection loadedAt={loadedAt} />
       <FansLightsSection loadedAt={loadedAt} />
+      <FanCurvesSection loadedAt={loadedAt} />
 
       <PowerSection loadedAt={loadedAt} />
 
@@ -882,7 +1007,7 @@ export default function MachinePage() {
                         <div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{a.sensor}</div>
                       </td>
                       <td style={num}>{fmtReading(a.sensor, a.peak, unit)}</td>
-                      <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtReading(a.sensor, a.threshold, unit)}</td>
+                      <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtLimit(a.sensor, a.threshold, unit)}</td>
                       <td style={{ ...td, whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
                         {new Date(a.started_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
                       </td>
@@ -906,9 +1031,9 @@ export default function MachinePage() {
                 {rules.map(r => (
                   <tr key={r.id}>
                     <td style={td}>{ruleTitle(r)}<div style={{ fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--mono)' }}>{r.sensors}</div></td>
-                    <td style={num}>{fmtReading(r.sensors, r.over, r.unit)}</td>
-                    <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtReading(r.sensors, r.clear, r.unit)}</td>
-                    <td style={{ ...td, color: 'var(--text-secondary)' }}>{r.minutes} minutes in a row</td>
+                    <td style={num}>{fmtLimit(r.sensors, r.over, r.unit)}</td>
+                    <td style={{ ...num, color: 'var(--text-muted)' }}>{fmtLimit(r.sensors, r.clear, r.unit)}</td>
+                    <td style={{ ...td, color: 'var(--text-secondary)' }}>{r.minutes} {r.minutes === 1 ? 'minute' : 'minutes in a row'}</td>
                   </tr>
                 ))}
               </tbody>
