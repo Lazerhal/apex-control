@@ -15,7 +15,8 @@ from src.api.routers import (decisions, kill_score, prompt_archive, prototype_sc
 from src.api.routers import auth as auth_router
 from src.api.routers import workflow
 from src.api.routers import claude_tokens, credit_watchdog, gpu_backlog, ledger
-from src.api.routers import austin, friction, grok, idea_intake, idea_scores, weekly
+from src.api.routers import (austin, connector, friction, grok, idea_intake, idea_scores,
+                             ventures, weekly)
 from src.auth import get_current_user, get_current_user_bot_or_morpheus, get_current_user_or_bot
 from src.scheduler.service import scheduler_running
 
@@ -79,6 +80,8 @@ app.add_middleware(
 app.include_router(auth_router.router)
 # Claude Code's metrics: its own key (APEX_CLAUDE_OTEL_KEY), checked by the route itself
 app.include_router(claude_tokens.otel_router)
+# Claude sessions on this PC: its own two keys (APEX_CONNECTOR_*_KEY), checked by the route itself
+connector.add_to(app)
 
 # Protected routes — require valid session token
 app.include_router(projects.router, dependencies=[Depends(get_current_user_or_bot)])
@@ -97,6 +100,7 @@ app.include_router(idea_specs.router, dependencies=[Depends(get_current_user_or_
 app.include_router(idea_repos.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(idea_gates.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(workflow.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(ventures.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(dashboard.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(costs.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(claude_tokens.router, dependencies=[Depends(get_current_user_or_bot)])

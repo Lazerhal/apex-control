@@ -16,7 +16,7 @@ from telegram.ext import (
     ContextTypes, filters
 )
 from src import approval_rules, log_safety
-from src.telegram_bot import intake, plain, sending
+from src.telegram_bot import intake, plain, sending, ventures
 from src.config import get_settings
 from src.forge_rules import CANCELLABLE_FROM_TELEGRAM, PROJECT_KEY_PATTERN
 from src.grok_rules import MAX_DECIDED, LessonRefProblem, lesson_ids
@@ -88,6 +88,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/approve <A-n> [note] — approve a request\n"
         "/reject <A-n> [reason] — reject a request\n"
         "/confirm <A-n> <code> — finish approving an L3 request (within 60 seconds)\n"
+        "/ventures — drafts of posts and emails for your OK; /ventures <A-n> gives you one to copy\n"
         "/promote <type> — move an action type up a level after a clean record\n"
         "/pause [reason] — no new builds, no overnight batch, nothing approved automatically\n"
         "/resume — go on after /pause\n"
@@ -97,6 +98,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/gpu clear — let GPU work go on\n"
         "/mode — the machine modes and the last one switched to\n"
         "/mode normal|quiet|covert|high [reason] — switch the PC's mode (you approve it)\n"
+        "/fans — how each fan profile does, and what to change in it\n"
+        "/fans done|skip <mode> — you made the change, or won't\n"
         "/shutdown [reason] — shut the PC down (you approve, then confirm a code)\n"
         "/reboot [reason] — restart the PC (you approve, then confirm a code)\n"
         "/ups — the UPS, a power outage and the last power events\n"
@@ -105,6 +108,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/scout live <question> — Grok, with live web and X search\n"
+        "/scout growth <KEY> — where a live project's audience is\n"
+        "/scout competitors <KEY> — what its competitors offer, ask and changed\n"
         "/today — today's and tomorrow's calendar events\n"
         "/inbox — the 10 newest emails (read-only)\n"
         "/brief — the morning brief now\n"
@@ -402,16 +407,16 @@ async def new_idea(title: str, description: str) -> str:
 
 async def known_idea(update: Update, text: str) -> str | None:
     """The reply to /idea <ref> ..., or None when the text is a new idea. A first word such as
-    "facade" reads as a ref too: it is one only if an idea has it, the next word goes with a ref, and
-    there is no bar, which makes it a title.
-    With a digit in it, it is no word: then a slip is said to be one, and never logged as an idea."""
+    "facade" reads as a ref too: it is one only if an idea has it and there is no bar, which makes it a
+    title. Few ideas have a ref with letters only, so one that fits is rather that idea than chance: then
+    a slip in the next word is said to be one, and never logged as an idea."""
     global asked_about_idea
     words = text.split(maxsplit=2)
     if not words or not intake.REF.fullmatch(words[0].lower()):
         return None
     action = words[1].lower().rstrip(":,") if len(words) > 1 else None
     is_word = not any(map(str.isdigit, words[0]))
-    if is_word and ("|" in text or action not in (None, intake.ASK, intake.STOP, *intake.WORDS)):
+    if is_word and "|" in text:
         return None
     try:
         idea = by_ref(await api_json("GET", "/api/ideas", "fetch the ideas"), words[0], "idea")
@@ -419,12 +424,17 @@ async def known_idea(update: Update, text: str) -> str | None:
         if action is None or intake.names_an_idea(text) and not is_word:
             raise
         return None
+    except ManyHaveRef:
+        if is_word and action not in (None, intake.ASK, intake.STOP, *intake.WORDS):
+            return None  # it names no idea, so it is a word after all
+        raise
     ref, path = short_ref(idea["id"]), f"/api/ideas/{idea['id']}/intake"
     if action is None:
         return intake.idea_text(idea, ref)
     if action not in (intake.ASK, intake.STOP, *intake.WORDS):
+        new = " If that was a new idea, send it with a title: /idea <title> | <description>" if is_word else ""
         return (f"{words[0]} is the idea {one_line(idea['title'])}, and I don't know "
-                f"\"{one_line(action, 40)}\". Nothing was changed.\n\n{intake.USAGE}")
+                f"\"{one_line(action, 40)}\". Nothing was changed.{new}\n\n{intake.USAGE}")
     if (action in intake.WORDS) != (len(words) == 3):
         return intake.USAGE
     if is_edit(update):
@@ -1030,7 +1040,9 @@ def approval_notice(req: dict) -> str:
         origin += f", project {req['project_key']}"
     lines.append(origin)
     description = (req.get("description") or "").strip()
-    if description:
+    if ventures.is_draft(req):
+        lines += ["", ventures.in_notice(req)]
+    elif description:
         if len(description) > APPROVAL_DESCRIPTION_CHARS:
             description = description[:APPROVAL_DESCRIPTION_CHARS - 1].rstrip() + "…"
         lines += ["", description]
@@ -1098,7 +1110,35 @@ async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(f"{req['key']} marked as seen: {one_line(req['title'])}. "
                                  "APEX does not act on it; it is yours to do.")
     else:
-        await message.reply_text(f"{req['key']} approved: {one_line(req['title'])}")
+        await message.reply_text(f"{req['key']} approved: {one_line(req['title'])}"
+                                 + (f"\n{ventures.approved(req)}" if ventures.is_draft(req) else ""))
+
+
+@owner_only
+async def cmd_ventures(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ventures' drafts (src/ventures): the list, one with its words to copy, or other words for it."""
+    message = update.effective_message
+    words = (message.text or "").split(None, 3)  # the new words keep their line breaks
+    replies = [ventures.USAGE]
+    try:
+        ref = approval_ref(words[1]) if len(words) > 1 else None
+        part = {"edit": "text", "subject": "subject"}.get(words[2].lower()) if len(words) == 4 else None
+        if len(words) == 1:
+            replies = [ventures.listed(await api_json("GET", "/api/ventures/drafts", "fetch the drafts"))]
+        elif ref and len(words) == 2:
+            replies = [*ventures.one(await api_json("GET", f"/api/ventures/drafts/{ref}", "fetch the draft"))]
+        elif ref and part and is_edit(update):
+            replies = [NOT_DECIDED_ON_EDIT]
+        elif ref and part:
+            draft = await api_json("PATCH", f"/api/ventures/drafts/{ref}", "change the draft", owner=True,
+                                   json={part: words[3].strip()})
+            replies = [f"{ref} has your words now and still waits. /ventures {ref} shows it · /approve {ref}"
+                       if draft["version"] > 1 else f"{ref} says that already."]
+    except ApiProblem as e:
+        replies = [str(e)]
+    for reply in replies:
+        for piece in split_message(reply):
+            await message.reply_text(piece, disable_web_page_preview=True)
 
 
 @owner_only
@@ -1328,6 +1368,66 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(str(e))
         return
     await message.reply_text(mode_filed_reply(mode.label, filed))
+
+
+FANS_USAGE = ("Usage:\n/fans — how each fan profile does, and what to change in it\n"
+              "/fans done normal|quiet|covert|high — you made its change, and I didn't notice\n"
+              "/fans skip normal|quiet|covert|high — you won't make it")
+
+
+def fans_reply(state: dict) -> str:
+    if not state["enabled"]:
+        return "The fan check is off (FAN_CHECK in APEX's .env)."
+    lines = [state["problem"]] if state.get("problem") else []
+    on = state.get("active")
+    if on:
+        lines.append(f"On now: {on['label'] or 'a profile APEX does not know'}")
+    elif state["profiles"]:
+        lines.append("I don't know which profile is on until you pick a mode once (/mode).")
+    for profile in state["profiles"]:
+        heat = [f"{h['label']} {h['load_c']:.0f}°C" for h in profile["heat"] if h["load_c"] is not None]
+        lines.append(f"\n{profile['label']}: {profile['summary']}"
+                     + (f" Under load: {', '.join(heat)}." if heat else ""))
+        for advice in state["advice"]:
+            if advice["profile"] == profile["name"] and advice["state"] == "open":
+                lines += [f"{n}. {text}" for n, text in enumerate(advice["changes"], 1)]
+    # What came of the last few, as on the Machine page
+    past = [a for a in state["advice"] if a["state"] != "open"][:3]
+    for n, advice in enumerate(past):
+        lines.append(("\nLast changes:\n" if n == 0 else "") + f"• {advice['label']}: {advice['state_words']}."
+                     + (f" {advice['after']}." if advice["after"] else
+                        " I measure it once the PC has been under load again." if advice["checking"] else ""))
+    if not state["profiles"] and not state.get("problem"):
+        lines.append("Nothing looked at yet: the first look comes within 15 minutes.")
+    return "\n".join(lines).strip()
+
+
+@owner_only
+async def cmd_fans(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from src.machine import modes
+    message = update.effective_message
+    words = (message.text or "").split()[1:]
+    if words and is_edit(update):
+        await message.reply_text(NOT_DECIDED_ON_EDIT)
+        return
+    try:
+        if not words:
+            await send_parts(message, fans_reply(await api_json("POST", "/api/machine/fans/look",
+                                                                "look at the fans", check_first="")))
+            return
+        mode = modes.find(" ".join(words[1:])) if len(words) > 1 else None
+        if words[0].lower() not in ("done", "skip") or mode is None:
+            await message.reply_text(FANS_USAGE)
+            return
+        done = words[0].lower() == "done"
+        await api_json("POST", f"/api/machine/fans/{mode.fan_config}", "note that", owner=True,
+                       check_first=" /fans shows whether it was noted.", json={"done": done})
+    except ApiProblem as e:
+        await message.reply_text(str(e))
+        return
+    await message.reply_text(
+        f"Noted. I check {mode.label} again from now on and tell you what it did." if done else
+        f"Skipped. I won't suggest that again for {mode.label} until its curves change.")
 
 
 # /shutdown and /reboot: (API action, what it does in a few words, its type)
@@ -1886,6 +1986,10 @@ class NoSuchRef(ApiProblem):
     """Nothing has the ref that was given."""
 
 
+class ManyHaveRef(ApiProblem):
+    """More than one item has the ref that was given."""
+
+
 async def api_json(method: str, path: str, what: str, owner: bool = False,
                    check_first: str | None = None, timeout: float = 10, **kwargs):
     """The API's answer as data. `what` says in the error what did not work: "add the note".
@@ -2259,7 +2363,7 @@ def by_ref(items: list[dict], ref: str, what: str) -> dict:
     if not found:
         raise NoSuchRef(f"No {what} {wanted}.")
     if len(found) > 1:
-        raise ApiProblem(f"More than one {what} starts with {wanted}: give more of its id.")
+        raise ManyHaveRef(f"More than one {what} starts with {wanted}: give more of its id.")
     return found[0]
 
 
@@ -2963,6 +3067,7 @@ SCOUT_USAGE = ("Usage:\n/scout <question> — research a question on the web\n"
                "/scout private <question> — offline: the local model only, no search\n"
                "/scout live <question> — Grok, with live web and X search (only the question "
                "goes to Grok)\n"
+               "/scout growth <KEY> or /scout competitors <KEY>: a scan of a live project\n"
                "(\"private\" among the first words always means offline)")
 SCOUT_OFFLINE_MARK = "Offline answer, no sources (local model, no web search)."
 SCOUT_GROK_MARK = "Answered by Grok, with live web and X search."
@@ -2994,6 +3099,10 @@ def split_message(text: str, limit: int = TELEGRAM_MAX_CHARS) -> list[str]:
     return pieces
 
 
+# A scan is a word and a key, and nothing else: "/scout growth hacks for a newsletter" is a question
+SCOUT_SCAN = re.compile(r"(growth|competitors?)\s+([A-Z]{2,5})", re.IGNORECASE)
+
+
 def scout_reply(result: dict, live: bool = False) -> str:
     lines = [SCOUT_OFFLINE_MARK + "\n"] if result.get("offline") else []
     if result.get("provider_used") == "grok":
@@ -3012,6 +3121,29 @@ def scout_reply(result: dict, live: bool = False) -> str:
                   for n, s in enumerate(sources, 1)]
     lines.append(f"\n(answered by {result.get('provider_used', 'unknown')})")
     return "\n".join(lines)
+
+
+async def _scout_scan(message, kind: str, key: str) -> bool:
+    """Starts a scan; what comes of it follows as a message of its own. False when the word isn't a
+    project's key: then it was a question ("/scout growth rates")."""
+    import httpx
+    kind = "growth" if kind == "growth" else "competitors"
+    try:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            res = await client.post(f"{API_URL}/api/scout/scans", headers=_api_headers(), timeout=30,
+                                    json={"project": key, "kind": kind, "tell": True})
+    except Exception as e:
+        logger.error("Scout scan request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return True
+    if res.status_code == 404:
+        return False
+    if res.status_code != 202:
+        await message.reply_text(_detail(res) or f"Scout could not start the scan ({res.status_code}).")
+        return True
+    await message.reply_text(f"Looking for {'places for' if kind == 'growth' else 'competitors of'} {key}. "
+                             "This takes some minutes: I'll send what comes of it.")
+    return True
 
 
 @owner_only
@@ -3034,6 +3166,9 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     live = live and not sensitive
     if not question:
         await message.reply_text(SCOUT_USAGE)
+        return
+    if not sensitive and not live and (scan := SCOUT_SCAN.fullmatch(question)) \
+            and await _scout_scan(message, scan[1].lower(), scan[2].upper()):
         return
     await message.reply_text("Answering offline with the local model..." if sensitive
                              else "Asking Grok, with live web and X search..." if live
@@ -4231,11 +4366,13 @@ COMMANDS = {
     "approve": (cmd_approve, True),
     "reject": (cmd_reject, True),
     "confirm": (cmd_confirm, True),
+    "ventures": (cmd_ventures, True),
     "promote": (cmd_promote, True),
     "pause": (cmd_pause, True),
     "resume": (cmd_resume, True),
     "gpu": (cmd_gpu, True),
     "mode": (cmd_mode, True),
+    "fans": (cmd_fans, True),
     "shutdown": (cmd_shutdown, True),
     "reboot": (cmd_reboot, True),
     "ups": (cmd_ups, True),
