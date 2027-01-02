@@ -494,6 +494,13 @@ describe('the scene', () => {
     assert.equal(mixed.filter(c => c !== 'ffffff').length, 6);
     assert.deepEqual(colors({ 'project:EXS': 15, '': 40 }), mixed);
   });
+  test('many projects on one line still keep to 24 dots, and none is left out', () => {
+    const projects = Array.from({ length: 12 }, (_, i) => project(`P${i}`, { color: i }));
+    const lately = Object.fromEntries([['', 500], ...projects.map(p => [p.id, 1])]);
+    const { dots } = still(mapOf({ projects, links: [link('core', 'oracle', 512, 0, { lately })] })).scene.lines.get('core>oracle');
+    assert.equal(dots.length, 24);
+    assert.equal(new Set(dots.map(d => d.color.getHexString())).size, 13);
+  });
   test('a dot keeps its place when another comes', () => {
     const offsets = count => still(mapOf({ links: [link('core', 'oracle', 9, 0, { lately: { '': count } })] })).scene.lines.get('core>oracle').dots.map(d => d.offset);
     assert.deepEqual(offsets(3).slice(0, 2), offsets(2));
@@ -581,6 +588,20 @@ describe('the scene', () => {
     h.scene.select('oracle');
     assert.equal(h.run(5000), 1);
     assert.equal(h.scene.view.far, 7.5);
+  });
+  test('picked in a narrow picture, all of it fits', () => {
+    const h = still();
+    Object.assign(h.box, { clientWidth: 360, clientHeight: 780 });
+    h.resize();
+    h.scene.select('core');
+    h.run();
+    const { camera } = h.scene;
+    const edge = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0).multiplyScalar(scene.CORE_SIZE).project(camera);
+    assert.ok(Math.abs(edge.x) < 0.9, `${edge.x}`);
+    Object.assign(h.box, { clientWidth: 1000, clientHeight: 560 }); // turned on its side
+    h.resize();
+    h.run();
+    assert.equal(h.scene.view.far, 9);
   });
   test('a picked project that finds another place is followed there', () => {
     const h = still(withShop([]));

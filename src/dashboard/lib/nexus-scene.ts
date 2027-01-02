@@ -449,6 +449,8 @@ export class NexusScene {
       place, color: this.nodes.get(project)?.color ?? WHITE,
       dots: all <= MAX_DOTS ? count : Math.max(1, Math.floor((count / all) * MAX_DOTS)), // too many: each its share
     }));
+    // At least one each can come to more than that: the biggest give way
+    for (let over = groups.reduce((sum, g) => sum + g.dots, 0) - MAX_DOTS; over > 0; over--) groups.reduce((a, b) => (b.dots > a.dots ? b : a)).dots--;
     if (link.running) groups.push({ place: 50, color: to.kind === 'project' ? to.color : WHITE, dots: RUNNING_DOTS });
     // Spread by the golden ratio: a dot keeps its place when another comes or goes
     return groups.flatMap(({ place, color, dots }) => Array.from({ length: dots }, (_, i): Dot => ({
@@ -627,7 +629,7 @@ export class NexusScene {
       return;
     }
     goal.to.copy(node.at);
-    goal.far = NEAR[node.kind];
+    goal.far = this.nearFar(node);
     goal.tilt = 0.25;
     // From outside, with the rest of the map behind it, by the shorter way round
     goal.turn = null;
@@ -635,6 +637,17 @@ export class NexusScene {
       const way = Math.atan2(node.at.x, node.at.z) + 0.35 - this.view.turn;
       goal.turn = this.view.turn + Math.atan2(Math.sin(way), Math.cos(way));
     }
+  }
+
+  // Farther back in a narrow picture, so that all of it still fits the width
+  private nearFar(node: Node): number {
+    return NEAR[node.kind] * Math.max(1, 0.9 / (this.freeWidth() / Math.max(1, this.box.clientHeight)));
+  }
+
+  // What the numbers at the sides leave free, in pixels
+  private freeWidth(): number {
+    const width = this.box.clientWidth;
+    return Math.max(1, width * 0.3, width - 2 * this.aside);
   }
 
   // One step nearer to where the camera is going. Returns whether it is still on its way
@@ -660,8 +673,9 @@ export class NexusScene {
     if (!width || !height) return;
     const spots = [...this.nodes.values()].map(({ at }): Spot => [at.x, at.y, at.z]);
     const first = this.view.far === 0;
-    this.allFar = cameraDistance(spots, Math.max(width * 0.3, width - 2 * this.aside), height);
-    if (!this.selected || first) this.goal.far = this.allFar;
+    this.allFar = cameraDistance(spots, this.freeWidth(), height);
+    const picked = this.selected ? this.nodes.get(this.selected) : undefined;
+    this.goal.far = picked ? this.nearFar(picked) : this.allFar;
     if (first) this.view.far = this.allFar;
   }
 

@@ -183,6 +183,14 @@ export default function MapPage() {
   const controls = map && draw && (
     <>
       {draw.offer && <button style={button} onClick={() => setAllowed(was => ({ ...was, [draw.offer as string]: true }))}>Show 3D anyway</button>}
+      {/* In full screen there is no list to pick from with the keyboard, or with a finger on a small map */}
+      {full && (
+        <select aria-label="Go to a module or project" value={selected ?? ''} onChange={e => setSelected(e.target.value || null)} style={{ ...button, background: '#05080F', maxWidth: '100%' }}>
+          <option value="">Go to</option>
+          <optgroup label="Modules">{map.modules.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</optgroup>
+          {map.projects.length > 0 && <optgroup label="Projects">{map.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>}
+        </select>
+      )}
       {draw.show && mine && <button style={button} onClick={() => setSelected(null)}>Back to the whole map</button>}
       {draw.show && (draw.moving || still) && <button style={button} onClick={() => stop(!still)}>{still ? 'Let it move' : 'Stand still'}</button>}
       {full ? <button ref={leave} style={button} onClick={closeFull}>Leave full screen</button> : <button style={button} onClick={openFull}>Full screen</button>}
@@ -221,7 +229,7 @@ export default function MapPage() {
                   <p style={{ position: 'absolute', top: 0, left: 0, right: 0, margin: 0, padding: '14px 16px', textAlign: 'center', color: map.numbers.waiting ? WAITING_COLOR : 'var(--text-secondary)' }}>{headline(map)}</p>
                 )}
                 <div style={{ position: 'absolute', bottom: '1.2em', left: sides, right: sides, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.9em', pointerEvents: 'none' }}>
-                  {mine && draw.show && (
+                  {mine && (
                     <div role="status" style={{ textAlign: 'center', padding: '0 1em', textShadow: '0 0 6px #05080F, 0 0 12px #05080F' }}>
                       <b style={{ fontWeight: 600, color: mine.color }}>{mine.name}</b>: {mine.words}
                       <span style={{ display: 'block', color: 'var(--text-secondary)' }}>{linkWords(mine.id, map).join('. ') || 'No traffic'}</span>
