@@ -117,15 +117,14 @@ export function statusOptions(ideas: Pick<Idea, 'status'>[], picked = 'all'): st
 }
 
 export function filterIdeas<T extends Idea>(ideas: T[], filter: { status: string; search: string }): T[] {
-  const needle = filter.search.trim().toLowerCase();
+  const words = filter.search.toLowerCase().split(/\s+/).filter(Boolean);
   return ideas.filter(idea => {
     if (filter.status !== 'all' && idea.status !== filter.status) return false;
-    if (!needle) return true;
-    return (
-      idea.title.toLowerCase().includes(needle) ||
-      idea.raw_description.toLowerCase().includes(needle) ||
-      (idea.recommendation ?? '').toLowerCase().includes(needle)
-    );
+    if (words.length) {
+      const text = [idea.title, idea.raw_description, idea.recommendation ?? ''].join(' ').toLowerCase();
+      if (!words.every(w => text.includes(w))) return false;
+    }
+    return true;
   });
 }
 
