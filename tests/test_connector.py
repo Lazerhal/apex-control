@@ -502,7 +502,8 @@ def test_addresses_at_home_are_hidden(address, hidden):
     assert said == f"See http://{home if hidden else address}:8123/x."
 
 
-@pytest.mark.parametrize("text", ["at 12:30:45", "std::face::cd", "a1b2c3:feed::", "fe:80:00:11:22:33", "fdab:12 of them"])
+@pytest.mark.parametrize("text", [
+    "at 12:30:45", "std::face::cd", "a1b2c3:feed::", "fe:80:00:11:22:33", "fdab:12 of them"])
 def test_what_only_looks_like_an_address_stays(text):
     assert reading.shown(text) == text
 
@@ -596,14 +597,15 @@ async def test_a_long_list_within_one_task_is_cut_and_says_so(pc, client, apx):
     """A row can't be asked for in parts, so what it holds has to fit."""
     task = (await client.post(f"/api/projects/{apx}/tasks", json={"title": "Waits"})).json()
     waits = [f"{n} " + "é" * 1_900 for n in range(40)]
-    assert (await client.patch(f"/api/projects/{apx}/tasks/{task['id']}", json={"blocked_by": waits})).status_code == 200
+    path = f"/api/projects/{apx}/tasks/{task['id']}"
+    assert (await client.patch(path, json={"blocked_by": waits})).status_code == 200
     for whole, most in ((False, 10_000), (True, 30_000)):
         text, _ = await call(pc, "list_tasks", limit=1, whole_texts=whole)
         assert len(text) < most
         given = json.loads(text)["tasks"][0]["blocked_by"]
         assert 1 < len(given) < 40 and given[:-1] == waits[:len(given) - 1]
         assert given[-1] == f"({41 - len(given)} more left out)"
-    await client.patch(f"/api/projects/{apx}/tasks/{task['id']}", json={"blocked_by": ["T-1", "T-2"]})
+    await client.patch(path, json={"blocked_by": ["T-1", "T-2"]})
     assert (await read(pc, "list_tasks"))["tasks"][0]["blocked_by"] == ["T-1", "T-2"]
 
 
