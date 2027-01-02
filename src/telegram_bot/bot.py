@@ -107,6 +107,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/scout <question> — research a question on the web\n"
         "/scout private <question> — offline: the local model only, no search\n"
         "/scout live <question> — Grok, with live web and X search\n"
+        "/scout growth <KEY> — where a live project's audience is\n"
+        "/scout competitors <KEY> — what its competitors offer, ask and changed\n"
         "/today — today's and tomorrow's calendar events\n"
         "/inbox — the 10 newest emails (read-only)\n"
         "/brief — the morning brief now\n"
@@ -3034,6 +3036,7 @@ SCOUT_USAGE = ("Usage:\n/scout <question> — research a question on the web\n"
                "/scout private <question> — offline: the local model only, no search\n"
                "/scout live <question> — Grok, with live web and X search (only the question "
                "goes to Grok)\n"
+               "/scout growth <KEY> or /scout competitors <KEY>: a scan of a live project\n"
                "(\"private\" among the first words always means offline)")
 SCOUT_OFFLINE_MARK = "Offline answer, no sources (local model, no web search)."
 SCOUT_GROK_MARK = "Answered by Grok, with live web and X search."
@@ -3065,6 +3068,10 @@ def split_message(text: str, limit: int = TELEGRAM_MAX_CHARS) -> list[str]:
     return pieces
 
 
+# A scan is a word and a key, and nothing else: "/scout growth hacks for a newsletter" is a question
+SCOUT_SCAN = re.compile(r"(growth|competitors?)\s+([A-Z]{2,5})", re.IGNORECASE)
+
+
 def scout_reply(result: dict, live: bool = False) -> str:
     lines = [SCOUT_OFFLINE_MARK + "\n"] if result.get("offline") else []
     if result.get("provider_used") == "grok":
@@ -3083,6 +3090,29 @@ def scout_reply(result: dict, live: bool = False) -> str:
                   for n, s in enumerate(sources, 1)]
     lines.append(f"\n(answered by {result.get('provider_used', 'unknown')})")
     return "\n".join(lines)
+
+
+async def _scout_scan(message, kind: str, key: str) -> bool:
+    """Starts a scan; what comes of it follows as a message of its own. False when the word isn't a
+    project's key: then it was a question ("/scout growth rates")."""
+    import httpx
+    kind = "growth" if kind == "growth" else "competitors"
+    try:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            res = await client.post(f"{API_URL}/api/scout/scans", headers=_api_headers(), timeout=30,
+                                    json={"project": key, "kind": kind, "tell": True})
+    except Exception as e:
+        logger.error("Scout scan request error: %s", type(e).__name__)
+        await message.reply_text("Could not reach the APEX API.")
+        return True
+    if res.status_code == 404:
+        return False
+    if res.status_code != 202:
+        await message.reply_text(_detail(res) or f"Scout could not start the scan ({res.status_code}).")
+        return True
+    await message.reply_text(f"Looking for {'places for' if kind == 'growth' else 'competitors of'} {key}. "
+                             "This takes some minutes: I'll send what comes of it.")
+    return True
 
 
 @owner_only
@@ -3105,6 +3135,9 @@ async def cmd_scout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     live = live and not sensitive
     if not question:
         await message.reply_text(SCOUT_USAGE)
+        return
+    if not sensitive and not live and (scan := SCOUT_SCAN.fullmatch(question)) \
+            and await _scout_scan(message, scan[1].lower(), scan[2].upper()):
         return
     await message.reply_text("Answering offline with the local model..." if sensitive
                              else "Asking Grok, with live web and X search..." if live
