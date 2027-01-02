@@ -159,24 +159,22 @@ def _as_project(known: Known, build: str) -> Standing:
     if project is None or not project.key:
         return Standing("closed", None, "It became a project that is deleted now.")
     key = project.key
-    if project.stage in first_build.OVER:
-        return Standing("closed", None, f"Its project {key} is {project.stage}.")
     alive = [cr for cr in known.builds if cr.status not in first_build.GAVE_UP]
-
-    def lost(now: ChangeRequest | None = None) -> tuple[str, ...]:
-        return tuple(cr.key for cr in known.builds
-                     if cr.status in first_build.GAVE_UP and (now is None or cr.number < now.number))
-    if merged := next((cr for cr in alive if cr.status == "merged"), None):
+    merged = next((cr for cr in alive if cr.status == "merged"), None)
+    cr = merged or next((cr for cr in alive if cr.status in ("review", "approved")), None) or next(iter(alive), None)
+    builds = {"build": cr and cr.key, "lost": tuple(
+        one.key for one in known.builds if one.status in first_build.GAVE_UP and (not cr or one.number < cr.number))}
+    if project.stage in first_build.OVER:
+        return Standing("closed", None, f"Its project {key} is {project.stage}.", **builds)
+    if merged:
         return Standing("built", None, f"It is {key} now, and its first build is merged ({merged.key}).",
-                        f"/forge {key} <what to change> asks for more", url=merged.pr_url, build=merged.key,
-                        lost=lost(merged))
-    if cr := next((cr for cr in alive if cr.status in ("review", "approved")), None):
+                        f"/forge {key} <what to change> asks for more", url=merged.pr_url, **builds)
+    if cr and cr.status in ("review", "approved"):
         return Standing("build", YOU, f"{cr.key} is built, and its pull request waits for you.",
                         f"Look at it, and merge it on GitHub: {cr.pr_url}" if cr.pr_url else None, url=cr.pr_url,
-                        build=cr.key, lost=lost(cr))
-    if alive:
-        return Standing("build", APEX, f"Forge has its first build, {alive[0].key} ({alive[0].status}).",
-                        build=alive[0].key, lost=lost(alive[0]))
+                        **builds)
+    if cr:
+        return Standing("build", APEX, f"Forge has its first build, {cr.key} ({cr.status}).", **builds)
     # Not one that a deleted project of the same idea left behind
     requests = {kind: req for kind, req in known.requests.items()
                 if (req.proposed_action or {}).get("project_id") == str(project.id)}
@@ -188,12 +186,12 @@ def _as_project(known: Known, build: str) -> Standing:
     req = requests.get(first_build.KIND)
     if req and first_build.still_fits(req.proposed_action, project, known.tasks.get(req.proposed_action.get("task"))):
         return _asked(req, "build", "have Forge build its first task", "Forge gets its first build within a minute",
-                      lost=lost())
+                      **builds)
     last = known.builds[-1] if known.builds else None
     return Standing("build", YOU, f"The first build, {last.key}, came to nothing ({last.status})." if last
                     else f"{key} is on GitHub, and nothing is built yet.",
                     f"{build} start shows what Forge would build first, and asks for your OK", can=(START,),
-                    lost=lost())
+                    **builds)
 
 
 async def all_known(db: AsyncSession, ideas: list[Idea]) -> dict[uuid.UUID, Known]:

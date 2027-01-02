@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from src import first_build, idea_build, scaffold, workflow
+from src.db.models import ChangeRequest, Project
 from tests.test_approvals import told  # noqa: F401 (fixture)
 from tests.test_austin_build_weekly import FakeModel, idea, ref, sessions  # noqa: F401 (fixture)
 from tests.test_idea_gates import approve, on_github, start  # noqa: F401 (fixture)
@@ -60,6 +61,7 @@ async def pulls(db, project, *found, repo="Lazerhal/shop", minutes=5, error=None
     await db.execute("insert into repo_activity (id, project_id, repo, checked_at, ok_at, error, open_prs) values "
                      "(gen_random_uuid(), $1, $2, $3, $3, $4, $5)", project, repo, at, error, json.dumps(
                          [{"number": n, "title": "x", "draft": False, "ci": ci} for n, ci in found]))
+    await db.execute("update repo_activity set open_pr_count = $1", len(found))
 
 
 async def host(db, project, live=None, status="SUCCESS", name="web", minutes=5, latest=None):
@@ -152,6 +154,15 @@ async def test_a_first_build_that_came_to_nothing_is_still_one_job(client, db, o
     assert sorted(job["ref"] for job in (await board(client))["jobs"]) == ["QUT-2", "QUT-3"]
 
 
+async def test_a_paused_project_keeps_its_first_build_as_one_job(client, db, on_github, told):
+    for status in ("failed", "review"):
+        await approve(client, await start(client, on_github))
+        await first_build.run_job(sessions())
+        await db.execute("update change_requests set status = $1, finished_at = now() where status = 'queued'", status)
+    await db.execute("update projects set stage = 'paused'")
+    assert await only(client, "ref", "title", "stage") == ("QUT-2", "Quote tracker", "review")
+
+
 @pytest.mark.parametrize("change", ["status = 'cancelled'", "hidden_at = now()",
                                     "finished_at = now() - interval '15 days'"])
 async def test_a_first_build_he_is_done_with_needs_no_look(client, db, on_github, told, change):
@@ -229,9 +240,20 @@ async def test_checks_read_long_ago_are_not_repeated(client, db, shop, old):
     assert await only(client, "state", "now") == ("approval", "Its pull request waits for you.")
 
 
+async def test_a_pull_request_that_is_not_open_any_more(client, db, shop):
+    """Merged or closed on GitHub while the Forge worker is off."""
+    await ask(client, db, status="review", updated_at=hours_ago(1), **pr(3))
+    await pulls(db, shop, (2, "success"))
+    assert await only(client, "state") == ("waiting",)
+    for change in ("open_pr_count = 2", "open_pr_count = 1, open_prs_capped = true",
+                   "open_prs_capped = false, ok_at = now() - interval '80 minutes'"):  # not the whole list, or older
+        await db.execute(f"update repo_activity set {change}")
+        assert await only(client, "state") == ("approval",)
+
+
 async def test_what_is_over_hidden_or_parked_is_not_there(client, db, shop):
-    for status in ("rejected", "cancelled"):
-        await ask(client, db, status=status)
+    for over in ("rejected", "cancelled"):
+        await ask(client, db, status=over)
     long_ago = datetime.now(timezone.utc) - timedelta(days=workflow.DAYS, hours=1)
     await ask(client, db, status="merged", finished_at=long_ago)
     await ask(client, db, status="failed", finished_at=long_ago)
@@ -298,7 +320,7 @@ async def test_a_project_with_no_record_of_its_deploys(client, db, shop):
 
 async def test_the_commit_a_service_runs_says_whether_it_is_live(client, db, shop, tmp_path):
     first, _, third = commits(tmp_path / "shop", "Merge pull request #11 from x/y", "Widen (#12)", "Later (#13)")
-    await ask(client, db, status="merged", finished_at=hours_ago(1), **pr(12))
+    await ask(client, db, status="merged", **pr(12))
     unsure = ("merged", "Merged. APEX can’t tell whether the version that runs has it.")
     await host(db, shop)
     assert await only(client, "state", "now") == unsure
@@ -315,9 +337,6 @@ async def test_the_commit_a_service_runs_says_whether_it_is_live(client, db, sho
         (f"SUCCESS {third} Later (#13)", "SUCCESS", ("live", "Live: Railway runs it.")),
         (f"SUCCESS {first} Merge pull request #11 from x/y", "SUCCESS",
          ("waiting", "Merged. Railway ran an older version when APEX last looked.")),
-        (f"SUCCESS {first} Merge pull request #11 from x/y", "FAILED",
-         ("trouble", "Merged, and the newest deploy of Railway failed.")),
-        (None, "CRASHED", ("trouble", "Merged, and the newest deploy of Railway failed.")),
         (f"SUCCESS {third} Later (#13)", "FAILED", ("live", "Live: Railway runs it.")),  # a later change's
         ("SUCCESS 0123456 Not in the folder", "SUCCESS", unsure),
     ):
@@ -326,23 +345,37 @@ async def test_the_commit_a_service_runs_says_whether_it_is_live(client, db, sho
         assert await only(client, "state", "now") == said
 
 
+async def test_a_deploy_that_failed_counts_only_if_it_had_the_change(client, db, shop, tmp_path):
+    first, second, third = commits(tmp_path / "shop", "Merge pull request #11 from x/y", "Widen (#12)", "Later (#13)")
+    await db.execute("update projects set local_path = $1", str(tmp_path / "shop"))
+    await ask(client, db, status="merged", **pr(12))
+    failed = ("trouble", "Merged, and the newest deploy of Railway failed.")
+    for live, latest, said in (
+        (f"SUCCESS {first} x", f"FAILED {second} Widen (#12)", failed),
+        (f"SUCCESS {first} x", f"FAILED {third} Later (#13)", failed),
+        (None, f"CRASHED {third} Later (#13)", failed),
+        (f"SUCCESS {first} x", f"FAILED {first} x",  # from before the merge
+         ("waiting", "Merged. Railway ran an older version when APEX last looked.")),
+        (f"SUCCESS {second} Widen (#12)", f"FAILED {third} Later (#13)", ("live", "Live: Railway runs it.")),
+        ("SUCCESS 0123456 x", "FAILED 1234567 Another (#14)",  # neither is in the folder
+         ("merged", "Merged. APEX can’t tell whether the version that runs has it.")),
+    ):
+        await db.execute("delete from service_reads")
+        await host(db, shop, live, latest.split()[0], latest=latest)
+        assert await only(client, "state", "now") == said, latest
+
+
 async def test_a_project_with_two_services(client, db, shop, tmp_path):
     first, second = commits(tmp_path / "shop", "Merge pull request #11 from x/y", "Widen (#12)")
     old, new = f"SUCCESS {first} x", f"SUCCESS {second} Widen (#12)"
     await db.execute("update projects set local_path = $1", str(tmp_path / "shop"))
-    await ask(client, db, status="merged", finished_at=hours_ago(1), **pr(12))
+    await ask(client, db, status="merged", **pr(12))
     await host(db, shop, new, name="worker")
-    await host(db, shop, old, name="web")
+    await host(db, shop, old, name="web", latest=f"FAILED {second} Widen (#12)")
     assert await only(client, "state", "now") == (
         "live", "Live: worker on Railway runs it. web on Railway ran an older version when APEX last looked.")
     await db.execute("update service_reads set status = 'FAILED' where name = 'web'")
     assert await only(client, "state", "now") == ("trouble", "Merged, and the newest deploy of web on Railway failed.")
-
-
-async def test_a_deploy_that_failed_before_the_merge_says_nothing_about_it(client, db, shop):
-    await ask(client, db, status="merged", finished_at=hours_ago(0), **pr(12))
-    await host(db, shop, status="FAILED", minutes=10)
-    assert await only(client, "state") == ("merged",)
 
 
 async def test_a_service_read_long_ago_is_not_called_older(client, db, shop, tmp_path):
@@ -353,16 +386,22 @@ async def test_a_service_read_long_ago_is_not_called_older(client, db, shop, tmp
     assert await only(client, "state") == ("merged",)
 
 
-async def test_one_that_is_missing_may_be_there_where_not_every_merge_has_its_number(client, db, shop, tmp_path):
+async def looked_up(folder, number, commit="HEAD", asked=None):
+    workflow._kept.clear()
+    return await workflow._look_up(folder, commit, ChangeRequest(pr_number=number, created_at=asked or hours_ago(1)),
+                                   Project(primary_branch="main"))
+
+
+async def test_one_that_is_missing_may_be_there_where_not_every_merge_has_its_number(tmp_path):
     folder = tmp_path / "shop"
     live, _ = commits(folder, "Widen the button", "Later (#13)")
-    assert await workflow._has(folder, "HEAD", 13, "main") is True
-    assert await workflow._has(folder, "HEAD", 12, "main") is None  # it could be "Widen the button"
-    assert await workflow._has(tmp_path / "nowhere", "HEAD", 12, "main") is None
+    assert await looked_up(folder, 13) == "in"
+    assert await looked_up(folder, 12) is None  # it could be "Widen the button"
+    assert await looked_up(folder, 12, asked=datetime.now(timezone.utc) + timedelta(minutes=1)) == "out"  # no, later
+    assert await looked_up(tmp_path / "nowhere", 12) is None
     # Until main is seen to have got it later
     git(folder, "update-ref", "refs/remotes/origin/main", "HEAD")
-    workflow._kept.clear()
-    assert await workflow._has(folder, live, 13, "main") is False
+    assert await looked_up(folder, 13, live) == "out"
 
 
 async def test_a_change_that_came_in_through_another_branch_is_there(tmp_path):
@@ -374,13 +413,29 @@ async def test_a_change_that_came_in_through_another_branch_is_there(tmp_path):
     git(folder, "reset", "-q", "--hard", start)
     commits(folder, "Typed straight into main")
     git(folder, "merge", "-q", "-m", "Merge branch 'main' of github.com", theirs)
-    assert await workflow._has(folder, "HEAD", 12, "main") is True
+    assert await looked_up(folder, 12) == "in"
+
+
+@pytest.mark.parametrize("revert, again", [
+    ("Merge pull request #14 from x/revert-12-widen", "Merge pull request #15 from x/revert-14-revert-12-widen"),
+    ('Revert "Widen (#12)" (#14)', 'Revert "Revert "Widen (#12)" (#14)" (#15)'),
+])
+async def test_a_change_that_was_taken_back_is_not_live(client, db, shop, tmp_path, monkeypatch, revert, again):
+    folder = tmp_path / "live"
+    commits(folder, "Widen (#12)", revert)
+    assert (await looked_up(folder, 12), await looked_up(folder, 14)) == ("reverted", "in")
+    monkeypatch.setattr(workflow, "ROOT", folder)
+    await db.execute("update projects set key = 'APX', github_repo = $1", APEX)
+    await ask(client, db, project="APX", status="merged", **pr(12))
+    assert await only(client, "state", "now") == ("merged", "Merged, and reverted since.")
+    commits(folder, again)
+    assert (await looked_up(folder, 12), await looked_up(folder, 14)) == ("in", "reverted")
 
 
 async def test_the_history_is_read_once_a_minute(tmp_path, monkeypatch):
     commits(tmp_path / "shop", "Widen (#12)")
     first = await workflow.pulls_in(tmp_path / "shop", "HEAD")
-    assert first == workflow.History(frozenset({12}), True)
+    assert (first.numbers, len(first.main)) == ({12}, 1)
 
     async def never(*args, **kwargs):
         raise AssertionError("read again")

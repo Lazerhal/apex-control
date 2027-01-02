@@ -826,7 +826,8 @@ What it can say about the last two stages is what APEX can see:
   folder, which `apex-deploy` updates: until then the card says it isn't deployed yet. For a project on
   Railway or Render it is the commit the service names, looked up in the project's checkout (`local_path`).
   Where that can't be read, or the merges keep no pull request number, the card says "Merged" and that APEX
-  can't tell.
+  can't tell. A failed deploy counts against a job only if it had the job's pull request, and one that GitHub's
+  Revert button took back is no longer called live.
 
 The page looks again when the event stream brings something about a job, and once a minute besides. During a
 game (`/gpu gaming`, or Morpheus sees one) or a shutdown it closes the stream, looks once a minute and nothing

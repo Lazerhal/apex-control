@@ -88,25 +88,36 @@ class Job:
 
 ROOT = Path(__file__).resolve().parents[1]  # APEX's own folder: apex-deploy updates it, and it is what runs
 MAX_LOG = 3000
-STEADY = 20  # so many merges in a row that all keep their number: one that is missing isn't there
 GIT_SECONDS = 5
 KEEP_SECONDS = 60
 HOSTS = ("railway", "render")
-_SHA = re.compile(r"\S+ ([0-9a-f]{7,40})(?: (.*))?", re.DOTALL)  # a Live fact: its status, commit and message
+_DEPLOY = re.compile(r"\S+ ([0-9a-f]{7,40})(?: (.*))?", re.DOTALL)  # a service's deploy: status, commit, message
 _kept: dict[tuple[Path, str], tuple[float, "History | None"]] = {}
 
 
 @dataclass(frozen=True)
 class History:
-    """The pull requests in one version of a repo. steady: its main branch names each of them, so one that
-    isn't here isn't in that version. A rebase merge, or a push to main, keeps no number."""
+    """One version of a repo: the pull requests in it, those a later one took back, and the commits of its main
+    branch, each with its time and its pull request. A rebase merge, or a push to main, names none."""
     numbers: frozenset[int]
-    steady: bool
+    reverted: frozenset[int]
+    main: tuple[tuple[datetime, int | None], ...]
+
+    def named_since(self, at: datetime) -> bool:
+        """Whether every commit on main since then names its pull request, so one not found isn't in it."""
+        return all(number is not None for when, number in self.main if when >= at)
 
 
 def pull_number(subject: str) -> int | None:
     """The pull request a commit on the main branch brought in, by what GitHub calls it."""
     found = re.match(r"Merge pull request #(\d+) ", subject) or re.search(r"\(#(\d+)\)$", subject.rstrip())
+    return int(found[1]) if found else None
+
+
+def taken_back(subject: str) -> int | None:
+    """The pull request that the one of this commit reverts, as GitHub's Revert button names it."""
+    found = re.match(r"Merge pull request #\d+ from \S+/revert-(\d+)-", subject) or re.match(
+        r'Revert ".*\(#(\d+)\)"', subject)
     return int(found[1]) if found else None
 
 
@@ -117,38 +128,45 @@ async def pulls_in(folder: Path, commit: str) -> History | None:
     if kept and time.monotonic() - kept[0] < KEEP_SECONDS:
         return kept[1]
     try:
-        log = await git(folder, "log", "--no-show-signature", f"-n{MAX_LOG}", "--format=%H%x1f%P%x1f%s", commit,
-                        "--", timeout=GIT_SECONDS)
+        log = await git(folder, "log", "--no-show-signature", f"-n{MAX_LOG}", "--format=%H%x1f%P%x1f%ct%x1f%s",
+                        commit, "--", timeout=GIT_SECONDS)
     except (GitFailed, OSError) as e:
         logger.warning("Workflow: the history in %s can't be read (%s)", folder, type(e).__name__)
         log = None
-    lines = [line.split("\x1f", 2) for line in (log or "").split("\n") if line]
+    lines = [line.split("\x1f", 3) for line in (log or "").split("\n") if line]
     found = None
     if lines:
-        seen = {sha: (parents.split(), pull_number(subject)) for sha, parents, subject in lines}
+        seen = {sha: (parents.split(), datetime.fromtimestamp(int(when), timezone.utc), pull_number(subject))
+                for sha, parents, when, subject in lines}
         main, at = [], lines[0][0]
-        while at in seen and len(main) < STEADY:
-            parents, number = seen[at]
-            main.append(number)
+        while at in seen:
+            parents, when, number = seen[at]
+            main.append((when, number))
             at = parents[0] if parents else None
-        found = History(frozenset(n for _, n in seen.values() if n is not None), all(main))
+        backs = [(pull_number(line[3]), back) for line in lines if (back := taken_back(line[3])) is not None]
+        again = {back for _, back in backs}  # a revert among them was itself taken back
+        gone = frozenset(back for by, back in backs if by not in again)
+        found = History(frozenset(n for _, _, n in seen.values() if n is not None), gone, tuple(main))
     if len(_kept) > 200:
         _kept.clear()
     _kept[key] = time.monotonic(), found
     return found
 
 
-async def _has(folder: Path, commit: str, number: int, branch: str) -> bool | None:
-    """Whether that version has the pull request. None: its history can't tell."""
+IN, OUT, REVERTED = "in", "out", "reverted"
+
+
+async def _look_up(folder: Path, commit: str, cr: ChangeRequest, project: Project) -> str | None:
+    """Whether that version has the merged request: IN, OUT, REVERTED, or None when its history can't tell."""
     there = await pulls_in(folder, commit)
-    if there is None:
+    if there is None or cr.pr_number is None:
         return None
-    if number in there.numbers:
-        return True
-    if there.steady:
-        return False
-    newest = await pulls_in(folder, f"refs/remotes/origin/{branch}")  # it is merged, and after that version
-    return False if newest and number in newest.numbers else None
+    if cr.pr_number in there.numbers:
+        return REVERTED if cr.pr_number in there.reverted else IN
+    if there.named_since(cr.created_at):  # it was merged after that
+        return OUT
+    newest = await pulls_in(folder, f"refs/remotes/origin/{project.primary_branch or 'main'}")
+    return OUT if newest and cr.pr_number in newest.numbers else None
 
 
 async def _left_from(folder: Path) -> str | None:
@@ -174,37 +192,47 @@ def is_apex(project: Project) -> bool:
 
 async def _merged(cr: ChangeRequest, project: Project, hosts: list[ServiceRead], now: datetime) -> tuple[str, str]:
     """(state, words) for a merged request: whether it runs yet, as far as APEX can see."""
-    branch = project.primary_branch or "main"
+    back = MERGED, "Merged, and reverted since."
     if is_apex(project):
-        there = await _has(ROOT, "HEAD", cr.pr_number, branch) if cr.pr_number else None
+        there = await _look_up(ROOT, "HEAD", cr, project)
         if there is None:
             return MERGED, "Merged. APEX can’t tell whether it is deployed."
-        if not there:
+        if there == REVERTED:
+            return back
+        if there == OUT:
             return YOURS, f"Merged, not deployed yet. “deploy {project.key}” puts it live."
         before = await _left_from(ROOT)
-        if before is not None and not (before and await _has(ROOT, before, cr.pr_number, branch)):
+        if before is not None and not (before and await _look_up(ROOT, before, cr, project) == IN):
             return WAITING, "Merged. The deploy that brings it isn’t finished."
         return LIVE, "Live: it is in the version that runs on this PC."
     if not hosts:
         return MERGED, "Merged. APEX has no record of this project’s deploys."
     folder = Path(project.local_path).expanduser() if project.local_path else None
+
+    async def has(feed, label: str) -> str | None:
+        """What is known of one of the service's deploys."""
+        fact = next((f for f in feed.facts if f.label == label), None)
+        found = _DEPLOY.fullmatch(fact.value) if fact else None
+        if not found or cr.pr_number is None:
+            return None
+        if pull_number(found[2] or "") == cr.pr_number:
+            return IN
+        return await _look_up(folder, found[1], cr, project) if folder and folder.is_dir() else None
+
     runs, older, failed = [], [], []
     for row in hosts:
         feed = feed_from_row(row, now)
-        fact = next((f for f in feed.facts if f.label == "Live"), None)
-        found = _SHA.fullmatch(fact.value) if fact else None
-        there = None
-        if found and cr.pr_number:
-            there = pull_number(found[2] or "") == cr.pr_number or (
-                await _has(folder, found[1], cr.pr_number, branch) if folder and folder.is_dir() else None)
         name = f"{feed.name} on {feed.source_name}" if len(hosts) > 1 and feed.name else feed.source_name
-        if there:
+        there = await has(feed, "Live")
+        if there == REVERTED:
+            return back
+        if there == IN:
             runs.append(name)
         elif feed.state == "ok":
-            # A deploy that failed before the merge was noticed can be an older one's
-            if feed.status in railway.FAILED | render.FAILED and (cr.finished_at is None or feed.ok_at > cr.finished_at):
+            # Only a deploy that had it: one that failed before the merge, or after, says nothing about it
+            if feed.status in railway.FAILED | render.FAILED and await has(feed, "Latest") == IN:
                 failed.append(name)
-            elif there is False:
+            elif there == OUT:
                 older.append(name)
     if failed:
         return TROUBLE, f"Merged, and the newest deploy of {' and '.join(failed)} failed."
@@ -232,7 +260,11 @@ class Known:
 
 def _review(cr: ChangeRequest, project: Project, known: Known) -> tuple[str, str]:
     github = github_status(project, known.repos.get(project.id), known.now)
-    pull = next((p for p in github.open_prs if p.number == cr.pr_number), None) if github.state == "ok" else None
+    fresh = github.state == "ok" and (cr.pr_url or "").lower().startswith(f"{github.url}/pull/".lower())
+    pull = next((p for p in github.open_prs if p.number == cr.pr_number), None) if fresh else None
+    if (fresh and pull is None and cr.pr_number is not None and github.ok_at > cr.updated_at
+            and github.open_pr_count == len(github.open_prs) and not github.open_pr_count_capped):
+        return WAITING, "Its pull request isn’t open any more. Forge hasn’t taken note of that yet."
     checks = pull.ci if pull else None
     if checks == "failure":
         return TROUBLE, "GitHub’s checks failed on its pull request."
@@ -331,7 +363,7 @@ async def build(db: AsyncSession) -> dict:
 
     jobs, backlog, claimed = [], 0, set()
     for idea, at in standings:
-        if at.stage in ("backlog", "closed"):
+        if at.stage == "backlog" or (at.stage == "closed" and not at.build):
             backlog += at.stage == "backlog"
             continue
         claimed |= {at.build, *at.lost}
