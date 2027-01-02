@@ -1922,7 +1922,7 @@ happened meanwhile, or while the PC slept, is in the counts and never travels la
 
 | On the PC | The map |
 | --- | --- |
-| A `gaming` hold (`/gpu gaming`, or Morpheus sees a game), or a shutdown after a power loss | No 3D: the list. "Show 3D anyway" draws it standing still, for another device |
+| A `gaming` hold (`/gpu gaming`, or Morpheus sees a game), or a shutdown after a power loss | No 3D: the list. "Show 3D anyway" draws it standing still, for another device, until the game ends or the tab is hidden |
 | An `in_use` hold, a model at work, Quiet Build or Covert mode, or the card over 70% busy | 3D, standing still: a line lights up when an event passes |
 | Anything else | 3D, with events that travel |
 

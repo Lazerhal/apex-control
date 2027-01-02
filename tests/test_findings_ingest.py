@@ -660,15 +660,17 @@ async def test_check_while_running_says_how_the_run_before_ended(client, session
     assert (await client.get("/api/findings/check")).json()["previous_result"] == "failed"
 
 
-async def test_check_while_running_needs_no_event_to_see_a_failure(client, session, monkeypatch):
+@pytest.mark.parametrize("error, previous", [
+    ("SourceError", "failed"), ("missed", "missed"), ("interrupted", "interrupted")])
+async def test_check_while_running_needs_no_event_to_see_trouble(client, session, monkeypatch, error, previous):
     from src.api.routers import findings as router
     from src.db.models import JobsRegistry
     monkeypatch.setattr(router, "get_settings", lambda: settings(**SENTRY))
-    # The run before failed, but its job.failed event could not be stored
+    # The run before did not end well, but its event could not be stored
     session.add(JobsRegistry(apscheduler_id="findings-ingest", name="Findings",
-                             last_run=NOW, last_result="running", last_error="SourceError"))
+                             last_run=NOW, last_result="running", last_error=error))
     await session.commit()
-    assert (await client.get("/api/findings/check")).json()["previous_result"] == "failed"
+    assert (await client.get("/api/findings/check")).json()["previous_result"] == previous
 
 
 async def test_check_while_running_says_the_run_before_was_missed_or_cut_off(client, session,

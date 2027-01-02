@@ -317,14 +317,16 @@ describe('where the modules stand', () => {
       }
     });
   }
-  test('turned any way, no module leaves the picture', () => {
+  test('turned and tilted any way, no module leaves the picture', () => {
     for (const [width, height] of [[1155, 570], [900, 600], [548, 480], [320, 280]]) {
       for (let turn = 0; turn < 6.3; turn += 0.1) {
-        const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 400);
-        scene.placeCamera(camera, width / height, turn, scene.START.tilt);
-        for (const [id, spot] of Object.entries(nexus.SPOTS)) {
-          const low = new THREE.Vector3(...spot).setY(spot[1] - 0.62).project(camera);
-          assert.ok(Math.abs(low.x) < 0.97 && Math.abs(low.y) < 0.97, `${id} at ${turn.toFixed(1)} in ${width} by ${height}`);
+        for (const tilt of [scene.START.tilt, ...Array.from({ length: 11 }, (_, i) => scene.TILT.min + i * (scene.TILT.max - scene.TILT.min) / 10)]) {
+          const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 400);
+          scene.placeCamera(camera, width / height, turn, tilt);
+          for (const [id, spot] of Object.entries(nexus.SPOTS)) {
+            const low = new THREE.Vector3(...spot).setY(spot[1] - 0.62).project(camera);
+            assert.ok(Math.abs(low.x) < 0.97 && Math.abs(low.y) < 0.97, `${id} at ${turn.toFixed(1)}, ${tilt.toFixed(2)} in ${width} by ${height}`);
+          }
         }
       }
     }

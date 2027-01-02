@@ -20,7 +20,7 @@ const LIT_COLOR = new Color('#E5EDFB');
 const BAD_COLOR = new Color('#EF4444');
 // Where the camera starts, and how far it may be tilted
 export const START = { turn: 0.1, tilt: 0.37 };
-const TILT = { min: -0.2, max: 1.1 };
+export const TILT = { min: -0.2, max: 1.1 };
 const NARROW = 480; // pixels: below this, only names fit beside each other; the color still says the state
 const TINY = 280; // below this not even names fit: they are in the list
 
@@ -36,8 +36,8 @@ export function cameraDistance(aspect: number): number {
 }
 
 export function placeCamera(camera: PerspectiveCamera, aspect: number, turn: number, tilt: number): void {
-  // A little farther back the more it is turned: seen from behind, the modules reach wider
-  const far = cameraDistance(aspect) * (1 + 0.3 * (1 - Math.cos(turn - START.turn)));
+  // A little farther back the more it is turned or looked down on: the modules then reach wider
+  const far = cameraDistance(aspect) * (1 + 0.3 * (1 - Math.cos(turn - START.turn)) + 0.6 * Math.max(0, tilt - START.tilt));
   camera.aspect = aspect;
   camera.position.set(Math.sin(turn) * Math.cos(tilt) * far, Math.sin(tilt) * far, Math.cos(turn) * Math.cos(tilt) * far);
   camera.lookAt(0, 0, 0);

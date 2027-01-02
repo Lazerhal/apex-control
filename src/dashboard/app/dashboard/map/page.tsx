@@ -81,8 +81,13 @@ export default function MapPage() {
     },
     isHidden: () => document.hidden,
     onVisibility: changed => {
-      document.addEventListener('visibilitychange', changed);
-      return () => document.removeEventListener('visibilitychange', changed);
+      const seen = () => {
+        // A hidden tab hears nothing, so the game can be another one when it is looked at again
+        if (document.hidden) setAllowed(was => (was.busy ? { ...was, busy: false } : was));
+        changed();
+      };
+      document.addEventListener('visibilitychange', seen);
+      return () => document.removeEventListener('visibilitychange', seen);
     },
   }), []);
 
