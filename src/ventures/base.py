@@ -34,9 +34,15 @@ class Role:
     view: Callable[[AsyncSession], Awaitable[list[Line]]] | None = None
     # What happens once Hunter approves one of its drafts, in words he reads before he does
     after: str = READY_TO_COPY
+    # The same for a kind of draft that has another end
+    after_kind: Mapping[str, str] = field(default_factory=dict)
     # Its drafts are about people outside. Then the words are for Hunter alone: the request's title and
     # description don't have them, and only he gets them from the API (drafts.for_everyone)
     private: bool = False
+
+    def what_follows(self, kind: str, level: str) -> str:
+        # At L1 APEX carries nothing out, so his approval only makes the words his to copy
+        return READY_TO_COPY if level == "L1" else self.after_kind.get(kind, self.after)
 
     def takes(self, kind: str) -> bool:
         """Whether a request of this type is shown under the role."""

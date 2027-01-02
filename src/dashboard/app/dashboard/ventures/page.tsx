@@ -22,6 +22,7 @@ import {
   editBody,
   editError,
   editOf,
+  postedLabel,
   stepCall,
   stepError,
   waitingLine,
@@ -190,6 +191,12 @@ function DraftCard({ draft, busy, onStep }: {
           {asFiled && <div style={{ ...words, color: 'var(--text-secondary)' }}>{draft.filed_subject ? `${draft.filed_subject}\n\n` : ''}{draft.filed_text}</div>}
         </div>
       )}
+      {draft.handed && (
+        <div style={{ fontSize: '12px', marginTop: '4px', overflowWrap: 'anywhere', color: draft.handed.problem ? '#F59E0B' : '#10B981' }}>
+          {draft.handed.url && <><a href={draft.handed.url} target="_blank" rel="noopener noreferrer" style={{ color: 'inherit' }}>{draft.handed.words}</a>. </>}
+          {draft.handed.problem ? `${draft.handed.problem}.` : draft.state === 'ready' ? 'Look it over there, then start or schedule it yourself.' : null}
+        </div>
+      )}
       {draft.response_note && <div style={{ ...muted, marginTop: '4px', overflowWrap: 'anywhere' }}>You said: {draft.response_note}</div>}
 
       {draft.state === 'waiting' && !edit && (
@@ -218,7 +225,7 @@ function DraftCard({ draft, busy, onStep }: {
           {draft.subject && <button onClick={() => void copy('subject')} style={button}>{copied === 'subject' ? 'Copied' : 'Copy the subject'}</button>}
           <button onClick={() => void copy('text')} style={good}>{copied === 'text' ? 'Copied' : draft.subject ? 'Copy the email' : 'Copy the words'}</button>
           {canMarkPosted(draft) && (
-            <button disabled={busy} onClick={() => void onStep(draft, 'mark as posted', { outcome: 'ok' })} style={button}>I’ve posted it</button>
+            <button disabled={busy} onClick={() => void onStep(draft, 'mark as posted', { outcome: 'ok' })} style={button}>{postedLabel(draft)}</button>
           )}
           {copied === 'failed' && <span role="alert" style={{ fontSize: '12px', color: '#EF4444' }}>The browser didn’t let this page copy. Select the words instead.</span>}
         </div>

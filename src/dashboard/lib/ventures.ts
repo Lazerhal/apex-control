@@ -45,6 +45,8 @@ export type VentureDraft = {
   why: string;
   sources: { label: string; text: string; url: string | null }[];
   after: string;
+  // Where APEX put it once it was approved (a newsletter: in Listmonk), or why it isn't there yet
+  handed: { words: string | null; url: string | null; problem: string | null } | null;
   version: number;
   filed_text: string | null;
   filed_subject: string | null;
@@ -141,9 +143,15 @@ export function stepCall(draft: Pick<VentureDraft, 'id'>, step: VentureStep): { 
   return { path: `/api/approvals/${id}/${step === 'mark as posted' ? 'outcome' : step}`, method: 'POST' };
 }
 
-// Only Hunter marks one as posted, and not at L1, where the API keeps no outcome
-export function canMarkPosted(draft: Pick<VentureDraft, 'state' | 'level'>): boolean {
-  return draft.state === 'ready' && draft.level !== 'L1';
+// Only Hunter marks one as posted, and not at L1, where the API keeps no outcome. A newsletter isn't there to
+// send before APEX tried to put it in Listmonk, and marked earlier it would never get there
+export function canMarkPosted(draft: Pick<VentureDraft, 'state' | 'level' | 'kind' | 'handed'>): boolean {
+  return draft.state === 'ready' && draft.level !== 'L1' && !(draft.kind === 'newsletter' && !draft.handed);
+}
+
+// What the button says with which he tells that it went out
+export function postedLabel(draft: Pick<VentureDraft, 'kind'>): string {
+  return draft.kind === 'newsletter' ? 'I’ve sent it' : 'I’ve posted it';
 }
 
 // The message for a step that failed, from the API's status code (null: no answer came)

@@ -149,6 +149,16 @@ async def ventures_promotion() -> str | None:
     return await run_job()
 
 
+async def ventures_newsletter() -> str | None:
+    from src.ventures.newsletter import run_job
+    return await run_job()
+
+
+async def ventures_handover() -> str | None:
+    from src.ventures.newsletter import run_handover
+    return await run_handover()
+
+
 async def semantic_index() -> str | None:
     from src.semantic.index import run_job
     return await run_job()
@@ -484,6 +494,20 @@ JOBS = (
         trigger=lambda tz: CronTrigger(hour=9, minute=0, timezone=tz),
         # Two answers a project at most, each 185 s (src/llm.py) after its turn on the GPU
         run=ventures_promotion, timeout_seconds=60 * 60, grace_seconds=6 * 3600, quiet=True),
+    JobSpec(
+        id="ventures-newsletter", name="Newsletter drafts",
+        description="Has the local model draft a newsletter issue from what a live project published, one a "
+                    "week at most for each with a list in Listmonk. A draft waits for Hunter's OK (outreach, "
+                    "L2). Waits for another day while APEX is paused or the GPU is held; off until "
+                    "NEWSLETTER_LISTS and Listmonk's key are set.",
+        trigger=lambda tz: CronTrigger(hour=9, minute=30, timezone=tz),
+        run=ventures_newsletter, timeout_seconds=60 * 60, grace_seconds=6 * 3600, quiet=True),
+    JobSpec(
+        id="ventures-handover", name="Approved newsletters into Listmonk",
+        description="Puts each newsletter issue that Hunter approved in Listmonk as a draft campaign, and tells "
+                    "him. It never starts or schedules one. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
+        run=ventures_handover, timeout_seconds=300, grace_seconds=300, quiet=True),
     JobSpec(
         id="semantic-index", name="Semantic search index",
         description="Indexes new and changed findings, notes, tasks and other items for semantic "

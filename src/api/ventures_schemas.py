@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.api.schemas import RequestModel
 from src.ventures.base import Line
-from src.ventures.drafts import MAX_SUBJECT, MAX_TEXT, Source, State
+from src.ventures.drafts import MAX_SUBJECT, MAX_TEXT, Handed, Source, State
 
 
 class DraftChange(RequestModel):
@@ -45,6 +45,7 @@ class VentureDraft(BaseModel):
     why: str
     sources: list[Source]
     after: str               # what happens once it is approved
+    handed: Optional[Handed]  # where APEX put it after that, for a kind it puts somewhere
     version: int
     filed_text: Optional[str]     # as the role wrote it, once Hunter changed it
     filed_subject: Optional[str]

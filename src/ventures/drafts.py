@@ -60,11 +60,21 @@ class Draft(BaseModel):
     details: dict = {}
 
 
+class Handed(BaseModel):
+    """Where APEX put an approved draft. It is still Hunter's to send from there."""
+    words: str | None = None      # "In Listmonk, as a draft campaign". None: it isn't there yet
+    url: str | None = None        # where he finds it, made by code
+    problem: str | None = None    # why it isn't there. It is tried again
+
+
 class Stored(Draft):
     version: int = 1              # goes up with each change of Hunter's
     # The words as they were filed, once he changed them
     filed_text: str | None = None
     filed_subject: str | None = None
+    handed: Handed | None = None  # of a kind that APEX puts somewhere once it is approved
+    notice: str | None = None     # what Hunter is to hear about that, until Austin got it to him
+    try_after: datetime | None = None  # it was refused, and isn't tried again before this
 
 
 class DraftRefused(Exception):
@@ -126,7 +136,7 @@ def _title(draft: Draft, project: str | None) -> str:
     return one_line(f"{what}: {draft.subject or draft.text}", 200)
 
 
-def describe(draft: Draft) -> str:
+def describe(draft: Draft, level: str = "L2") -> str:
     """The request's description. The words themselves come first: they are what Hunter approves.
     But for a private one, which only says where they are."""
     if is_private(draft):
@@ -134,7 +144,7 @@ def describe(draft: Draft) -> str:
         left = ([f"It has {open_marks} place{'' if open_marks == 1 else 's'} for you to fill in or check."]
                 if open_marks else [])
         return "\n".join(["Its words are for you alone, so they aren't shown here. Read them on the Ventures page "
-                          "before you approve.", *left, BY_ID[draft.role].after])
+                          "before you approve.", *left, BY_ID[draft.role].what_follows(draft.kind, level)])
     lines = [draft.text, ""]
     if draft.subject:
         lines = [f"Subject: {draft.subject}", "", *lines]
@@ -143,7 +153,7 @@ def describe(draft: Draft) -> str:
         lines.append(f"Why: {draft.why}")
     if draft.sources:
         lines.append("From: " + "; ".join(s.label for s in draft.sources))
-    return "\n".join([*lines, BY_ID[draft.role].after])
+    return "\n".join([*lines, BY_ID[draft.role].what_follows(draft.kind, level)])
 
 
 # ── Filing and changing ───────────────────────────────────────────
@@ -161,9 +171,12 @@ async def file(db: AsyncSession, draft: Draft, project: Project | None = None,
     if _secret(draft):
         raise ValueError("something in the draft looks like a key or password")
     stored = Stored.model_validate(draft.model_dump(include=set(Draft.model_fields)))
+    kind = f"{TYPE}.{draft.kind}"
+    # L1 after a failure: then APEX carries nothing out. Held, so that the description fits the level it is filed at
+    level = (await approvals.type_level(db, kind, share=True)).level
     return await approvals.create(
-        db, kind=f"{TYPE}.{draft.kind}", title=_title(draft, project and (project.key or project.name)),
-        description=describe(draft), requested_by=f"Ventures {role.name}",
+        db, kind=kind, title=_title(draft, project and (project.key or project.name)),
+        description=describe(draft, level), requested_by=f"Ventures {role.name}",
         proposed_action={"draft": stored.model_dump(mode="json")}, project_id=project and project.id,
         expires_in_minutes=int(expires.total_seconds() // 60),
         # Never more automatic than this, whatever the stored level says
@@ -194,11 +207,19 @@ async def change(db: AsyncSession, req: ApprovalRequest, project_key: str | None
     if draft.version == 1:
         new.filed_text, new.filed_subject = draft.text, draft.subject
     req.proposed_action = {**req.proposed_action, "draft": new.model_dump(mode="json")}
-    req.title, req.description = _title(new, project_key), describe(new)
+    req.title, req.description = _title(new, project_key), describe(new, req.level)
     await db.commit()
     await db.refresh(req)
     await approvals.approval_event("approval.draft_changed", req, actor, version=new.version)
     return new
+
+
+def hand(req: ApprovalRequest, handed: Handed, notice: str | None = None,
+         try_after: datetime | None = None) -> None:
+    """Notes where an approved draft is now, and what Hunter is still to hear about it. req must be locked;
+    the caller commits. The request keeps no outcome: that it went out is Hunter's to say."""
+    draft = of(req).model_copy(update={"handed": handed, "notice": notice, "try_after": try_after})
+    req.proposed_action = {**req.proposed_action, "draft": draft.model_dump(mode="json")}
 
 
 # ── Listing ───────────────────────────────────────────────────────
