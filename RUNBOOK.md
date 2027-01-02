@@ -98,7 +98,7 @@ journalctl -u apex-api -n 40 --no-pager
 that asks you to sign in is Cloudflare Access doing its job. On the PC:
 
 ```sh
-curl -s -o /dev/null -w '%{http_code} dashboard\n' http://127.0.0.1:3000/login
+curl -s -m 20 -o /dev/null -w '%{http_code} dashboard\n' http://127.0.0.1:3000/login
 curl -s -m 20 -w '\n%{http_code} API\n' http://127.0.0.1:8001/health
 ```
 
@@ -230,7 +230,7 @@ the day, so another deploy or backup that day overwrites it. In the list, take t
 ```sh
 ls -lt --time-style='+%b %d %H:%M' /mnt/f/APEX-backups/apex-*.dump | head -14
 export GOOD=/mnt/f/APEX-backups/apex-put-the-day-here.dump
-mkdir -p /mnt/f/APEX-backups/keep && cp -n "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M).dump && echo KEPT
+mkdir -p /mnt/f/APEX-backups/keep && cp -n "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M%S).dump && echo KEPT
 ```
 
 **The deploy itself stopped with an error?** Leave it, don't restart anything, and give Claude the last
@@ -640,7 +640,7 @@ The old one is kept, so each step can be taken back. APEX is down from step 2 to
 
    ```sh
    export DUMP=/mnt/f/APEX-backups/apex-put-the-day-here.dump
-   mkdir -p /mnt/f/APEX-backups/keep && cp -n "$DUMP" /mnt/f/APEX-backups/keep/restored-$(date +%F-%H%M).dump && echo KEPT
+   mkdir -p /mnt/f/APEX-backups/keep && cp -n "$DUMP" /mnt/f/APEX-backups/keep/restored-$(date +%F-%H%M%S).dump && echo KEPT
    ```
 
    **A dump from Google Drive** is in `~/restore` and needs no copy. Instead of the second block:
@@ -851,7 +851,7 @@ None of these touches live data, except the restart in the last one.
 | Drill | How long | How often |
 | --- | --- | --- |
 | **The off-site backup reads back:** `sudo apex-restore-test` ends with `PASSED` | 5 minutes | Monthly |
-| **The restore steps work here:** steps 1, 3 and 4 of [the database](#the-database), with APEX running. Then delete the copy with the line in step 4 | 10 minutes | Once now, then twice a year |
+| **The restore steps work here:** steps 1, 3 and 4 of [the database](#the-database), with APEX running, at a quiet moment: it needs room for a second copy. Then delete the copy with the line in step 4. If step 3 says that `apex_restored` already exists, stop: that one isn't the drill's, so don't delete it | 10 minutes | Once now, then twice a year |
 | **You can find the version before:** the first two blocks of [4](#4-a-deploy-went-wrong), which only read | 2 minutes | Once |
 | **It comes back by itself:** `/reboot` from the phone while you are home. Then the check of everything | 15 minutes | Twice a year |
 
