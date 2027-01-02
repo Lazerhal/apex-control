@@ -294,7 +294,9 @@ class Deploy:
     def env(self, stop_at="", down="", api_tries=0, f_error="") -> dict:
         who = {f"GIT_{role}_{part}": "t@example.com" for role in ("AUTHOR", "COMMITTER")
                for part in ("NAME", "EMAIL")}
-        return {**os.environ, **who, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+        # Without any GIT_ setting from outside (a git hook sets GIT_DIR): git would use that repo
+        outside = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        return {**outside, **who, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                 "LOG": str(self.log), "STATE": str(self.state), "STOP_AT": stop_at,
                 "F": str(self.f), "DOWN": down, "API_TRIES": str(api_tries), "F_ERROR": f_error}
