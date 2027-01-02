@@ -99,10 +99,10 @@ that asks you to sign in is Cloudflare Access doing its job. On the PC:
 
 ```sh
 curl -s -o /dev/null -w '%{http_code} dashboard\n' http://127.0.0.1:3000/login
-curl -s -m 20 http://127.0.0.1:8001/health; echo
+curl -s -m 20 -w '\n%{http_code} API\n' http://127.0.0.1:8001/health
 ```
 
-`200 dashboard` and `"status":"ok"` mean both run, so it is the tunnel. `000` means not running.
+`200 dashboard` and `200 API` mean both run, so it is the tunnel. `000` means not running.
 
 **Fix.**
 
@@ -221,11 +221,11 @@ one migration.
 
 **Then keep the backup from before.** `apex-deploy` made it just before the deploy, but files are named by
 the day, so another deploy or backup that day overwrites it. In the list, take the newest one that is
-**older than the deploy**:
+**older than the deploy**, and put its day in place of `put-the-day-here`:
 
 ```sh
 ls -lt --time-style='+%b %d %H:%M' /mnt/f/APEX-backups/apex-*.dump | head -14
-export GOOD=/mnt/f/APEX-backups/apex-2027-01-01.dump
+export GOOD=/mnt/f/APEX-backups/apex-put-the-day-here.dump
 mkdir -p /mnt/f/APEX-backups/keep && cp -n "${GOOD:?}" /mnt/f/APEX-backups/keep/before-deploy-$(date +%F-%H%M).dump; ls -lh /mnt/f/APEX-backups/keep
 ```
 
@@ -291,7 +291,8 @@ Take these in order, and stop at the first that works:
    back to exactly that code, never further:
 
    ```sh
-   cd ~/repos/apex-control && git switch main && sudo systemctl stop apex-supervisor.timer apex-supervisor.service apex-bot apex-forge-worker apex-api \
+   cd ~/repos/apex-control && git switch main && .venv/bin/python -m pip install -q -r requirements.txt \
+     && sudo systemctl stop apex-supervisor.timer apex-supervisor.service apex-bot apex-forge-worker apex-api \
      && .venv/bin/python -m alembic downgrade ${LAST:?} && .venv/bin/python -m alembic current && echo UNDONE
    ```
 
@@ -571,23 +572,26 @@ in Bitwarden ("APEX backup key").
 
 ### Get the files
 
+In the commands, put the day you want in place of `put-the-day-here`, written like in the list:
+year-month-day.
+
 **From F:.** The database's dump is plain, so nothing to get. For an encrypted one, list them and
 take one:
 
 ```sh
 sudo rclone --config /etc/apex-backup/rclone.conf lsf apex-local:
-mkdir -p ~/restore && chmod 700 ~/restore && sudo rclone --config /etc/apex-backup/rclone.conf copy apex-local:listmonk-2027-01-01.tar.gz ~/restore && sudo chown -R "$USER": ~/restore
+mkdir -p ~/restore && chmod 700 ~/restore && sudo rclone --config /etc/apex-backup/rclone.conf copy apex-local:listmonk-put-the-day-here.tar.gz ~/restore && sudo chown -R "$USER": ~/restore
 ```
 
 **From Google Drive.** One folder a day, everything in it:
 
 ```sh
 sudo rclone --config /etc/apex-backup/rclone.conf lsf apex-offsite:
-mkdir -p ~/restore && chmod 700 ~/restore && sudo rclone --config /etc/apex-backup/rclone.conf copy apex-offsite:2027-01-01 ~/restore && sudo chown -R "$USER": ~/restore
+mkdir -p ~/restore && chmod 700 ~/restore && sudo rclone --config /etc/apex-backup/rclone.conf copy apex-offsite:put-the-day-here ~/restore && sudo chown -R "$USER": ~/restore
 cd ~/restore && sha256sum -c SHA256SUMS
 ```
 
-Every line has to end in `OK`. Use your own day. `~/restore` then holds keys and passwords, so delete
+Every line has to end in `OK`. `~/restore` then holds keys and passwords, so delete
 it when you are done (**warning:** this deletes the folder): `rm -rf ~/restore`.
 
 ### The database
@@ -595,30 +599,40 @@ it when you are done (**warning:** this deletes the folder): `rm -rf ~/restore`.
 This puts the backup **beside** the live database first, and swaps the two only once it looks right.
 The old one is kept, so each step can be taken back. APEX is down from step 2 to step 6.
 
-1. Pick the dump, and keep a copy that no later backup overwrites:
+1. Find the database's container and the dumps:
 
    ```sh
    export DB=${APEX_DB_CONTAINER:-lbkx3r75w3gyostpl87xq2yc}; docker ps --filter "name=$DB" --format '{{.Names}} {{.Status}}'
    ls -lht /mnt/f/APEX-backups/apex-*.dump | head -14
-   export DUMP=/mnt/f/APEX-backups/apex-2027-01-01.dump
-   mkdir -p /mnt/f/APEX-backups/keep && cp -n "$DUMP" /mnt/f/APEX-backups/keep/restored-$(date +%F-%H%M).dump
    ```
 
-   The copy gets another name on purpose: the nightly clean-up deletes every `apex-….dump` older than 14
-   days, in `keep` too.
+   The first line has to show the container. If it shows nothing, the container has another name: find it
+   with `docker ps`, run `export APEX_DB_CONTAINER=` with that name, and start this step again.
 
-   From Google Drive: `export DUMP=~/restore/apex-2027-01-01.dump`.
+   Pick a dump and put its day in place of `put-the-day-here`. This also keeps a copy that no later backup
+   overwrites. The copy gets another name on purpose: the nightly clean-up deletes every `apex-….dump`
+   older than 14 days, in `keep` too.
 
-   The first line has to show the database's container. If it shows nothing, the container has another
-   name: find it with `docker ps`, run `export APEX_DB_CONTAINER=` with that name, and start step 1 again.
+   ```sh
+   export DUMP=/mnt/f/APEX-backups/apex-put-the-day-here.dump
+   mkdir -p /mnt/f/APEX-backups/keep && cp -n "$DUMP" /mnt/f/APEX-backups/keep/restored-$(date +%F-%H%M).dump && echo KEPT
+   ```
 
-2. Stop everything that writes, and save the database as it is now. If the dump fails because the
-   database is broken, go on.
+   **A dump from Google Drive** is in `~/restore` and needs no copy. Instead of the second block:
+
+   ```sh
+   export DUMP=~/restore/apex-put-the-day-here.dump; ls -lh "$DUMP"
+   ```
+
+2. Stop everything that writes, and save the database as it is now:
 
    ```sh
    sudo systemctl stop apex-supervisor.timer apex-supervisor.service && sudo systemctl stop apex-bot apex-forge-worker apex-api
-   docker exec "$DB" sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > /mnt/f/APEX-backups/keep/before-restore-$(date +%F-%H%M).dump; ls -lh /mnt/f/APEX-backups/keep
+   docker exec "$DB" sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > /mnt/f/APEX-backups/keep/before-restore-$(date +%F-%H%M).dump && echo SAVED; ls -lh /mnt/f/APEX-backups/keep
    ```
+
+   Without `SAVED`, that new file is empty or cut off, and **no backup**. Is the database itself broken?
+   Then go on: step 5 keeps the old one anyway. Otherwise find out why first (a full disk, `F:` gone).
 
 3. Put the backup in a new database. It has to end with `RESTORED`:
 
@@ -688,10 +702,17 @@ it: its name can start with a dot).
 
 Each goes into an **empty** stack.
 
-1. [Get](#get-the-files) the archive, and unpack it. For Plausible, `plausible` in both places:
+1. Say which one, `listmonk` or `plausible`. Every step below then works on that one only. Do this again in
+   every new window:
 
    ```sh
-   mkdir -p ~/restore/listmonk && tar -xzf ~/restore/listmonk-2027-01-01.tar.gz -C ~/restore/listmonk && ls -A ~/restore/listmonk
+   export STACK=put-listmonk-or-plausible-here
+   ```
+
+   [Get](#get-the-files) its archive, and unpack it:
+
+   ```sh
+   mkdir -p ~/restore/${STACK:?} && tar -xzf ~/restore/${STACK:?}-put-the-day-here.tar.gz -C ~/restore/${STACK:?} && ls -A ~/restore/${STACK:?}
    ```
 
 2. Is the old data still there, even damaged? Ask Claude before this step.
@@ -699,11 +720,14 @@ Each goes into an **empty** stack.
    step 1 showed `db.dump`:
 
    ```sh
-   cd ~/repos/apex-control/infra/listmonk && docker compose down -v
+   cd ~/repos/apex-control/infra/${STACK:?} && docker compose down -v
    ```
 
-3. Put its settings back: `cp ~/restore/listmonk/.env ~/repos/apex-control/infra/listmonk/.env`. That
-   replaces the `.env` there.
+3. Put its settings back. **Warning:** this replaces the `.env` there:
+
+   ```sh
+   cp ~/restore/${STACK:?}/.env ~/repos/apex-control/infra/${STACK:?}/.env
+   ```
 
 4. Run the block for that stack from
    [If the PC is lost](infra/backup/README.md#if-the-pc-is-lost), in the stack's own folder. Plausible
@@ -739,8 +763,8 @@ In this order, with Claude.
    `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt`, then
    `cd src/dashboard && npm ci && npm run build`.
 4. Coolify, then start APEX's database in it. If its container has another name now, run
-   `export APEX_DB_CONTAINER=` with that name first. Then [the database](#the-database), steps 1 and
-   3 to 5, with `--no-owner` added to `pg_restore`.
+   `export APEX_DB_CONTAINER=` with that name first. Then [the database](#the-database), step 1
+   with the dump from Google Drive, then steps 3 to 5, with `--no-owner` added to `pg_restore`.
 5. APEX's scripts and services: copy them from `infra/pc/` to where [its README](infra/pc/README.md) says,
    and change what is different on this PC. Write the heartbeat's script and the sudo rules again (the same
    README says what they do). After `sudo systemctl daemon-reload`, do step 6 of the database, then
