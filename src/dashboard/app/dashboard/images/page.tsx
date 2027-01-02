@@ -188,6 +188,7 @@ export default function ImagesPage() {
   const [projects, setProjects] = useState<{ key: string; name: string }[]>([]);
   const [form, setForm] = useState<ImageForm>(emptyForm);
   const [asking, setAsking] = useState(false);
+  const [accepted, setAccepted] = useState(0); // images asked for since the list was last read
   const [large, setLarge] = useState<ImageItem | null>(null);
   const promptBox = useRef<HTMLTextAreaElement>(null);
   const closeLarge = useCallback(() => setLarge(null), []);
@@ -207,6 +208,7 @@ export default function ImagesPage() {
       if (id !== latestLoad.current) return;
       setLoaded({ list: data, filter: project });
       setLoadError(null);
+      setAccepted(0);
     } catch (e) {
       if (id !== latestLoad.current) return;
       console.error(e);
@@ -238,6 +240,7 @@ export default function ImagesPage() {
     try {
       const asked: ImageItem[] = await apiFetch('/api/images', { method: 'POST', body: JSON.stringify(payload(form)) });
       setLoaded(was => was && { ...was, list: withAsked(was.list, asked, was.filter) });
+      setAccepted(asked.length);
       // A filter that would hide them is taken off
       setProject(shown => (shown === 'all' || shown === form.project ? shown : 'all'));
       await refresh();
@@ -327,7 +330,9 @@ export default function ImagesPage() {
             </span>
           </div>
           {loaded?.filter !== project ? (
-            !loadError && <div style={{ color: 'var(--text-muted)', fontSize: '13px' }}>Loading...</div>
+            accepted > 0
+              ? <div role="status" style={{ color: 'var(--text-secondary)', fontSize: '13px' }}>{accepted === 1 ? 'Your image is' : `Your ${accepted} images are`} in the queue. The list shows {accepted === 1 ? 'it' : 'them'} once it loads.</div>
+              : !loadError && <div style={{ color: 'var(--text-muted)', fontSize: '13px' }}>Loading...</div>
           ) : list.images.length === 0 ? (
             <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px' }}>
               {project === 'all' ? 'No images yet.' : 'No images for this project.'}

@@ -9,9 +9,9 @@ It takes turns with everything else on the card (src/gpu_broker.py), as a batch 
 - Hunter's own questions go first. One that comes while images are made waits for the image going now,
   which takes seconds, and not for the rest. One that comes while ComfyUI starts or reads the model from
   disk stops that.
-- It never runs while Hunter games or any other hold is on the GPU, nor while a program that set no hold
-  keeps the card busy. An image that is going when a hold comes is stopped within seconds and made
-  again later. It doesn't run while APEX is paused (/pause) either.
+- It never runs while a hold is on the GPU, as when Hunter games: an image that is going when one comes
+  is stopped within seconds and made again later. A program that set no hold and keeps the card busy is
+  noticed before a turn and between two images. It doesn't run while APEX is paused (/pause) either.
 - Before a turn the chat model is taken off the card, and after it ComfyUI ends, so that the card's
   memory is free for the next model before anyone else gets a turn.
 
@@ -430,7 +430,7 @@ class Maker:
                        payload={"shape": picture.shape}, session_factory=self.sessions)
             return True
         except (NotNow, _GiveWay):  # no fault of the image's, and no failed run
-            await self._change(picture, status=WAITING, tries=0)
+            await self._change(picture, status=WAITING, tries=picture.tries - 1)
             raise
         except _Deleted:
             return False  # ComfyUI still works on it: a new turn for the rest

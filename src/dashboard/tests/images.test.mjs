@@ -84,6 +84,10 @@ describe('the list, before it is read again', () => {
     assert.deepEqual(after.images.map(i => i.id), ['d', 'c', 'b', 'a']);
     assert.equal(after.total, 4);
   });
+  test('counts nothing twice that a load brought before the answer', () => {
+    const after = images.withAsked(before, [before.images[0], item('c', 'GGD')], 'GGD');
+    assert.deepEqual([after.waiting, after.total, after.images.length], [before.waiting + 1, 3, 3]);
+  });
   test('counts what its filter hides as waiting, and does not show it', () => {
     const after = images.withAsked(before, [item('c', null)], 'GGD');
     assert.deepEqual([after.waiting, after.total, after.images.length], [2, 2, 2]);

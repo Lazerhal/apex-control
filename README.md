@@ -2344,9 +2344,11 @@ until `IMAGE_GENERATION=true`.
 
 - Your own questions go first. One that you ask while images are made waits for the image going now (seconds),
   not for the rest. Starting ComfyUI and reading the model from disk take longer, and a question stops those.
-- Nothing is made while you game, while any `/gpu` hold is on, while APEX is paused, or while another program
-  keeps the card busy (20% or more). A game that starts stops the image going now within seconds, and that image
-  is made again later. The page says what the queue waits for, and APEX looks again every minute.
+- Nothing is made while a `/gpu` hold is on, while APEX is paused, or while another program keeps the card busy
+  (20% or more). A hold that starts stops the image going now within seconds, and that image is made again later.
+  A game sets one by itself if the Windows agent knows it (`games` in its settings); for any other, send
+  `/gpu gaming` first. Without a hold, a game is only noticed before a turn and between two images. The page says
+  what the queue waits for, and APEX looks again every minute.
 - An image that runs out of the card's memory, or whose ComfyUI goes away, is tried three times in all. With less
   than 500 MB free on the disk nothing is made, and the chat model stays on the card.
 - The chat model is taken off the card first and ComfyUI ends after each turn, so the chat model loads again on the

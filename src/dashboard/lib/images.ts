@@ -79,8 +79,9 @@ export function formOf(image: Pick<ImageItem, 'prompt' | 'project' | 'shape'>): 
 // load works. filter: what the list is filtered by, "all" or a project's key
 export function withAsked(list: ImageList, asked: ImageItem[], filter: string): ImageList {
   const known = new Set(list.images.map(i => i.id));
-  const added = asked.filter(i => !known.has(i.id) && (filter === 'all' || i.project?.key === filter)).reverse();
-  return { ...list, waiting: list.waiting + asked.length, total: list.total + added.length, images: [...added, ...list.images] };
+  const fresh = asked.filter(i => !known.has(i.id)); // a load can have brought them before the answer
+  const added = fresh.filter(i => filter === 'all' || i.project?.key === filter).reverse();
+  return { ...list, waiting: list.waiting + fresh.length, total: list.total + added.length, images: [...added, ...list.images] };
 }
 
 export function withoutDeleted(list: ImageList, id: string): ImageList {

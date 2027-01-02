@@ -47,6 +47,7 @@ class FakeComfyUI:
         self.freed = []
         self.up = True
         self.hang = False             # never finishes
+        self.forgets = 0              # so many jobs are lost, as when it ends and is started again
         self.refuse: dict | None = None
         self.fail: dict | None = None  # the status of a failed run
         self.during = None            # called with each piece of work
@@ -66,9 +67,12 @@ class FakeComfyUI:
             if self.refuse:
                 return httpx.Response(400, json=self.refuse)
             return httpx.Response(200, json={"prompt_id": str(len(self.graphs)), "number": 1})
+        if path == "/queue":
+            going = [[1, str(len(self.graphs)), {}, {}, []]] if self.hang else []
+            return httpx.Response(200, json={"queue_running": going, "queue_pending": []})
         if path.startswith("/history/"):
             id_ = path.rsplit("/", 1)[1]
-            if self.hang:
+            if self.hang or len(self.graphs) <= self.forgets:
                 return httpx.Response(200, json={})
             return httpx.Response(200, json={id_: {
                 "status": self.fail or {"status_str": "success", "completed": True, "messages": []},
@@ -528,6 +532,26 @@ async def test_nothing_starts_on_a_card_that_can_not_be_read(maker, card, comfyu
         assert maker.why_waiting() == "the graphics card's memory can't be read (nvidia-smi)"
     else:
         assert card.unloaded == ["qwen3:14b"] and now(maker, picture).status == "made"
+
+
+@pytest.mark.parametrize("times, status", [(1, "made"), (3, "failed")])
+async def test_one_a_new_comfyui_knows_nothing_of_is_made_again(maker, comfyui, times, status):
+    comfyui.forgets = times
+    picture, = await ask(maker)
+    await done(maker)
+    assert now(maker, picture).status == status and len(comfyui.graphs) == min(times + 1, 3)
+    assert now(maker, picture).error == (None if status == "made" else "The image service started again while it worked")
+
+
+async def test_a_hold_takes_back_its_own_try_alone(maker, comfyui, presence):
+    picture, = await ask(maker)
+    picture.tries = 2  # it failed twice before
+    maker.store.save(picture)
+    comfyui.hang = True
+    async def game(): presence.game()
+    comfyui.during = game
+    await done(maker)
+    assert (now(maker, picture).status, now(maker, picture).tries) == ("waiting", 2)
 
 
 async def test_a_card_that_can_not_be_read_for_a_moment_is_read_again(maker, card, monkeypatch):

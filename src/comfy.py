@@ -168,6 +168,12 @@ class Comfy:
     async def _finished(self, prompt_id: str) -> dict[str, dict]:
         """Waits for the work to end. Where its images are, by node."""
         while True:
+            # Before the history, where a job goes once it ends: it is in one of the two, unless ComfyUI
+            # ended and systemd started a new one, which knows nothing of it
+            queue = await self._client.get("/queue")
+            queue.raise_for_status()
+            jobs = queue.json()
+            known = any(job[1] == prompt_id for job in jobs["queue_running"] + jobs["queue_pending"])
             response = await self._client.get(f"/history/{prompt_id}")
             response.raise_for_status()
             entry = response.json().get(prompt_id)
@@ -176,6 +182,8 @@ class Comfy:
                 if status.get("status_str") != "success":
                     raise _failure(status)
                 return {node: entry["outputs"][node]["images"][0] for node in (FULL, SMALL)}
+            if not known:
+                raise NotRunning("The image service started again while it worked")
             await asyncio.sleep(self.poll_seconds)
 
     async def _image(self, where: dict) -> bytes:

@@ -47,11 +47,14 @@ It needs Python 3.12, an NVIDIA driver of version 580 or newer (`nvidia-smi` sho
    cd ~/repos/apex-control && .venv/bin/python -m src.images "A red apple on a wooden table, morning light"
    ```
 
-5. Measure it, so that the GPU broker counts right. Run this, make four images on the dashboard's Images page,
-   then press Ctrl+C: it shows the most memory the card used. Take off what it showed before the images, and
-   put that as `z-image-turbo` in `MODEL_BYTES` (`src/gpu_broker.py`), which has an estimate of 10 GB until then.
+5. Measure it, so that the GPU broker counts right, at a time when nothing else uses the card: no game, no night
+   work, and no question to APEX until you are done. This takes Ollama's models off the card and then shows the
+   memory in use. Make four images on the dashboard's Images page, then press Ctrl+C. The most it used less what
+   it showed before the images goes in `MODEL_BYTES` (`src/gpu_broker.py`) as `z-image-turbo`, which has an
+   estimate of 10 GB until then. If "before" is over 4000 MiB, a model was still on the card: start again.
 
    ```sh
+   ollama ps | awk 'NR>1{print $1}' | xargs -rn1 ollama stop; sleep 10
    nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits --loop-ms=500 | awk 'NR==1{b=$1} $1>m{m=$1} {printf "\rbefore %d MiB, most %d MiB ", b, m; fflush()}'
    ```
 
