@@ -80,7 +80,7 @@ TIMEOUT = httpx.Timeout(60, connect=5)
 # /health answers at once: a status check never ties up the API waiting on a stalled host
 HEALTH_TIMEOUT = httpx.Timeout(5, connect=3)
 # No connection to the agent, so the call never reached it
-NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol)
+NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 # The agent's answers that mean "try again later", not "refused"
 RETRY_STATUSES = frozenset({429, 503})
 # The agent ran it, or refused this action or value: the only answers that count for or

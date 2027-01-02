@@ -135,11 +135,25 @@ def test_without_a_setup_nothing_is_sent(pc, check, capsys):
 
 
 @pytest.mark.parametrize("content", ["", "[]", '{"url": "https://x.example"}', '{"url": 5, "key": "k"}',
-                                     '{"url": "http://x.example", "key": "k"}', '{"url": "https://x", "key": ""}'])
-def test_a_broken_config_is_no_config_and_shows_no_key(pc, content, caplog):
+                                     '{"url": "http://x.example", "key": "k"}', '{"url": "https://x", "key": ""}',
+                                     '{"url": "https://[x.example", "key": "k"}'])
+def test_a_broken_config_is_a_failed_signal_and_shows_no_key(pc, check, content, caplog, capsys, austin):
     outside_check.CONFIG.write_text(content)
-    assert outside_check.read_config() is None
-    assert "run the setup again" in caplog.text
+    assert outside_check.main(["signal"]) == 1  # so systemd shows it as failed
+    assert outside_check.main(["test"]) == 1
+    outside_check.planned_shutdown(60)
+    assert check.got == [] and austin.sent == []
+    assert "Run its setup again" in caplog.text and "Run its setup again" in capsys.readouterr().out
+    assert "x.example" not in caplog.text
+
+
+def test_austin_tells_of_a_broken_config(pc, austin):
+    outside_check.CONFIG.write_text("{")
+    assert outside_check.main(["signal"]) == 1
+    state = json.loads(outside_check.STATE.read_text())
+    outside_check.STATE.write_text(json.dumps({**state, "since": {"config": time.time() - HOUR}}))
+    assert outside_check.main(["signal"]) == 1
+    assert len(austin.sent) == 1 and "sends no signal" in austin.sent[0]
 
 
 def test_the_signal_needs_nothing_but_python():
@@ -291,7 +305,7 @@ async def test_a_shutdown_that_may_be_on_its_way_is_announced_too(pc, check, cli
 
 @pytest.mark.parametrize("error, announced", [
     (httpx.ReadTimeout, 1), (httpx.ReadError, 1), (httpx.RemoteProtocolError, 1),
-    (httpx.ConnectError, 0), (httpx.ConnectTimeout, 0)])
+    (httpx.ConnectError, 0), (httpx.ConnectTimeout, 0), (httpx.PoolTimeout, 0)])
 async def test_a_shutdown_whose_answer_never_came_is_announced(
         pc, check, client, agent, told, monkeypatch, error, announced):  # noqa: F811
     req = await file(client)
@@ -444,6 +458,14 @@ def test_a_second_setup_keeps_the_token_and_the_key(workshop, pc):
         "CHAT_ID": str(get_settings().telegram_owner_chat_id), "SIGNAL_KEY": "the-key"}
     assert "--device" in workshop.calls()[0]["args"]
     assert json.loads(outside_check.CONFIG.read_text())["key"] == "the-key"
+
+
+def test_a_setup_over_a_broken_config_starts_anew(workshop, pc):
+    outside_check.CONFIG.write_text("{")
+    workshop.typed = ["", NEW_TOKEN]  # Enter keeps nothing: nobody knows what was there
+    assert outside_check.main(["setup"]) == 0
+    key = json.loads(outside_check.CONFIG.read_text())["key"]
+    assert len(key) == 64 and json.loads(workshop.calls()[2]["secrets"])["SIGNAL_KEY"] == key
 
 
 def test_austins_token_and_nonsense_are_turned_down(workshop, pc, capsys, monkeypatch):

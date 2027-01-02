@@ -78,6 +78,8 @@ export class Watch {
 
   async signal(body) {
     const now = Date.now();
+    // Two signals at once can't undo each other: while an object waits for its storage, Cloudflare
+    // gives it no other request, and nothing but storage is waited for between the get and the put
     const signal = heard(await this.storage.get("signal"), body, now);
     await this.storage.put("signal", signal);
     return json({ trouble: trouble(signal, await this.storage.get("watch"), now) });

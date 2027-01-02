@@ -66,10 +66,12 @@ TROUBLE = {
             "the page open, and show the words in infra/outside-check/wrangler.jsonc?",
     "refused": "The outside check refuses APEX's signal, so it may say that APEX is silent. Run its setup "
                "again (infra/outside-check/README.md)",
+    "config": "APEX can't read the outside check's address and key, so it sends no signal and the check will say "
+              "that APEX is silent. Run its setup again (infra/outside-check/README.md)",
     "unreachable": "The outside check on Cloudflare doesn't answer, so nothing would tell you that the PC is off",
 }
 # While these last, the check can't say whether its other troubles are over
-BLIND = ("refused", "unreachable")
+BLIND = ("refused", "config", "unreachable")
 
 NODE_AT_LEAST = (22, 19)        # what the pinned Wrangler needs
 SCOPES = ("account:read", "user:read", "workers:write", "workers_scripts:write")
@@ -78,7 +80,7 @@ NEW_ADDRESS_WAIT = 300          # a new workers.dev address takes a few minutes 
 
 
 class CheckFailed(Exception):
-    """The check didn't take it. code: "refused" or "unreachable"."""
+    """The check didn't take it, or wasn't asked. code: one of BLIND."""
 
     def __init__(self, code: str, why: str):
         super().__init__(why)
@@ -95,18 +97,17 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def read_config() -> dict | None:
-    """The check's address and key, or None while it isn't set up."""
+    """The check's address and key, or None while it isn't set up. Raises CheckFailed for a file
+    that is there but broken: the check has heard signals, so their end must not look like success."""
     try:
         config = json.loads(CONFIG.read_text())
         url, key = config["url"], config["key"]
+        if not isinstance(url, str) or not isinstance(key, str) or not key or not _safe(url):
+            raise ValueError
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, KeyError, TypeError):
-        logger.error("%s can't be read: run the setup again", CONFIG)
-        return None
-    if not isinstance(url, str) or not isinstance(key, str) or not key or not _safe(url):
-        logger.error("%s isn't right: run the setup again", CONFIG)
-        return None
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise CheckFailed("config", f"{CONFIG}: {type(e).__name__}") from None
     return {"url": url.rstrip("/"), "key": key}
 
 
@@ -184,18 +185,18 @@ def planned_shutdown(seconds: object = None) -> None:
 
 
 def send_signal() -> int:
-    config = read_config()
-    if not config:
-        print("The outside check isn't set up on this PC: no signal sent")
-        return 0
     try:
+        config = read_config()
+        if not config:
+            print("The outside check isn't set up on this PC: no signal sent")
+            return 0
         answer = post(config, "/signal", {"boot": boot_id(), "supervisor_late": supervisor_late()})
         codes = answer.get("trouble")
         troubles = [code for code in (codes if isinstance(codes, list) else [])
                     if isinstance(code, str) and code in TROUBLE]
         failed = False
     except CheckFailed as e:
-        logger.error("The outside check didn't take the signal: %s", e)
+        logger.error("The outside check didn't get the signal: %s", e)
         troubles, failed = [e.code], True
     for code in troubles:
         logger.warning("%s", TROUBLE[code])
@@ -260,11 +261,11 @@ def _save(path: Path, content: dict) -> None:
 
 
 def send_test() -> int:
-    config = read_config()
-    if not config:
-        print("The outside check isn't set up on this PC")
-        return 1
     try:
+        config = read_config()
+        if not config:
+            print("The outside check isn't set up on this PC")
+            return 1
         troubles = post(config, "/test", {}).get("trouble")
     except CheckFailed as e:
         print(f"{TROUBLE[e.code]} ({e})")
@@ -364,7 +365,10 @@ def setup(device: bool = False) -> int:
     settings = get_settings()
     chat = str(settings.telegram_owner_chat_id)
     node = find_node()
-    before = read_config()
+    try:
+        before = read_config()
+    except CheckFailed:
+        before = None  # broken: everything anew
     token = ask_token(settings.telegram_bot_token, chat, keep=before is not None)
     # One key for good: a second setup that stops halfway leaves the signal working
     key = before["key"] if before else secrets.token_hex(32)

@@ -60,7 +60,8 @@ sudo systemctl start apex-signal.timer && sudo systemctl start apex-signal.servi
 The PC does. The check answers every signal with what is wrong with itself: its schedule has stopped,
 Telegram refuses its bot (it tries that once a day, without a message), or it can't read the public
 page that shows whether the tunnel works. When that, or no answer at
-all, lasts an hour while the internet works, Austin tells you. If Cloudflare or Telegram is down at the
+all, lasts an hour while the internet works, Austin tells you. The same goes for a broken file with the
+check's address and key: then no signal goes out, and the check takes the PC for off. If Cloudflare or Telegram is down at the
 very moment the PC goes off, you hear nothing until they are back.
 
 To look by hand: `.venv/bin/python -m src.outside_check signal` sends one signal and says whether the
