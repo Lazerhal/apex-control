@@ -805,7 +805,7 @@ async def test_a_decided_idea_has_no_next_step(client, idea, db):
 
 async def test_austins_list_says_the_score_and_the_recommendation(bot, idea):
     await run(FakeModel(answer(values(7))))
-    assert "[new, 70/100, build now] Quote tracker" in await send(bot, "/build")
+    assert f"{idea['id'][:6]} Quote tracker (70/100, build now)" in await send(bot, "/build")
 
 
 async def test_many_scores_take_one_line_of_the_brief(bot, client, idea, db):

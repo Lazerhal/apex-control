@@ -709,7 +709,7 @@ decide - Log a decision: /decide KEY what because why, or /decide KEY for the on
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea your idea; /idea ref for what is known of one
-build - Ideas, a build spec for one, or its repo: /build, /build ref, or /build ref repo
+build - Where each idea stands: /build; go on with one, from a spec to its first build: /build ref
 recommend - Open findings: /recommend or /recommend KEY; /recommend ref status marks one
 weekly - What happened in the last 7 days: /weekly, or /weekly days
 friction - What keeps getting in the way: /friction, or /friction KEY text to log something
@@ -761,7 +761,8 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   opened, merged and failed, and new findings; then ideas logged, approval requests decided, and
   model calls with their cost. Nothing is written and no model is asked. `/weekly review` sends the last
   review Oracle wrote (Oracle's weekly review, above).
-- `/build` lists the ideas with their refs and scores ("Idea scores", below). `/build ref` files an `idea.to_spec` request (L2,
+- `/build` shows where every idea stands, its score and what comes next ("From an idea to a first build" and
+  "Idea scores", below). `/build ref` files an `idea.to_spec` request (L2,
   `POST /api/ideas/{id}/build`); once you approve it, the `idea-specs` job (every 5 minutes, two at
   a time, not while APEX is paused) asks the local model on this PC, never an outside one, for a
   short build spec, keeps it on the idea, marks the idea `spec_ready`, and Austin tells you.
@@ -770,6 +771,39 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   at most, then the request ends as failed without counting against `idea.to_spec`; so does one
   whose idea was deleted or moved on meanwhile. What you do with the spec then is under "An idea's
   build spec", below, and the repo after that under "A repo from an approved spec".
+
+### From an idea to a first build
+
+An idea goes through these steps, and nothing goes on to the next one by itself: each has a gate that only
+you open (`src/idea_gates.py`).
+
+| Step | What you send | What it waits for |
+|---|---|---|
+| Idea | `/idea ...` | your answers to Austin's questions, if you like |
+| Spec | `/build ref` | `/approve`, then you read it: `/build ref approve 1` |
+| Repo and project | `/build ref repo` | `/approve`, and `/confirm` with the code |
+| On GitHub | `/build ref repo github` | `/approve`, and `/confirm` with the code |
+| First build | `/build ref start` | `/approve`, then you merge the pull request |
+
+`/build` lists what waits for you first, each with its next command, then what APEX is working on, the
+backlog and what is built. The Ideas page says the same under each idea, and Wait for you counts them
+(`GET /api/idea-gates`). It is worked out from what each step keeps, so it is never behind.
+
+- **Not now:** `/build ref backlog` keeps an idea for later, `/build ref drop` lets it go (`rejected`; it
+  stays readable), and `/build ref resume` picks either up again, with the spec and the approval it had.
+  The Ideas page has a button for each. Setting an idea aside ends the requests and questions that were
+  open for it. `/build ref` on one in the backlog that has no spec yet asks for the spec right away. An
+  idea that became a project is past this: park the project.
+- **The first build:** `/build ref start` takes the first open task of the new project (`/build ref start
+  T-002` another one) and files a request that shows word for word what Forge would be told. It is a code
+  change, so L2 (`forge.code_change.first_build`), and it always waits for your OK, also if
+  `forge.code_change` ever moves up. Once you approve it, the `idea-scaffolds` job queues it like any `/forge`
+  within a minute (not while APEX is paused), unless the task or the project changed since you read it
+  (`src/first_build.py`). Forge opens a pull request, and from then on you use `/forge`. A build that failed
+  or was cancelled can be asked for again.
+- **Forge's own GitHub login** (`FORGE_GH_CONFIG_DIR`) doesn't see a new private repo by itself: invite that
+  account with write access on GitHub (the repo's Settings, Collaborators) before the first build, and
+  accept it there. Otherwise the build fails with git's reason, and you can ask again.
 
 ### /idea: idea intake
 

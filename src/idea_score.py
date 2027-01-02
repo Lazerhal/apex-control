@@ -38,12 +38,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from src import approvals
+from src import approvals, idea_aside
 from src import idea_rules as rules
 from src.config import get_settings
 from src.db.models import ApprovalRequest, Idea, Project, ReusableAsset, not_parked
 from src.events import emit
-from src.idea_build import WITH_SPEC, ref, storable
+from src.idea_build import ref, storable
 
 logger = logging.getLogger(__name__)
 
@@ -489,7 +489,7 @@ def _lines(idea: Idea, result: rules.Judged) -> list[str]:
         by = " (yours)" if v.by == "hunter" else ""
         lines.append(f"  {v.factor.name:<26} {value:>2} x {v.factor.weight:<2}{by} {v.reason}"
                      + (f' ["{v.quote}"]' if v.quote else ""))
-    return [*lines, rules.next_step(result, ref(idea.id), idea.status in WITH_SPEC)]
+    return [*lines, rules.next_step(result, ref(idea.id), idea_aside.with_spec(idea))]
 
 
 async def _main(wanted: str | None, save: bool, model=None) -> int:

@@ -7,7 +7,7 @@ import math
 from src import log_safety
 from src.config import get_settings
 from src.api.routers import projects, tasks, notes, handoffs, changes, ideas, dashboard, events
-from src.api.routers import idea_repos, idea_specs
+from src.api.routers import idea_gates, idea_repos, idea_specs
 from src.api.routers import (approvals, change_requests, costs, docs, findings, gpu, hermes,
                              integrations, machine, scout, task_board)
 from src.api.routers import (decisions, kill_score, prompt_archive, prototype_scores, reports,
@@ -94,6 +94,7 @@ app.include_router(idea_intake.router, dependencies=[Depends(get_current_user_or
 app.include_router(ideas.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(idea_specs.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(idea_repos.router, dependencies=[Depends(get_current_user_or_bot)])
+app.include_router(idea_gates.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(dashboard.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(costs.router, dependencies=[Depends(get_current_user_or_bot)])
 app.include_router(claude_tokens.router, dependencies=[Depends(get_current_user_or_bot)])

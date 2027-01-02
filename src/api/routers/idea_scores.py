@@ -6,14 +6,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import approvals, idea_score
+from src import approvals, idea_aside, idea_score
 from src import idea_rules as rules
 from src.api.idea_score_schemas import FactorId, IdeaFactor, IdeaScore, OwnValue
 from src.api.routers.approvals import owner
 from src.auth import get_current_user_or_bot
 from src.db.models import Idea
 from src.db.session import get_db
-from src.idea_build import WITH_SPEC, ref
+from src.idea_build import ref
 
 router = APIRouter(prefix="/api/ideas/{idea_id}/score", tags=["ideas"])
 
@@ -29,7 +29,7 @@ async def _view(db: AsyncSession, idea: Idea) -> IdeaScore:
         low=result.low if known else None, high=result.high if known else None,
         explanation=result.explanation if known else None,
         # Nothing to do any more for an idea that is decided
-        next_step=(rules.next_step(result, ref(idea.id), idea.status in WITH_SPEC)
+        next_step=(rules.next_step(result, ref(idea.id), idea_aside.with_spec(idea))
                    if known and idea.status not in idea_score.DECIDED else None),
         factors=[IdeaFactor(
             id=v.factor.id, name=v.factor.name, weight=v.factor.weight, value=v.value,
