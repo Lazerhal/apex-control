@@ -2373,6 +2373,107 @@
     }
    ]
   },
+  "/api/prototype-scores": {
+   "at": "2027-01-01T00:22:08.330029Z",
+   "new_days": 90,
+   "builds": [
+    {
+     "project": {
+      "id": "4aacf71f-760d-46c5-890a-f463b7579f0a",
+      "apex_id": "APEX-CONT-202701-C3D5",
+      "key": "EXB",
+      "name": "Example Blog"
+     },
+     "stage": "active-development",
+     "started": "2026-11-22",
+     "days": 39,
+     "looked": "2027-01-01",
+     "result": "mixed",
+     "score": 60,
+     "low": 40,
+     "high": 76,
+     "summary": "60 of 100: mixed. Best: leverage. Held back by quality. Not known: monetization and maintainability. Depending on that it lands between 40 and 76.",
+     "went_well": null,
+     "holds_back": null,
+     "next_step": "Put a first version live, however small.",
+     "lines": [
+      {
+       "id": "leverage",
+       "name": "Leverage",
+       "about": "What it shares with your other projects, and what they can take from it",
+       "value": 8,
+       "by": "hunter",
+       "counts": true,
+       "reason": "The reuse check hasn't looked at its code yet. No part of it is in the reuse registry",
+       "evidence": [],
+       "worked_out": null,
+       "own_reason": "Two more blogs can use it"
+      },
+      {
+       "id": "quality",
+       "name": "Quality",
+       "about": "Whether its checks pass, and what is broken",
+       "value": 4,
+       "by": "hunter",
+       "counts": true,
+       "reason": "No critical or high problem is open in APEX. How its checks went isn't known: no GitHub repo is set for it",
+       "evidence": [],
+       "worked_out": null,
+       "own_reason": "It loses drafts"
+      },
+      {
+       "id": "speed",
+       "name": "Speed",
+       "about": "How long it took from the first commit until it was live",
+       "value": 6,
+       "by": "apex",
+       "counts": true,
+       "reason": "Its stage isn't live yet, 39 days after its first commit",
+       "evidence": [
+        "First commit: 2026-11-22"
+       ],
+       "worked_out": 6,
+       "own_reason": ""
+      },
+      {
+       "id": "monetization",
+       "name": "Monetization",
+       "about": "What it earns, and whether it has a way to be paid",
+       "value": null,
+       "by": null,
+       "counts": true,
+       "reason": "It isn't live yet, so whether it earns can't be known. Whether its code has a way to be paid isn't known yet",
+       "evidence": [],
+       "worked_out": null,
+       "own_reason": ""
+      },
+      {
+       "id": "maintainability",
+       "name": "Maintainability",
+       "about": "Its documents, its tests, and how many outside services it needs",
+       "value": null,
+       "by": null,
+       "counts": true,
+       "reason": "Its documents haven't been scored yet. It has 2 test files for 24 code files. What it depends on isn't recorded",
+       "evidence": [],
+       "worked_out": null,
+       "own_reason": ""
+      }
+     ]
+    }
+   ],
+   "unsure": [
+    {
+     "project": {
+      "id": "b5f51df5-db93-4504-b375-cb06c7de262f",
+      "apex_id": "APEX-SAAS-202701-5526",
+      "key": "EXS",
+      "name": "Example Shop"
+     },
+     "why": "its code wasn't looked at yet"
+    }
+   ]
+  },
   "/api/reports": {
    "period": "week",
    "since": "2026-12-26T00:19:44.328074Z",
