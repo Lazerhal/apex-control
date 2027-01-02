@@ -88,7 +88,8 @@ async def get_image(image_id: uuid.UUID, db: AsyncSession = Depends(get_db),
 async def get_file(image_id: uuid.UUID, small: bool = False, maker: Maker = Depends(get_maker)):
     """The PNG, or its small copy. It holds the picture alone: not the prompt, nor that it was generated."""
     picture = await _get(maker, image_id)
-    data = await asyncio.to_thread(maker.store.image, picture.id, small)
+    # Made, not only there: a full disk can keep the picture and lose the word that it was made
+    data = await asyncio.to_thread(maker.store.image, picture.id, small) if picture.status == images.MADE else None
     if data is None:
         raise HTTPException(status_code=404, detail="This image isn't made yet")
     # A few words of the prompt, in letters that are safe in a file's name and in a header

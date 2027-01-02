@@ -880,6 +880,8 @@ async def test_one_that_waits_has_no_file_yet(client, on, presence):
     presence.game()
     id_ = (await client.post("/api/images", json={"prompt": "A deer"})).json()[0]["id"]
     assert (await client.get(f"/api/images/{id_}/file")).status_code == 404
+    on.store._write(on.store._path(id_, ".png"), png(4, 4))  # there, but never said to be made
+    assert (await client.get(f"/api/images/{id_}/file")).status_code == 404
     await done(on)
     page = (await client.get("/api/images")).json()
     assert page["waiting"] == 1 and "gaming" in page["why_waiting"]
