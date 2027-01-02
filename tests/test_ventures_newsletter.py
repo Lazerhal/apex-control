@@ -782,7 +782,7 @@ async def test_what_listmonk_refuses_is_tried_again_each_hour(client, db, on, to
     lm.refuses = False
     await an_hour()
     assert await hand_over(lm) == 1 and len(lm.campaigns) == 1 and "start or schedule it yourself" in told[2]
-    assert "400" not in str(await one(client, draft["key"]))
+    assert (await one(client, draft["key"]))["handed"]["problem"] is None  # its refusal is gone
 
 
 async def test_an_issue_approved_when_the_key_is_gone_says_so(client, db, on, told, monkeypatch):
