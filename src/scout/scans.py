@@ -135,12 +135,13 @@ Leave out the product itself, shops that only sell it, and the sites the pages a
 empty list.
 {{"rivals": [{{"name": "...", "page": 1, "quote": "..."}}]}}"""
 
-RIVAL = f"""You read what one product says about itself on its own pages.
+RIVAL = f"""You read what one product says about itself on its own pages. You get its name and a few pages.
 {DATA_ONLY}
 Copy every quote word for word from a page, at most 30 words, with the number of that page:
 - "what": the sentence that says what it is
 - "price": what it costs, with the amount, or that it is free
 - "offers": the up to 4 most important things it offers
+Its maker may sell other products, or compare it with others: leave out what is said of those.
 Leave a quote "" when no page has it. Never work anything out.
 {{"what": {{"quote": "...", "page": 1}}, "price": {{"quote": "...", "page": 1}}, \
 "offers": [{{"quote": "...", "page": 1}}]}}"""
@@ -415,10 +416,11 @@ async def _growth(run: _Run) -> dict:
                 if promise:
                     around = rules.sentence_around(*_where(said["quote"], page), page.text)
         promotion = rules.promotion_of(said.get("promotion"), promise, around)
-        if promotion in ("allowed", "unknown"):     # a model may pass over the sentence that matters
-            for page in own:
-                if (against := rules.rule_against(page.text)) and (found_there := run.claim(against, page)):
-                    promise, promotion = found_there, rules.promotion_of(None, found_there, against)
+        for page in own if promotion != "forbidden" else []:    # a model may pass over the sentence that matters
+            if (against := rules.rule_against(page.text)) and (found_there := run.claim(against, page)):
+                says = rules.promotion_of(None, found_there, against)
+                if says == "forbidden" or promotion != "limited":
+                    promise, promotion = found_there, says
                     break
         kind = found.extra.get("kind")
         places.append(Place(
@@ -429,8 +431,10 @@ async def _growth(run: _Run) -> dict:
     return {"places": places}
 
 
-async def _look_at(run: _Run, rival: Rival, old: Rival | None, what: str) -> tuple[Rival, dict[str, str]]:
-    """The competitor with what it says on its own pages, and the text of those read whole now."""
+async def _look_at(run: _Run, rival: Rival, old: Rival | None, words: dict[str, str],
+                   others: list[str]) -> tuple[Rival, dict[str, str]]:
+    """The competitor with what it says on its own pages, and the text of those read whole now. others: the
+    other competitors' names."""
     async def pages_of(results: list[SearchResult]) -> list[scan_web.Read]:
         """Those that are still its own where they lead: a page that was sold or given up isn't."""
         return [p for p in await run.read(results) if rules.on_its_site(rival.name, p.url)]
@@ -440,15 +444,22 @@ async def _look_at(run: _Run, rival: Rival, old: Rival | None, what: str) -> tup
     missed = {url for url in known if url in run.reader.tried}
     if known and not own and not missed:
         return old, {}      # no room or time was left for it: it is as it was, and no miss
-    if not any(p.whole for p in own) or (old and old.price is None):
-        results = await run.search(f"{rival.name} {what} pricing") if not run.late() else []
+
+    def same_kind(texts) -> bool:
+        return rules.speaks_of(" ".join(words.values()), rival.name, texts)
+    fits = same_kind(p.text for p in own)   # its site can have come to sell something else
+    if not fits or not any(p.whole for p in own) or (old and old.price is None):
+        results = await run.search(f"{rival.name} {words['what']} pricing") if not run.late() else []
         results = [r for r in results if rules.on_its_site(rival.name, r.url)]
         # A name can have more than one owner: only one site is taken for it, and the same one each time
         site = rules.site_of(old.url) if old and old.url else rules.its_site(r.url for r in results)
         results = [r for r in results if rules.site_of(r.url) == site][:2]
         more = [p for p in await pages_of(results) if rules.site_of(p.url) == site]
         said = [*(f"{r.title} {r.snippet}" for r in results), *(p.text for p in more)]
-        if old and old.url or any(rules.name_on(rival.name, text) for text in said) and rules.speaks_of(what, said):
+        fits = fits or same_kind(said)
+        if not fits:
+            own = []        # those it had count as not read: what they said before keeps its date
+        elif old and old.url or any(rules.name_on(rival.name, text) for text in said):
             own += more
     own = list({p.url: p for p in own}.values())
     whole = {p.url: p.text for p in own if p.whole}
@@ -467,18 +478,20 @@ async def _look_at(run: _Run, rival: Rival, old: Rival | None, what: str) -> tup
     def still(claims) -> list[Claim]:
         """What it said last time and still says, as of today, or said on a page that couldn't be read."""
         return [c.model_copy(update={"read_on": run.today}) if c.url in whole else c for c in claims if c and (
-            rules.stands(c, whole[c.url]) if c.url in whole else c.url in kept
+            rules.stands(c, whole[c.url]) and not rules.of_another(c.quote, rival.name, others, whole[c.url])
+            if c.url in whole else c.url in kept
             # From a search engine's summary: until there is a newer one
             or not c.whole and not own and run.today - c.read_on < SUMMARY_LASTS)]
     # Those with a price first: only PAGES_ASKED are shown to the model
     shown = sorted(own, key=lambda p: (not rules.PRICE.search(p.text), not p.whole))[:PAGES_ASKED]
     said = {}
     if shown and not run.late():
-        said = await run.ask(RIVAL, material(shown, "", rules.PRICE)) or {}
+        said = await run.ask(RIVAL, material(shown, rival.name, rules.PRICE)) or {}
 
     def claim(item) -> Claim | None:
         page = _page(shown, item.get("page")) if isinstance(item, dict) else None
-        return page and run.claim(item.get("quote"), page)
+        found = page and run.claim(item.get("quote"), page)
+        return None if found and rules.of_another(found.quote, rival.name, others, page.text) else found
     price = claim(said.get("price"))
     if price and not (rules.PRICE.search(price.quote) or rules.FREE.search(price.quote)):
         price = None
@@ -518,17 +531,19 @@ async def _competitors(run: _Run, before: Scan | None) -> dict:
     found = await _named(run, pages, RIVALS, "rivals")
     known = {rules.same_as(r.name): r for r in before.rivals} if before else {}
     rivals, changes = [], []
-    for rival in _whom(found, before):
+    chosen = _whom(found, before)
+    everyone = [Named(name=f.name, named_by=len(f.hosts), claim=f.claim) for f in found]
+    for rival in chosen:
         old = known.get(rules.same_as(rival.name))
         if run.late():
             if old:
                 rivals.append(old)  # as it was, with its dates
             continue
-        rival, texts = await _look_at(run, rival, old, words["what"])
+        others = [n.name for n in (*chosen, *everyone) if rules.same_as(n.name) != rules.same_as(rival.name)]
+        rival, texts = await _look_at(run, rival, old, words, [*dict.fromkeys(others), run.name])
         rivals.append(rival)
         if old:
             changes += rules.changed(old, rival, texts)
-    everyone = [Named(name=f.name, named_by=len(f.hosts), claim=f.claim) for f in found]
     if before:
         changes = rules.newcomers(before, everyone) + changes
     taken = {rules.same_as(r.name) for r in rivals}

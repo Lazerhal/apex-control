@@ -13,7 +13,7 @@ const { outputText } = ts.transpileModule(readFileSync(modulePath, 'utf8'), {
 });
 const compiled = { exports: {} };
 new Function('require', 'module', 'exports', outputText)(require, compiled, compiled.exports);
-const { day, failureLines, link, promotion, proof, shownScans, startError, summary } = compiled.exports;
+const { day, failureLines, link, promotion, proof, schedule, shownScans, startError, summary } = compiled.exports;
 
 const scan = over => ({ kind: 'growth', project: 'DCL', result: 'good', places: [], rivals: [], changes: [], compared_with: null, ...over });
 const claim = over => ({ quote: 'q', url: 'https://a.example', page: 'A', read_on: '2027-01-01', published_on: null, whole: true, ...over });
@@ -43,6 +43,15 @@ test('scans are shown by project, places first', () => {
   const page = { latest: [scan({ project: 'GGD', kind: 'competitors' }), scan({ project: 'DCL', kind: 'competitors' }), scan({ project: 'GGD' })] };
   assert.deepEqual(shownScans(page, 'all').map(s => `${s.project} ${s.kind}`), ['DCL competitors', 'GGD growth', 'GGD competitors']);
   assert.equal(shownScans(page, 'DCL').length, 1);
+});
+
+test('what is scanned by itself and what only when asked', () => {
+  const project = (key, by_itself, why_not = null) => ({ key, name: key, by_itself, why_not });
+  const page = { on: true, every_days: 30, projects: [project('DCL', true), project('GGD', true), project('VLF', false), project('NEW', false, 'x')] };
+  assert.equal(schedule(page), 'Done again every 30 days by itself: DCL, GGD. Only when asked: VLF.');
+  assert.equal(schedule({ ...page, projects: [project('VLF', false)] }), 'Only when asked: VLF.');
+  assert.equal(schedule({ ...page, projects: [] }), '');
+  assert.match(schedule({ ...page, on: false }), /only when asked/);
 });
 
 test('failures and refusals have words', () => {

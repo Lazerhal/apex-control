@@ -132,7 +132,9 @@ reader and the same models. They only read public pages. Scout signs up, lists, 
   A page that can't be read keeps what it said, with its old date, for two scans.
 
 **Every claim is a quote.** The model only points at a sentence; code keeps it if it stands word for word on the
-page, near the name it is about, and stores the page and the day it was read. What can't be found again is
+page, and stores the page and the day it was read. On other people's pages it has to stand near the name it is
+about. On a competitor's own pages its name needn't be near; there a sentence that names another competitor is left
+out, but one of its maker's other products can't be told apart by code, so read the quote. What can't be found again is
 dropped. Words that forbid promotion win over the model's reading, wherever they stand on the pages read, and a page is
 a competitor's own only if its address has the whole name and it speaks of the same kind of product. Two companies
 with one name in one trade can't be told apart: look at the address. A scan that found little says so (`result: thin` or `nothing`, and `notes` in words) and fills nothing in.

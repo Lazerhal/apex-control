@@ -150,6 +150,10 @@ async def test_a_page_is_named_by_where_it_was_found():
     moved = await reader.read(SearchResult("https://a.example/old", "A's own title", "s", "2026-01-01"))
     assert moved == scan_web.Read("https://b.example/new", "", "Hello there", True)
     assert await reader.read(SearchResult("https://b.example/new", "B", "")) is moved    # not read twice
+    # Another port is another place
+    web.pages["https://a.example/q"], web.pages["https://a.example:8443/q"] = to("https://a.example:8443/q"), "<p>Other words</p>"
+    assert (await reader.read(SearchResult("https://a.example/q", "Q", ""))).url == "https://a.example:8443/q"
+    assert scan_web.same_page("http://a.example:80/p", "https://www.a.example:443/p/")
     # https, www. and a slash at the end make no other page: it keeps the address the last scan knows
     assert (await reader.read(SearchResult("http://a.example/p", "P", ""))).url == "http://a.example/p"
 
@@ -191,7 +195,7 @@ def test_only_public_sentences_go_out():
     "It is used by approx. 300 people.", "Dr. Smith pays for it.", "It earns well. and grows.",        # no end of a sentence
     "- cut lists\n- $300 a month", "It is liked by many\n- revenue: good",                            # a list is one piece
     "## Money\n\nIt goes well.", "### Notes\nThe shed is where it runs.",                             # under another heading
-    "A hundred shops have it.", "Half of them come back.", "Seen by ½ of Ohio.", "Worth ₹ and ¥.",       # numbers and money in other ways
+    "Has one user.", "Has zero users.", "A couple of shops have it.", "A hundred shops have it.", "Half of them come back.", "Seen by ½ of Ohio.", "Worth ₹ and ¥.",       # numbers and money in other ways
     "Fences may follow.", "An app is coming.", "It doesn't do fences.", "We like it.", "Acme is a client.",
     "Made by me.", "See deckplans.com.", "Run `make up`.", "Ask bob@deckplans.com.", "It\u200b is good.",
     "Revenue is fine. Most of it is from Ohio.", "This part has no end",                               # what leans on it stays too
@@ -313,13 +317,24 @@ def test_the_whole_sentence_counts_and_the_whole_page():
         assert scan_rules.rule_against(fine) is None, fine
 
 
+async def test_a_rule_with_an_exception_stays_limited():
+    web = Web(**{**GROWTH_WEB, "pages": {**GROWTH_WEB["pages"], "https://sawweekly.example/sponsor":
+                                         "<p>Share a link on Fridays.</p><p>No self-promotion except on Fridays.</p>"}})
+    answers = growth_answers()
+    answers[scans.PROMOTION] = lambda user: {"quote": "Share a link on Fridays", "page": 1, "promotion": "limited"}
+    found = await scans.scan(GROWTH, a_project(), None, make_tools(web, Model("nvidia", answers)))
+    saw = next(p for p in found.places if p.name == "Saw Weekly")
+    assert (saw.promotion, saw.rules.quote) == ("limited", "Share a link on Fridays")
+
+
+@pytest.mark.parametrize("says", ["allowed", "limited"])
 @pytest.mark.parametrize("page, quote", [
     ("<p>Submit your site to Saw Weekly.</p><p>You cannot advertise here.</p>", "Submit your site to Saw Weekly"),   # passed over
     ("<p>Dear makers: you cannot\nadvertise here at Saw Weekly.</p>", "advertise here at Saw Weekly")])            # cut in half
-async def test_no_place_is_suggested_against_its_own_words(page, quote):
+async def test_no_place_is_suggested_against_its_own_words(page, quote, says):
     web = Web(**{**GROWTH_WEB, "pages": {**GROWTH_WEB["pages"], "https://sawweekly.example/sponsor": page}})
     answers = growth_answers()
-    answers[scans.PROMOTION] = lambda user: {"quote": quote, "page": 1, "promotion": "allowed"}
+    answers[scans.PROMOTION] = lambda user: {"quote": quote, "page": 1, "promotion": says}
     found = await scans.scan(GROWTH, a_project(), None, make_tools(web, Model("nvidia", answers)))
     saw = next(p for p in found.places if p.name == "Saw Weekly")
     assert saw.promotion == "forbidden" and "advertise here" in saw.rules.quote
@@ -362,6 +377,16 @@ def test_changes_are_what_the_same_page_says_otherwise():
     assert scan_rules.changed(a_rival(prices=["$9", "$29"]), a_rival(prices=["$29", "$9"]), {url: "$29 $9"}) == []
     assert scan_rules.changed(old, Rival(name="DeckPro", url=None, named_by=0, named=old.named), {}) == []
     assert scan_rules.changed(old, new, {}) == []
+
+
+def test_a_page_with_more_prices_than_are_read_is_not_compared():
+    url, many = "https://deckpro.example/pricing", [f"${n}" for n in range(1, scan_rules.MOST_PRICES + 2)]
+    old, new = scan_rules.prices(", ".join(many)), scan_rules.prices(", ".join([*many[1:], many[0]]))
+    assert set(old) != set(new)     # the same page in another order
+    assert scan_rules.changed(a_rival(prices=old), a_rival(prices=new), {url: "x"}) == []
+    few = many[:30]
+    assert scan_rules.changed(a_rival(prices=few), a_rival(prices=few[::-1]), {url: "x"}) == []
+    assert len(scan_rules.changed(a_rival(prices=few), a_rival(prices=few[1:]), {url: "x"})) == 1
 
 
 def test_drafts_of_a_growth_scan():
@@ -691,6 +716,29 @@ async def test_another_companys_site_is_not_the_competitors(url, text):
     fence = next(r for r in found.rivals if r.name == "FenceCo")
     assert (fence.url, fence.what, fence.price, fence.pages) == (None, None, None, [])
     assert "$99" not in found.model_dump_json()
+
+
+async def test_a_site_that_came_to_sell_something_else():
+    """The same name and address, another trade: no price of it, and no change."""
+    first = await scans.scan(COMPETITORS, a_project(), None, make_tools(Web(**rival_web()), Model("nvidia", rival_answers())))
+    web = Web(**rival_web())
+    web.pages["https://deckpro.example/pricing"] = "<p>DeckPro sells insurance.</p><p>Plans from $99 a month.</p>"
+    deck, *_ = (second := await scans.scan(COMPETITORS, a_project(), first, make_tools(web, Model("nvidia", rival_answers())))).rivals
+    assert (deck.misses, deck.price.quote, second.changes) == (1, "Plans from $9 a month", [])
+    assert "$99" not in second.model_dump_json()
+    # A pricing page needn't say what it is for, when a search still shows it
+    web.pages["https://deckpro.example/pricing"] = "<p>Plans from $12 a month.</p>"
+    web.found["DeckPro deck"] = [("https://deckpro.example/pricing", "DeckPro designs your deck")]
+    deck, *_ = (third := await scans.scan(COMPETITORS, a_project(), first, make_tools(web, Model("nvidia", rival_answers())))).rivals
+    assert (deck.misses, deck.price.quote) == (0, "Plans from $12 a month") and third.changes[0].kind == "price"
+
+
+async def test_a_price_of_another_competitor_is_not_its_own():
+    web = Web(**rival_web())
+    web.pages["https://deckpro.example/pricing"] = "<h1>DeckPro designs your deck.</h1><p>FenceCo: Plans from $99 a month.</p>"
+    nvidia = Model("nvidia", rival_answers())
+    deck = (await scans.scan(COMPETITORS, a_project(), None, make_tools(web, nvidia))).rivals[0]
+    assert deck.what.quote == "DeckPro designs your deck" and deck.price is None
 
 
 async def test_only_one_site_is_taken_for_a_competitors_own():

@@ -33,7 +33,7 @@ MOST_KNOWN = 300                    # names that count as seen before
 MOST_MISSES = 3                     # scans in a row that a competitor's site could not be read
 QUOTE_CHARS, NAME_CHARS, ABOUT_CHARS = 240, 60, 400
 NEAR = 600                          # characters between a name and what is said about it
-MOST_PRICES = 20
+MOST_PRICES = 200                   # on one page. One with more isn't compared: what is past it isn't known
 
 
 # ── What is kept ──────────────────────────────────────────────────
@@ -135,8 +135,8 @@ SHORTENED = re.compile(
 # built or who is behind it stays on this PC, and so does one that only may be about that
 NOT_PUBLIC_WORDS = re.compile(
     # numbers in words
-    r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|"
-    r"hundreds?|thousands?|millions?|billions?|dozens?|half|twice|double[ds]?|tripled?|percent|few|several|"
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|"
+    r"hundreds?|thousands?|millions?|billions?|dozens?|couple|handful|half|twice|double[ds]?|tripled?|percent|few|several|"
     # money
     r"revenues?|incomes?|earn(?:s|ed|ings?)?|profit\w*|loss(?:es)?|costs?|budgets?|mrr|arr|sales|sold|sells?|paid|pay(?:s|ing|ments?)?|"
     r"dollars?|euros?|bucks|cents|usd|eur|pric(?:es?|ed|ing)|margins?|invoices?|fund(?:s|ed|ing)?|investors?|acquisition|debts?|"
@@ -308,6 +308,14 @@ def rule_against(text: str) -> str | None:
     return said if len(said) <= QUOTE_CHARS else flat(text)[found.start():found.start() + QUOTE_CHARS - 20]
 
 
+def of_another(quote: str, name: str, others: Iterable[str], text: str) -> bool:
+    """Whether the sentence on the page is about another product: it names one of them, and not this one."""
+    if (found := quoted(quote.removesuffix("…"), text)) is None:
+        return False
+    sentence = sentence_around(found[1], len(found[0]), text)
+    return not name_on(name, sentence) and any(name_on(other, sentence) for other in others)
+
+
 def near(name: str, at: int, text: str) -> bool:
     """Whether the name stands close to that place in the page, as a word of its own: no Ace in Marketplace."""
     page = _fold(flat(text))[max(0, at - NEAR):at + QUOTE_CHARS + NEAR]
@@ -440,10 +448,12 @@ def on_its_site(name: str, url: str) -> bool:
     return label in own or len(letters) >= 5 and AROUND.fullmatch(label)[1] in own
 
 
-def speaks_of(what: str, texts: Iterable[str]) -> bool:
-    """Whether pages have a word of what the product is. Another company of the same name has none."""
+def speaks_of(what: str, name: str, texts: Iterable[str]) -> bool:
+    """Whether pages have a word of what the product is, its name apart. Another company of the same name
+    has none."""
     words = [w[:5] for w in re.findall(r"[a-z]{4,}", what.lower()) if w not in COMMON and w not in GENERIC]
-    return not words or any(re.search(rf"\b{re.escape(w)}", text, re.IGNORECASE) for text in texts for w in words)
+    bare = [re.sub(re.escape(name), " ", text, flags=re.IGNORECASE) for text in texts]
+    return not words or any(re.search(rf"\b{re.escape(w)}", text, re.IGNORECASE) for text in bare for w in words)
 
 
 def its_address(name: str, urls: Iterable[str]) -> str | None:
@@ -477,7 +487,8 @@ def changed(old: Rival, new: Rival, texts: dict[str, str]) -> list[Change]:
     read whole now. A page that wasn't read both times says nothing about a change."""
     found, now = [], {page.url: page.prices for page in new.pages if page.url in texts}
     for page in old.pages:
-        if page.url in now and set(page.prices) != set(now[page.url]):
+        if page.url in now and set(page.prices) != set(now[page.url]) \
+                and max(len(page.prices), len(now[page.url])) < MOST_PRICES:
             found.append(Change(
                 rival=new.name, kind="price", url=page.url, since=page.read_on,
                 text=f"The prices on its page were {_listed(page.prices)} and are now {_listed(now[page.url])}.",

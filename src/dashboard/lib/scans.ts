@@ -116,6 +116,18 @@ export function summary(scan: Scan): string {
   return `${things}${changes}${scan.result === 'good' ? '' : scan.result === 'nothing' ? ', nothing found' : ', thin result'}`;
 }
 
+// When scans happen. The job leaves out projects that are local only, have no public page or no audience
+export function schedule(page: Pick<ScansPage, 'on' | 'every_days' | 'projects'>): string {
+  if (!page.on) return 'They are done only when asked (SCOUT_SCANS is off).';
+  const ready = page.projects.filter(p => !p.why_not);
+  const itself = ready.filter(p => p.by_itself).map(p => p.key);
+  const asked = ready.filter(p => !p.by_itself).map(p => p.key);
+  return [
+    itself.length > 0 && `Done again every ${page.every_days} days by itself: ${itself.join(', ')}.`,
+    asked.length > 0 && `Only when asked: ${asked.join(', ')}.`,
+  ].filter(Boolean).join(' ');
+}
+
 export function startError(status: number | null, detail: string | null): string {
   if (status === null) return 'Could not reach APEX. The scan may not have started.';
   return detail || 'Scout could not start the scan.';

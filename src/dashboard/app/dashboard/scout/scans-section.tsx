@@ -4,7 +4,7 @@ import { ApiError, apiFetch } from '@/lib/api';
 import { ago } from '@/lib/findings';
 import {
   type Claim, type Place, type Rival, type Scan, type ScanKind, type ScansPage,
-  KIND_LABELS, day, failureLines, link, promotion, proof, shownScans, startError, summary,
+  KIND_LABELS, day, failureLines, link, promotion, proof, schedule, shownScans, startError, summary,
 } from '@/lib/scans';
 
 // How often the page looks for news while a scan is going, and while it knows of none: Telegram and
@@ -172,7 +172,7 @@ export function ScansSection({ project }: { project: string }) {
       <h2 style={{ fontSize: '16px', fontWeight: 600, margin: '0 0 4px' }}>Scans of the live projects</h2>
       <p style={{ ...small, margin: '0 0 12px' }}>
         Where a project&apos;s audience is, and what its competitors do. Scout only reads public pages: it lists, posts and writes nowhere.
-        {' '}{page.on ? `Each is done again every ${page.every_days} days by itself.` : 'They are done only when asked (SCOUT_SCANS is off).'}
+        {' '}{schedule(page)}
       </p>
       {ready.length > 0 && (
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '12px' }}>
