@@ -55,6 +55,16 @@ export async function open(path, answer, hash = '') {
     },
   };
   const shown = { asked, scrolled: [], tree: null };
+  // What watches a size, and what waits for a move: grow() and move(kind) bring them about
+  const watching = new Set();
+  const waiting = new Map();
+  class ResizeObserver {
+    constructor(tell) { this.tell = tell; }
+    observe() { watching.add(this); this.tell([{ contentRect: { width: 400 } }]); }
+    disconnect() { watching.delete(this); }
+  }
+  shown.grow = () => [...watching].forEach(w => w.tell([{ contentRect: { width: 400 } }]));
+  shown.move = kind => waiting.get(kind)?.();
   const jsx = (type, props, key) => ({ type, props, key });
   const stubs = {
     react,
@@ -75,8 +85,8 @@ export async function open(path, answer, hash = '') {
       const base = name.startsWith('@/') ? join(root, name.slice(2)) : join(dirname(file), name);
       return load([`${base}.ts`, `${base}.tsx`].find(existsSync));
     };
-    new Function('require', 'module', 'exports', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'document', 'window', 'console', outputText)(
-      from, compiled, compiled.exports, () => 0, () => {}, () => 0, () => {}, { visibilityState: 'visible', getElementById: id => (all(shown.tree, n => n.props.id === id).length ? { scrollIntoView: () => shown.scrolled.push(id) } : null) }, { confirm: () => true, location: { hash } }, { error() {} });
+    new Function('require', 'module', 'exports', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'document', 'window', 'ResizeObserver', 'console', outputText)(
+      from, compiled, compiled.exports, () => 0, () => {}, () => 0, () => {}, { visibilityState: 'visible', getElementById: id => (all(shown.tree, n => n.props.id === id).length ? { parentElement: {}, scrollIntoView: () => shown.scrolled.push(id) } : null) }, { confirm: () => true, location: { hash }, addEventListener: (kind, run) => waiting.set(kind, run), removeEventListener: kind => waiting.delete(kind) }, ResizeObserver, { error() {} });
     return compiled.exports;
   };
 

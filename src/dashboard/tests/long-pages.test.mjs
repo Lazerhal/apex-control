@@ -122,6 +122,15 @@ describe('the Machine page', () => {
     assert.deepEqual((await show({})).scrolled, []);
   });
 
+  test('it stays with that part while the parts over it grow, until he moves himself', async () => {
+    const page = await show({}, '#alerts');
+    page.grow();
+    assert.deepEqual(page.scrolled, ['alerts', 'alerts']);
+    page.move('touchstart');
+    page.grow();
+    assert.deepEqual(page.scrolled, ['alerts', 'alerts']);
+  });
+
   test('says at the top what waits for him, and nothing when nothing does', async () => {
     assert.deepEqual(waiting((await show({})).tree), []);
     const { tree } = await show({

@@ -85,6 +85,10 @@ const ALERT_LIMIT = 50;
 const FEW_ALERTS = 10;
 const FEW_POWER_EVENTS = 5;
 
+// How long a page opened at one of its parts stays with it, and what ends that sooner
+const STAY_MS = 5_000;
+const MOVES = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+
 // The page's parts, in its order, for the links at the top
 const PARTS: [id: string, title: string][] = [
   ['now', 'Now'], ['mode', 'Mode'], ['fans-lights', 'Fans and lights'], ['fan-curves', 'Fan curves'], ['power', 'Power'],
@@ -661,23 +665,24 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
   const hoverT = hoverAt && hoverAt.of === history ? hoverAt.t : null;
   const setHoverT = (t: number | null) => setHoverAt(t === null ? null : { t, of: history });
   const svgRef = useRef<SVGSVGElement>(null);
-  // Drawn as wide as it is shown, so its labels keep their size on a phone
-  const [W, setW] = useState(480);
-  const measure = useCallback((box: HTMLDivElement | null) => {
-    if (!box) return;
-    const seen = new ResizeObserver(([entry]) => setW(Math.max(200, Math.round(entry.contentRect.width))));
-    seen.observe(box);
-    return () => seen.disconnect();
-  }, []);
   const series: MachineSeries[] = chart.sensors.map(s =>
     history.series.find(x => x.sensor === s) ?? { sensor: s, unit: chart.unit, points: [] });
+  const hasPoints = series.some(s => s.points.length > 0);
+  // Drawn as wide as it is shown, so its labels keep their size on a phone
+  const [W, setW] = useState(480);
+  const boxRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!hasPoints || !boxRef.current) return;
+    const seen = new ResizeObserver(([entry]) => setW(Math.max(200, Math.round(entry.contentRect.width))));
+    seen.observe(boxRef.current);
+    return () => seen.disconnect();
+  }, [hasPoints]);
   const limits = chartLimits(chart.sensors, rules);
   const [y0, y1] = yDomain(series, chart.unit, limits.map(l => l.over));
   const end = loadedAt;
   const start = end - history.hours * 3_600_000;
   const x = (t: number) => M.left + ((t - start) / (end - start)) * (W - M.left - M.right);
   const y = (v: number) => H - M.bottom - ((v - y0) / (y1 - y0 || 1)) * (H - M.top - M.bottom);
-  const hasPoints = series.some(s => s.points.length > 0);
   const { values: yTicks, step: yStep } = axisTicks(y0, y1);
   const ticks = timeTicks(start, end, timeSteps(W));
 
@@ -711,7 +716,7 @@ function LineChart({ chart, history, rules, loadedAt }: { chart: Chart; history:
         </div>
       )}
       {!hasPoints ? <Empty>No readings in this range yet.</Empty> : (
-        <div ref={measure}><svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }}
+        <div ref={boxRef}><svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 'auto', display: 'block' }}
           role="img" aria-label={`${chart.title} over the last ${history.hours} hours`}
           onMouseMove={onMove} onMouseLeave={() => setHoverT(null)}>
           {yTicks.map(v => (
@@ -914,10 +919,22 @@ export default function MachinePage() {
     return () => clearInterval(timer);
   }, [hours, load]);
 
-  // An address that names a part, opened or loaded again: the part is there only now
+  // An address that names a part, opened or loaded again: the part is there only now. The parts over it
+  // still load and grow, so the page stays with it until he moves himself, or for a few seconds
   const ready = data !== null;
   useEffect(() => {
-    if (ready && window.location.hash) document.getElementById(window.location.hash.slice(1))?.scrollIntoView();
+    const part = ready && window.location.hash ? document.getElementById(window.location.hash.slice(1)) : null;
+    if (!part?.parentElement) return;
+    const grown = new ResizeObserver(() => part.scrollIntoView());
+    const stop = () => {
+      grown.disconnect();
+      clearTimeout(timer);
+      MOVES.forEach(move => window.removeEventListener(move, stop));
+    };
+    const timer = setTimeout(stop, STAY_MS);
+    MOVES.forEach(move => window.addEventListener(move, stop, { passive: true }));
+    grown.observe(part.parentElement); // tells the size it has now, too
+    return stop;
   }, [ready]);
 
   const header = (
