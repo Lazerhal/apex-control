@@ -218,8 +218,11 @@ function ModeSection({ loadedAt, tell }: { loadedAt: number; tell: Tell }) {
     }
   }
 
-  const needs = saidAtTop(state && modeNeeds(state), error);
-  useEffect(() => { tell('mode', needs); }, [tell, needs]);
+  // A request to approve goes to the Approvals page, a load that failed to this part
+  const asked = state && modeNeeds(state);
+  const approve = asked && saidAtTop(asked, error);
+  const failed = asked ? null : error;
+  useEffect(() => { tell('approvals', approve); tell('mode', failed); }, [tell, approve, failed]);
 
   return (
     <Section id="mode" title="Mode" note="Sets the PC's power plan, display, fans and lights in one go. Each switch waits for your OK." more={<>
@@ -972,7 +975,8 @@ export default function MachinePage() {
   const windows = now.sources.find(s => s.source === 'windows');
   const waiting: [line: string | null | undefined, href: string, where: string][] = [
     [needs.power, '#power', 'Power'],
-    [needs.mode, '/dashboard/approvals', 'Approvals page'],
+    [needs.approvals, '/dashboard/approvals', 'Approvals page'],
+    [needs.mode, '#mode', 'Mode'],
     [needs['fan-curves'], '#fan-curves', 'Fan curves'],
   ];
   const openAlerts = sortAlerts(now.alerts);

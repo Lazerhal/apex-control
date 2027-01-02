@@ -105,7 +105,7 @@ describe('the Machine page', () => {
   });
   const noFans = { enabled: true, looked_at: null, problem: null, active: null, profiles: [], advice: [] };
   const show = (changes, hash) => open('app/dashboard/machine/page.tsx', api({ '/api/machine/fans': noFans, ...changes }), hash);
-  const waiting = tree => all(tree, n => n.props.role === 'status').map(words).filter(said => /Approvals page|Power$|Fan curves$/.test(said));
+  const waiting = tree => all(tree, n => n.props.role === 'status').map(words).filter(said => /Approvals page|Power$|Fan curves$|Mode$/.test(said));
   const power = (now, events = []) => ({ ...ANSWERS['/api/machine/power'], now: { ...ANSWERS['/api/machine/power'].now, ...now }, events });
 
   test('every link at the top goes to a part, in the order of the page', async () => {
@@ -148,6 +148,9 @@ describe('the Machine page', () => {
     assert.match(waiting(drill.tree)[0], /^Drill: Power out since/);
     const failed = await show({ '/api/machine/power': down });
     assert.equal(waiting(failed.tree)[0], 'The UPS could not be loaded. Power');
+    // Nothing is known to wait for approval then, so it goes to the part and not to the Approvals page
+    const modes = await show({ '/api/machine/modes': down });
+    assert.equal(waiting(modes.tree)[0], 'The machine modes could not be loaded. Mode');
   });
 
   test('a long list keeps its older rows back, never an open alert', async () => {
