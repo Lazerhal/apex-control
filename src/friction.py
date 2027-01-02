@@ -316,7 +316,9 @@ async def _approval_items(db, marks, projects: dict, since) -> list[Item]:
     # Not one that Hunter asked for himself and then turned down: he changed his mind
     where = (or_(corrected, and_(ApprovalRequest.status == "rejected",
                                  ApprovalRequest.requested_by.not_in(_his_own()))),
-             ApprovalRequest.type.not_like("test.%"))
+             ApprovalRequest.type.not_like("test.%"),
+             # Turning down a Ventures draft is a matter of taste, not something in the way
+             or_(corrected, ApprovalRequest.type.not_like("outreach.%")))
     of = (ApprovalRequest.type, ApprovalRequest.project_id)
     found = await _repeats(db, "approval", of, when, where, marks, since)
     newest = {}

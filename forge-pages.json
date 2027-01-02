@@ -24,6 +24,7 @@
     "/dashboard/reuse": ["app/dashboard/reuse/"],
     "/dashboard/scout": ["app/dashboard/scout/"],
     "/dashboard/tasks": ["app/dashboard/tasks/"],
+    "/dashboard/ventures": ["app/dashboard/ventures/"],
     "/login": ["app/login/"]
   }
 }
