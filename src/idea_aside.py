@@ -36,6 +36,11 @@ def before(idea: Idea) -> str:
     return was if was == idea_spec.SPEC_READY or idea_spec.stands(idea) else idea_spec.SPEC_READY
 
 
+def with_spec(idea: Idea) -> bool:
+    """Whether its spec can be read: also of one in the backlog."""
+    return (before(idea) if idea.status == BACKLOG else idea.status) in idea_spec.WITH_SPEC
+
+
 def set_aside(idea: Idea, to: str) -> None:
     """to: BACKLOG or DROPPED. Questions that are still open about it end: /idea <ref> ask goes on."""
     state = dict(_state(idea))

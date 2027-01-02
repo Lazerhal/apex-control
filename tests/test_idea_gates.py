@@ -363,6 +363,8 @@ async def test_an_approved_spec_comes_back_as_it_was(bot, client, ready, db):
 
 async def test_a_spec_in_the_backlog_is_not_drafted_over(client, ready):
     await move(client, ready, "backlog")
+    row = await row_of(ready)
+    assert idea_aside.with_spec(row)  # its score doesn't send him for another one
     view = (await client.get(f"/api/ideas/{ready['id']}/spec")).json()
     assert view["closed"] and view["now"]["number"] == 1
     assert view["state"] == "approved" and view["approved_at"]  # as it was

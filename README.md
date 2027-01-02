@@ -717,8 +717,8 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   opened, merged and failed, and new findings; then ideas logged, approval requests decided, and
   model calls with their cost. Nothing is written and no model is asked. `/weekly review` sends the last
   review Oracle wrote (Oracle's weekly review, above).
-- `/build` shows where every idea stands and what comes next ("From an idea to a first build", below).
-  `/build ref` files an `idea.to_spec` request (L2,
+- `/build` shows where every idea stands, its score and what comes next ("From an idea to a first build" and
+  "Idea scores", below). `/build ref` files an `idea.to_spec` request (L2,
   `POST /api/ideas/{id}/build`); once you approve it, the `idea-specs` job (every 5 minutes, two at
   a time, not while APEX is paused) asks the local model on this PC, never an outside one, for a
   short build spec, keeps it on the idea, marks the idea `spec_ready`, and Austin tells you.
@@ -890,6 +890,55 @@ There is no table for it and no setting: a report is a note on the project with 
 `friction`, so it also shows in `/note` and the handoffs (which go into the project's docs, public
 for a public repo), and a mark is a `friction.marked` event. No model reads anything. Oracle's
 daily look (Daily findings, below) reads this list (`friction_log()`) for what keeps coming back.
+
+## Idea scores
+
+Every idea gets a score from 10 to 100, with a recommendation: build now, research more, backlog or
+reject (original plan §21). It shows on the Ideas page, factor by factor when you open an idea, and
+in `/build`'s list. The rules are plain code in `src/idea_rules.py`: ten factors, each from 1 to 10,
+where **higher is always better** (a 9 for complexity is a simple idea).
+
+| Factor | Weight | Factor | Weight |
+|---|---|---|---|
+| Time to MVP | 10 | Distribution potential | 15 |
+| Complexity | 10 | Maintenance burden | 10 |
+| Personal fit | 10 | Strategic fit | 10 |
+| Code reuse potential | 5 | Monetization likelihood | 15 |
+| Cost to validate | 10 | Personal life improvement | 5 |
+
+The score is the weighted average times 10. From 62 it says build now; from 50 research more, or
+backlog when a test isn't cheap (cost to validate under 5); from 40 backlog; below that reject. The
+plan names the factors and the recommendations but no weights or limits: those are a first choice. To
+change them, edit `src/idea_rules.py` and raise `RULES` there; the next round works every score out
+again without asking the model.
+
+**Where the values come from.** The `idea-scores` job (every 5 minutes, three ideas at a time, not
+while APEX is paused) asks the local model on this PC, never an outside one, when an idea is new and
+when its text or your answers to Austin's questions change. While those questions are open it waits
+for them, an hour at most since the last change. A value only counts when it is a whole number from 1
+to 10, has a reason, and quotes words that really are in the idea (for code reuse and strategic fit,
+also in APEX's list of projects and reusable parts). Code checks that and does the maths.
+
+**What isn't known** stays unknown, never a middling 5. The score then comes from the factors that are
+known, and the explanation says between which scores it could land; when that could change the
+recommendation, it says research more and what to find out first. With less than 70 of the 100 points
+of weight known there is no score, only what is missing. An idea of fewer than 15 different words
+isn't sent to the model at all.
+
+**Your own values.** Open an idea, press The ten factors, then Change. Your value counts instead of the
+model's, also after Score again, until you press Drop mine. The model's suggestion stays beside it.
+
+Scoring is `idea.score`, L4: the scores APEX gives by itself are in the morning brief, several of them
+in one line, and each is on the Approvals page. It changes
+nothing else about the idea. An answer that can't be used is tried again in the next rounds, 6 times at
+most. When the model gives no answer at all (it is down, or too slow) the idea is tried again until it
+has its score: once an hour after the sixth time, and once a day after about a day. Austin then says
+which ideas have no score, in one message a day at most. The page says why, and Score again starts
+over. A promoted, archived, rejected or killed idea keeps the score it had.
+
+    .venv/bin/python -m src.idea_score               # every idea with its score
+    .venv/bin/python -m src.idea_score a1b2c3        # asks the model about one; saves nothing
+    .venv/bin/python -m src.idea_score a1b2c3 --save # the same, and keeps it
 
 ## Approvals
 

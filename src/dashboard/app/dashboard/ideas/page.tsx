@@ -20,7 +20,9 @@ import {
 } from '@/lib/ideas';
 import { type IdeaGate, byIdea, gateColor, waitingForYou } from '@/lib/idea-gates';
 import GateSection from './gate-section';
+import { type IdeaScore, scoreOrder } from '@/lib/idea-score';
 import RepoSection from './repo-section';
+import ScoreSection from './score-section';
 import SpecSection from './spec-section';
 
 const STATUS_COLORS: Record<string, string> = {
@@ -98,7 +100,7 @@ export default function IdeasPage() {
   const [description, setDescription] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  // An open idea's spec loads by itself; this tells it that Refresh was pressed
+  // An open idea's score and spec load by themselves; this tells them that Refresh was pressed
   const [refreshes, setRefreshes] = useState(0);
   // Where each idea stands, by its id. Without it the page still shows the ideas
   const [gates, setGates] = useState<Record<string, IdeaGate> | null>(null);
@@ -106,14 +108,18 @@ export default function IdeasPage() {
 
   // Counts loads, so only the newest one's answer reaches the page when two overlap
   const latestLoad = useRef(0);
+  // Scores that open ideas showed since the newest load began: its answer may be older than those
+  const newerScores = useRef(new Map<string, Pick<Idea, 'score_total' | 'recommendation'>>());
 
   // State is set only in the promise's callbacks, after the answer arrives
   const load = useCallback((): Promise<void> => {
     const ticket = ++latestLoad.current;
+    const newer: typeof newerScores.current = new Map();
+    newerScores.current = newer;
     return apiFetch('/api/ideas')
       .then((data: Idea[]) => {
         if (ticket !== latestLoad.current) return;
-        setIdeas(data);
+        setIdeas(data.map(i => ({ ...i, ...newer.get(i.id) })));
         setError(null);
       })
       .catch(e => {
@@ -153,6 +159,15 @@ export default function IdeasPage() {
   }, [statuses, refreshes]);
 
   const again = useCallback(() => { setRefreshes(n => n + 1); load(); }, [load]);
+
+  const [order] = useState(scoreOrder);
+
+  // An open idea loads its whole score: the list then shows the same
+  const showScore = useCallback((id: string, score: IdeaScore) => {
+    const shown = { score_total: score.total, recommendation: score.recommendation };
+    newerScores.current.set(id, shown);
+    setIdeas(prev => prev.map(i => i.id === id ? { ...i, ...shown } : i));
+  }, []);
 
   // An open idea loads its spec, which changes its status: the list then shows the same
   const showStatus = useCallback((id: string, status: string) => {
@@ -324,11 +339,7 @@ export default function IdeasPage() {
                     <div style={{ fontSize: '13px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', marginBottom: '10px' }}>{idea.raw_description}</div>
                     {gate && <GateSection gate={gate} onStep={again} />}
                     {idea.intake && <Intake id={idea.id} status={idea.status} intake={idea.intake} />}
-                    {idea.recommendation && (
-                      <div style={{ fontSize: '12px', marginBottom: '6px' }}>
-                        <span style={{ color: 'var(--text-muted)' }}>Recommendation: </span>{idea.recommendation}
-                      </div>
-                    )}
+                    <ScoreSection ideaId={idea.id} refresh={refreshes} order={order} onScore={showScore} />
                     <SpecSection ideaId={idea.id} refresh={refreshes} onStatus={showStatus} />
                     <RepoSection ideaId={idea.id} status={idea.status} refresh={refreshes} onStatus={showStatus} />
                   </div>
