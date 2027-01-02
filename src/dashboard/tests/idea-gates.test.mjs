@@ -29,6 +29,18 @@ test('what waits for him stands out, and is counted', () => {
   assert.equal(new Set(Object.values(gates).map(lib.gateColor)).size, 3);
 });
 
+test('an idea gets the status it has by now, and nothing else of it changes', () => {
+  const ideas = [{ id: '1', status: 'new', title: 'Winch' }, { id: '2', status: 'backlog', title: 'Rack' }, { id: '3', status: 'new', title: 'Just added' }];
+  const gates = lib.byIdea([gate({ status: 'spec_approved', title: 'Other' }), gate({ idea_id: '2', status: 'backlog' })]);
+  const now = lib.withStatuses(ideas, gates);
+  assert.deepEqual(now, [{ id: '1', status: 'spec_approved', title: 'Winch' }, ideas[1], ideas[2]]);
+  assert.equal(now[1], ideas[1]);
+  assert.equal(ideas[0].status, 'new');
+  // Nothing moved: the same list, so the page doesn't look again for it
+  assert.equal(lib.withStatuses(now, gates), now);
+  assert.equal(lib.withStatuses(ideas, {}), ideas);
+});
+
 test('every step the API can name has a label', () => {
   for (const step of ['backlog', 'drop', 'resume', 'start']) assert.ok(lib.STEP_LABELS[step]);
 });

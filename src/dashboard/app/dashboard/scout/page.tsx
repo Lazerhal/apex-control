@@ -21,6 +21,7 @@ import {
   researchError,
   seconds,
 } from '@/lib/scout';
+import { ScansSection } from './scans-section';
 
 // How often, and for how long, the list is checked for a report whose answer the browser lost
 const POLL_MS = 15_000;
@@ -401,9 +402,16 @@ export default function ScoutPage() {
         <Notice key={message} tone="error">{message}</Notice>
       ))}
 
+      {/* For the scans and the reports alike */}
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="all projects" active={project === 'all'} onClick={() => setProject('all')} />
         {labels.map(k => <Chip key={k} label={k} active={project === k} onClick={() => setProject(k)} />)}
+      </div>
+
+      <ScansSection project={project} />
+
+      <div style={{ display: 'flex', gap: '8px', marginBottom: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
+        <h2 style={{ fontSize: '16px', fontWeight: 600, margin: 0 }}>Reports</h2>
         <input
           value={search}
           onChange={e => setSearch(e.target.value)}
@@ -412,7 +420,6 @@ export default function ScoutPage() {
           style={{ ...field, marginLeft: 'auto', minWidth: '200px', padding: '7px 12px' }}
         />
       </div>
-
       {loadError && shown.length === 0 ? null : shown.length === 0 ? (
         <div style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border)', borderRadius: '10px', lineHeight: 1.6 }}>
           {reports.length === 0 && project === 'all'

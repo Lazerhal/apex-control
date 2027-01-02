@@ -31,7 +31,7 @@ const unitOf = sensor => {
   }
   return '';
 };
-const RULES = [...alertsPy.matchAll(/Rule\("([^"]+)", "([^"]+)", "([^"]+)", over=([\d.]+), clear=([\d.]+), minutes=(\d+)/g)]
+const RULES = [...alertsPy.matchAll(/Rule\("([^"]+)", "([^"]+)", "([^"]+)", over=([\d.]+), clear=([\d.]+),\s+minutes=(\d+)/g)]
   .map(([, id, sensors, label, over, clear, minutes]) => ({
     id, sensors, label, over: Number(over), clear: Number(clear), minutes: Number(minutes), severity: 'warning', unit: unitOf(sensors),
   }));
@@ -211,6 +211,47 @@ describe('alert rules', () => {
   });
 });
 
+describe('the fan curve check', () => {
+  const heat = { part: 'cpu', label: 'CPU', target_c: 80, limit_c: 89, idle_c: 42, idle_minutes: 90, load_c: 74, load_minutes: 40, hot_minutes: 0 };
+  const advice = { after: null, checking: false };
+  test('a part in a line', () => {
+    assert.equal(m.fanHeatLine(heat), `CPU: ${m.fmtValue(74, '°C')} under load, ${m.fmtValue(42, '°C')} idle (wanted 80°C or less)`);
+    assert.equal(m.fanHeatLine({ ...heat, idle_c: null, load_c: null }), 'CPU: heavy load not seen yet (wanted 80°C or less)');
+    assert.equal(m.fanHeatOver(heat), false);
+    assert.equal(m.fanHeatOver({ ...heat, load_c: 81 }), true);
+    assert.equal(m.fanHeatOver({ ...heat, load_c: null }), false);
+  });
+  test('what came of a change', () => {
+    assert.equal(m.fanResult({ ...advice, after: 'The CPU is at 74°C' }), 'The CPU is at 74°C.');
+    assert.match(m.fanResult({ ...advice, checking: true }), /^Checking/);
+    assert.equal(m.fanResult(advice), '');
+  });
+  test('every verdict the API can give has its words', () => {
+    const check = py('machine/fan_check.py');
+    const said = new Set([...check.matchAll(/(?:\.state(?:, found\.changes)? = |Verdict\()"(\w+)"(?: if .* else "(\w+)")?/g)].flatMap(f => f.slice(1).filter(Boolean)));
+    assert.deepEqual([...said].sort(), ['change', 'good', 'skipped', 'unsaved', 'watching']);
+    assert.deepEqual(Object.keys(m.FAN_VERDICT).sort(), [...said].sort());
+  });
+  test('what the watch works out is in no card, and its alerts read as in Austin', () => {
+    const r = sensor => ({ sensor, value: 0, unit: '', source: 'linux', taken_at: at(0) });
+    assert.deepEqual(m.groupReadings([r('watch.warm.cpu.at_c'), r('fan.cpu_fan.rpm')]).flatMap(g => g.readings.map(x => x.sensor)), ['fan.cpu_fan.rpm']);
+    const named = (id, sensor) => m.ruleName(RULES.find(rule => rule.id === id), sensor);
+    assert.equal(named('fans_warm', 'watch.warm.cpu.at_c'), 'Hotter than usual: CPU');
+    assert.equal(named('fan_stopped', 'watch.stopped.gpu_fan.at_c'), 'Stopped fan: GPU fan');
+    assert.equal(named('fan_profile', 'watch.profile.covert_sleep.wrong'), 'Wrong fan profile: covert');
+    assert.equal(m.ruleTitle(RULES.find(rule => rule.id === 'fans_warm')), 'Hotter than usual');
+    const words = alertsPy.match(/^PART_WORDS = \{(.*)\}/m)[1];
+    for (const [, part, shown] of words.matchAll(/"(\w+)": "([^"]+)"/g)) {
+      assert.equal(m.ruleName({ sensors: 'watch.stopped.*.at_c', label: '{}' }, `watch.stopped.${part}.at_c`), shown);
+    }
+    assert.equal(m.describeSensor('fan_control.running').group, 'fans');
+    assert.equal(m.fmtReading('watch.fan_control.closed', 1, ''), 'yes');
+    assert.equal(m.fmtReading('watch.stopped.cpu_fan.at_c', 71, '°C'), '71°C');
+    assert.equal(m.fmtLimit('watch.stopped.cpu_fan.at_c', 0, '°C'), '—');
+    assert.equal(m.fmtLimit('cpu.temp_c', 86, '°C'), '86°C');
+  });
+});
+
 describe('charts', () => {
   test('makes a chart for each kind of sensor there is, and none for the rest', () => {
     const charts = m.chartsFor(['gpu0.util_pct', 'gpu0.vram_used_pct', 'gpu0.vram_used_mb', 'gpu0.temp_c', 'cpu.util_pct', 'cpu.load_1m', 'mem.used_pct', 'disk.root.used_pct', 'disk.root.free_gb']);
@@ -288,7 +329,7 @@ describe('charts', () => {
   });
   test('draws each alert limit once', () => {
     const limits = m.chartLimits(['gpu0.temp_c', 'gpu1.temp_c', 'cpu.temp_c', 'board.temp_c'], RULES);
-    assert.deepEqual(limits.map(l => l.over), [85, 90]);
+    assert.deepEqual(limits.map(l => l.over), [85, 86]);
     assert.equal(limits[0].label, 'alert over 85°C');
   });
   test('sums up a series', () => {

@@ -6,7 +6,9 @@ import asyncio
 import ipaddress
 import re
 import socket
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import date
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -37,6 +39,7 @@ class SearchResult:
     url: str
     title: str
     snippet: str
+    published: str | None = None  # when the page is from, as the search engine says (YYYY-MM-DD)
 
 
 @dataclass
@@ -55,6 +58,14 @@ def _web_url(url) -> bool:
     except ValueError:
         return False
     return parts.scheme in ("http", "https") and bool(parts.hostname)
+
+
+def _day(value) -> str | None:
+    """The day of SearXNG's publishedDate ("2026-11-03T00:00:00")."""
+    try:
+        return date.fromisoformat(value[:10]).isoformat()
+    except (TypeError, ValueError):
+        return None
 
 
 async def search(searxng_url: str, question: str, transport=None) -> list[SearchResult]:
@@ -79,7 +90,8 @@ async def search(searxng_url: str, question: str, transport=None) -> list[Search
             continue
         seen.add(url)
         found.append(SearchResult(url=clean(url), title=clean(str(item.get("title") or url))[:300],
-                                  snippet=clean(str(item.get("content") or ""))[:1000]))
+                                  snippet=clean(str(item.get("content") or ""))[:1000],
+                                  published=_day(item.get("publishedDate"))))
         if len(found) == MAX_RESULTS:
             break
     return found
@@ -176,21 +188,29 @@ async def _read_capped(res: httpx.Response) -> bytes:
     return bytes(body)
 
 
-async def fetch_text(client: httpx.AsyncClient, url: str, resolver=_resolve) -> str | None:
-    """The page's text, or None if it is not a public text page that could be read."""
+def _request_to(target: httpx.URL, address: str) -> dict:
+    """Connect to the address that was checked, not whatever a second lookup returns (DNS
+    rebinding). The Host header and TLS name stay the page's own."""
+    return {"url": target.copy_with(host=address),
+            "headers": {**HEADERS, "Host": target.netloc.decode("ascii")},
+            "extensions": {"sni_hostname": target.host} if target.scheme == "https" else {},
+            "follow_redirects": False}
+
+
+async def fetch_text(client: httpx.AsyncClient, url: str, resolver=_resolve,
+                     allowed: Callable[[str], Awaitable[bool]] | None = None) -> str | None:
+    """The page's text, or None if it is not a public text page that could be read. allowed is
+    asked about each address before it is, redirects too (robots.txt: src/scout/scan_web.py)."""
     for _ in range(MAX_REDIRECTS + 1):
         if not _web_url(url):
             return None
         target = httpx.URL(url)
+        if allowed is not None and not await allowed(url):
+            return None
         address = await public_address(target.host, resolver)
         if address is None:
             return None
-        # Connect to the address that was checked, not whatever a second lookup returns (DNS
-        # rebinding). The Host header and TLS name stay the page's own.
-        headers = {**HEADERS, "Host": target.netloc.decode("ascii")}
-        extensions = {"sni_hostname": target.host} if target.scheme == "https" else {}
-        async with client.stream("GET", target.copy_with(host=address), headers=headers,
-                                 extensions=extensions, follow_redirects=False) as res:
+        async with client.stream("GET", **_request_to(target, address)) as res:
             if res.is_redirect and res.headers.get("location"):
                 url = urljoin(url, res.headers["location"])
                 continue  # the next address is checked like the first
@@ -206,6 +226,31 @@ async def fetch_text(client: httpx.AsyncClient, url: str, resolver=_resolve) -> 
             encoding = res.charset_encoding or "utf-8"
         # Parsing 2 MB takes a while: off the event loop, so the API keeps answering
         return await asyncio.to_thread(_parse, raw, encoding, content_type)
+    return None
+
+
+async def fetch_robots(client: httpx.AsyncClient, url: str, resolver=_resolve) -> str | None:
+    """What the robots.txt of this URL's site says: "" when it has none, and None when that can't be
+    known (no answer, a server error, a refusal), so that nothing there may be read."""
+    url = urljoin(url, "/robots.txt")
+    for _ in range(MAX_REDIRECTS + 1):
+        if not _web_url(url):
+            return None
+        target = httpx.URL(url)
+        address = await public_address(target.host, resolver)
+        if address is None:
+            return None
+        async with client.stream("GET", **_request_to(target, address)) as res:
+            if res.is_redirect and res.headers.get("location"):
+                url = urljoin(url, res.headers["location"])
+                continue
+            if res.status_code != 200:
+                # 404 and the like: the site has no rules. A site that refuses even those (401,
+                # 403) or is overrun (429) is left alone, which is stricter than RFC 9309 asks
+                return "" if 400 <= res.status_code < 500 and res.status_code not in (401, 403, 429) else None
+            if (res.headers.get("content-encoding", "").strip().lower() or "identity") != "identity":
+                return None
+            return (await _read_capped(res)).decode("utf-8", errors="replace")
     return None
 
 

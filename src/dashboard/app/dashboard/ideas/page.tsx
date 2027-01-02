@@ -18,7 +18,7 @@ import {
   sortIdeas,
   statusOptions,
 } from '@/lib/ideas';
-import { type IdeaGate, byIdea, gateColor, waitingForYou } from '@/lib/idea-gates';
+import { type IdeaGate, byIdea, gateColor, waitingForYou, withStatuses } from '@/lib/idea-gates';
 import GateSection from './gate-section';
 import { type IdeaScore, scoreOrder } from '@/lib/idea-score';
 import RepoSection from './repo-section';
@@ -144,7 +144,9 @@ export default function IdeasPage() {
       return apiFetch('/api/idea-gates').then(
         (data: IdeaGate[]) => {
           if (ticket !== newest) return;
-          setGates(byIdea(data));
+          const now = byIdea(data);
+          setGates(now);
+          setIdeas(prev => withStatuses(prev, now));
           setGatesFailed(false);
         },
         (e: unknown) => {
@@ -286,7 +288,7 @@ export default function IdeasPage() {
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="all" active={status === 'all'} onClick={() => { setStatus('all'); setOpen(null); }} />
-        {statusOptions(ideas).map(s => <Chip key={s} label={s} active={status === s} onClick={() => { setStatus(s); setOpen(null); }} />)}
+        {statusOptions(ideas, status).map(s => <Chip key={s} label={s} active={status === s} onClick={() => { setStatus(s); setOpen(null); }} />)}
       </div>
       <div style={{ display: 'flex', gap: '8px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
         <Chip label="newest" active={sort === 'newest'} onClick={() => setSort('newest')} />
@@ -340,7 +342,7 @@ export default function IdeasPage() {
                     {gate && <GateSection gate={gate} onStep={again} />}
                     {idea.intake && <Intake id={idea.id} status={idea.status} intake={idea.intake} />}
                     <ScoreSection ideaId={idea.id} refresh={refreshes} order={order} onScore={showScore} />
-                    <SpecSection ideaId={idea.id} refresh={refreshes} onStatus={showStatus} />
+                    <SpecSection ideaId={idea.id} status={idea.status} refresh={refreshes} onStatus={showStatus} />
                     <RepoSection ideaId={idea.id} status={idea.status} refresh={refreshes} onStatus={showStatus} />
                   </div>
                 )}
