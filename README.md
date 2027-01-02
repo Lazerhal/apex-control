@@ -1902,8 +1902,8 @@ what watches the sites and runs the PC. Tap anything and the camera flies there;
 
 **Colors.** A project has its own color, by the order the projects were made in, and its events carry it.
 Orange says one thing: it waits for your OK (an open approval request, at its project, or at the module that
-asked). Red needs a look. The modules are the color of glass. Twelve projects are shown at most, those that
-changed last.
+asked). Red needs a look. The modules are the color of glass. Twelve projects are shown at most: those
+being built or waiting for your OK first, then those that changed last.
 
 **Full screen** is made for a TV or a spare monitor: the map in the middle, and at the sides what waits for
 your OK, the work now, the events, the projects and the PC's readings. `/dashboard/map?full=1` opens it at
