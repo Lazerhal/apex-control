@@ -135,15 +135,17 @@ export default function ReportsPage() {
 
   return (
     <div>
-      <div style={{ marginBottom: '16px', display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
-        <div style={{ flex: 1 }}>
+      <div style={{ marginBottom: '16px', display: 'flex', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
+        <div style={{ flex: '1 1 200px' }}>
           <h1 style={{ fontSize: '22px', fontWeight: '700', margin: '0 0 4px' }}>Reports</h1>
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: 0 }}>
             The daily summary, the weekly review and each project&apos;s health
           </p>
         </div>
-        {PERIODS.map(p => <Chip key={p} label={p === 'day' ? 'Last day' : 'Last week'} active={period === p} onClick={() => setPeriod(p)} />)}
-        <button onClick={() => { load(); setRefreshes(n => n + 1); }} style={smallButton}>Refresh</button>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+          {PERIODS.map(p => <Chip key={p} label={p === 'day' ? 'Last day' : 'Last week'} active={period === p} onClick={() => setPeriod(p)} />)}
+          <button onClick={() => { load(); setRefreshes(n => n + 1); }} style={smallButton}>Refresh</button>
+        </div>
       </div>
 
       {loadError && (
@@ -175,7 +177,7 @@ export default function ReportsPage() {
             <Stat label="Watch" value={health.watch} color={HEALTH_COLORS.watch} />
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '12px', marginBottom: '20px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(360px, 100%), 1fr))', gap: '12px', marginBottom: '20px' }}>
             <Section title="Shipped" empty={r.shipped.tasks_done.length === 0 && r.shipped.forge_merged.length === 0 && 'Nothing finished in this period.'}>
               {r.shipped.forge_merged.map(c => (
                 <Row key={c.id}>

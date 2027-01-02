@@ -171,7 +171,9 @@ async def test_an_idea_is_kept_word_for_word_read_and_asked_about(asking, client
         "- Limits: Gmail only\n- How people find it: shop forums\n- Why you: shops like ours\n\n"
         "Only guessed by the local model:\n- How it could earn: $20 a month\n\n"
         f"/idea {ref} ask goes on with the questions, and /idea {ref} money <text> sets one "
-        "yourself (words: money).")
+        "yourself (words: money).\n\n"
+        f"Next, yours to decide: /build {ref} asks for a build spec, /build {ref} backlog keeps it for later, "
+        f"/build {ref} drop lets it go.")
     assert await asking.look() == []
     # The event tells that it ended, never what was said
     payload = await db.fetchval("select payload from events where kind = 'idea.intake_done'")
@@ -359,12 +361,40 @@ async def test_a_first_word_that_only_looks_like_a_ref_is_an_idea(asking, client
     assert len((await client.get("/api/ideas")).json()) == 1
 
 
+@pytest.mark.parametrize("ref", ["fadcab", "123456"])
+async def test_a_slip_after_a_ref_without_digits_or_letters(asking, client, db, ref):
+    """About 1 in 50 ideas has a ref that begins with four letters, and 1 in 350 has only letters."""
+    await db.execute("insert into ideas (id, title, raw_description, status, source) values "
+                     f"('{ref}00-0000-4000-8000-000000000001', 'A quote tracker', 'x', 'new', 'telegram')")
+    for slip in (f"/idea {ref} price $20 a month", f"/idea {ref[:4]} mony $20"):
+        said = await command(asking, slip)
+        assert "is the idea A quote tracker, and I don't know" in said and "Nothing was changed." in said
+        assert ("If that was a new idea" in said) == ref.isalpha()
+    assert len((await client.get("/api/ideas")).json()) == 1
+    assert "Kept for A quote tracker." in await command(asking, f"/idea {ref[:4]} reach: forums")
+
+
+async def test_a_word_that_two_refs_begin_with_is_an_idea(asking, client, db):
+    for n in (1, 2):
+        await db.execute("insert into ideas (id, title, raw_description, status, source) values "
+                         f"('face000{n}-0000-4000-8000-000000000001', 'Other', 'x', 'new', 'telegram')")
+    assert "More than one idea starts with face" in await command(asking, "/idea face money a fee")
+    await command(asking, "/idea face shields for the shop")
+    assert "face shields for the shop" in [i["title"] for i in (await client.get("/api/ideas")).json()]
+
+
 async def test_an_ordinary_word_that_is_also_a_ref(asking, client, db):
     await db.execute("insert into ideas (id, title, raw_description, status, source) values "
                      "('facade00-0000-4000-8000-000000000001', 'Other', 'x', 'new', 'telegram')")
-    await command(asking, "/idea facade painting quotes")
+    # An idea has it: he is told, and how to log it as a new one
+    assert "If that was a new idea" in await command(asking, "/idea facade painting quotes")
+    assert len((await client.get("/api/ideas")).json()) == 1
+    await command(asking, "/idea Facade painting quotes | For painters")
     ideas = {i["title"]: i for i in (await client.get("/api/ideas")).json()}
-    assert ideas["facade painting quotes"]["raw_description"] == "facade painting quotes"
+    assert ideas["Facade painting quotes"]["raw_description"] == "For painters"
+    # No idea has it: a word like any other
+    await command(asking, "/idea decade planner for shops")
+    assert "decade planner for shops" in [i["title"] for i in (await client.get("/api/ideas")).json()]
     # With a word that goes after a ref, it is that idea
     assert "Kept for Other." in await command(asking, "/idea facade money a fee")
 
@@ -431,6 +461,20 @@ async def test_plain_words_about_an_idea_that_is_there(asking, client):
         f"I read that as:\n/idea {ref} money sell it\n")
     await say(asking, "yes")
     assert known(await the_idea(client))["earning"] == ("sell it", "said")
+
+
+async def test_plain_words_with_a_ref_of_letters_only(asking, client, db):
+    await db.execute("insert into ideas (id, title, raw_description, status, source) values "
+                     "('fadcab00-0000-4000-8000-000000000001', 'Other', 'x', 'new', 'telegram')")
+    assert (await say(asking, "idea fadcab money sell it"))[0].startswith(
+        "I read that as:\n/idea fadcab money sell it\n")
+    await say(asking, "yes")
+    assert known(await the_idea(client))["earning"] == ("sell it", "said")
+    # No idea has it, or it is too short to be sure: a new idea
+    for said in ("facade money calculator", "fadc money tips"):
+        await say(asking, f"idea {said}")
+        await say(asking, "yes")
+        assert said in [i["title"] for i in (await client.get("/api/ideas")).json()]
 
 
 async def test_the_models_reading_of_a_request_never_rewords_the_idea(asking, client):

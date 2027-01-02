@@ -720,6 +720,15 @@ class ScoutResearchRequest(RequestModel):
             raise ValueError("cannot be blank")
         return value.strip()
 
+class ScoutScanRequest(RequestModel):
+    """One scan of a live project (src/scout/scans.py)."""
+    model_config = ConfigDict(extra="forbid")
+
+    project: ProjectKeyRef
+    kind: Literal["growth", "competitors"]
+    # True: Austin sends what came of it to Telegram
+    tell: bool = False
+
 class ScoutSource(BaseModel):
     title: str
     url: str
@@ -837,6 +846,8 @@ class ApprovalDecision(RequestModel):
     model_config = ConfigDict(extra="forbid")
 
     note: Optional[str] = Field(default=None, max_length=2_000)
+    # Of a Ventures draft, to approve it: the version whose words were on the screen
+    draft_version: Optional[int] = Field(default=None, ge=1)
 
 
 class ApprovalConfirm(RequestModel):
@@ -1227,6 +1238,62 @@ class MachineModes(BaseModel):
     agent_reachable: bool = False
     current: Optional[MachineModeRequest] = None
     waiting: Optional[MachineModeRequest] = None
+
+class FanHeat(BaseModel):
+    """One part's temperatures in one Fan Control profile, from normal use (src/machine/fan_check.py)."""
+    part: str
+    label: str
+    target_c: int  # what the profile should keep it under
+    limit_c: int   # the maker's own limit
+    idle_c: Optional[float] = None  # None: not seen for long enough
+    idle_minutes: int = 0
+    load_c: Optional[float] = None
+    load_minutes: int = 0
+    hot_minutes: int = 0
+
+class FanProfile(BaseModel):
+    name: str
+    label: str
+    verdict: str  # change, good, watching or skipped
+    summary: str
+    since: Optional[datetime] = None  # only readings from then on count
+    heat: list[FanHeat]
+
+class FanAdvice(BaseModel):
+    """One suggested change to a profile's curves. Hunter makes it in Fan Control himself."""
+    id: uuid.UUID
+    profile: str
+    label: str
+    state: str  # open, made, changed, skipped, replaced or over
+    state_words: str
+    at: datetime
+    closed_at: Optional[datetime] = None
+    why: list[str]
+    changes: list[str]
+    after: Optional[str] = None  # what the next look found
+    checking: bool = False       # made, and not measured again yet
+
+class FanActive(BaseModel):
+    profile: Optional[str] = None  # None: a config the agent's settings don't list
+    label: Optional[str] = None
+    at: datetime
+
+class FanOverview(BaseModel):
+    """The fan curve check: where each profile stands, and every change it suggested."""
+    enabled: bool
+    looked_at: Optional[datetime] = None
+    problem: Optional[str] = None
+    active: Optional[FanActive] = None
+    profiles: list[FanProfile]
+    advice: list[FanAdvice]
+
+class FanAnswer(RequestModel):
+    """What Hunter did with the open change of a profile."""
+    model_config = ConfigDict(extra="forbid")
+
+    done: bool  # false: he won't make it
+    # The change he saw, so that an answer never lands on one that took its place meanwhile
+    advice_id: Optional[str] = Field(default=None, max_length=40)
 
 class PowerEventItem(BaseModel):
     """One entry in the power event log (src/machine/power.py)."""

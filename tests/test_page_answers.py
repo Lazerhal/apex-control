@@ -10,6 +10,7 @@ again and commit the file:
 import json
 import os
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,14 +25,16 @@ KEPT = DASHBOARD / "page-answers.json"
 WRITE = os.environ.get("PAGE_ANSWERS") == "write"
 # What the pages read. {id} is the first project's, or the idea's (url())
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
-/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/spec
-/api/ideas/{id}/spec/versions/{id} /api/ideas/{id}/repo /api/events
+/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/score /api/ideas/{id}/spec
+/api/ideas/{id}/spec/versions/{id} /api/ideas/{id}/repo /api/idea-gates /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
 /api/decisions /api/findings
-/api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts /api/reports
-/api/reuse /api/scout/reports /api/nexus /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
-/api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
+/api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts
+/api/prototype-scores /api/reports
+/api/reuse /api/scout/reports /api/scout/scans /api/nexus /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
+/api/ventures /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/machine/fans
+/api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
 
 
@@ -85,7 +88,7 @@ async def made_up(client, db) -> dict[str, str]:
                prompt="Give me ten names for a shop that sells made-up things.",
                result="Example Goods, and nine more.", model="made-up-model", rating=4, tags=["names"])
     from src import idea_spec
-    from src.db.models import Idea
+    from src.db.models import Idea, Project
     from src.db.session import AsyncSessionLocal
     from src.findings_ingest.sources import Draft
     from src.findings_ingest.store import save
@@ -98,6 +101,37 @@ async def made_up(client, db) -> dict[str, str]:
             source="sentry", project_key="EXS", ref="sentry example/1", type="bug-fix", severity="high",
             title="A made-up error on the checkout page", rationale="It happened 12 times.",
             signals=["12 events in 24 hours"], suggested_action="Look at the made-up stack trace.")])
+    from src.ventures import drafts
+    async with AsyncSessionLocal() as session:
+        for kind, subject, said in (
+                ("post", None, "I made a small shop for made-up things. Have a look: https://shop.example.com"),
+                ("email", "A made-up shop your readers may like", "Hi,\n\nI run Example Shop. Would you take a look?")):
+            await drafts.file(session, drafts.Draft(
+                role="cmo", kind=kind, where="A made-up place", subject=subject, text=said,
+                why="It is live.", sources=[drafts.Source(label="Its own description", text="Sells made-up things")]),
+                await session.get(Project, uuid.UUID(first["id"])))
+    from src.events import emit
+    from src.scout import scans
+    from src.scout.scan_rules import Claim, Place, Rival, RivalPage, Scan
+    today = datetime.now(timezone.utc).date()
+
+    def claim(quote, url="https://forum.example.com/rules"):
+        return Claim(quote=quote, url=url, page="A made-up page", read_on=today, whole=True)
+    made = dict(project="EXS", name="Example Shop", on=today, result="thin", notes=["Only 1 found with something on "
+                "a page to go by."], about="Example Shop: Sells made-up things.", searches=["made-up shops"],
+                pages_read=3, private=False, models=["made-up-model"])
+    for scan in (
+            Scan(kind="growth", places=[Place(
+                name="Example Forum", kind="community", url="https://forum.example.com", named_by=2,
+                what=claim("A forum for people who buy made-up things"), fit="Its members buy such things.",
+                rules=claim("Share your shop in the Friday thread"), promotion="limited")], **made),
+            Scan(kind="competitors", rivals=[Rival(
+                name="Example Rival", url="https://rival.example.com", named_by=2, named=claim("Example Rival sells too"),
+                price=claim("Plans from $9 a month", "https://rival.example.com/pricing"),
+                offers=[claim("Free delivery on made-up things", "https://rival.example.com/pricing")],
+                pages=[RivalPage(url="https://rival.example.com/pricing", prices=["$9 a month"], read_on=today)])], **made)):
+        await emit(scans.KIND, scans.EVENT_SOURCE, module="scout", target=f"EXS {scan.kind}",
+                   project_id=first["id"], payload=scan.model_dump(mode="json"))
     from src.daily_findings import run
     await run(NoModel(), None)  # Oracle's list of the day
     for minutes in range(0, 180, 10):
@@ -106,8 +140,44 @@ async def made_up(client, db) -> dict[str, str]:
                              "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
     await db.execute("insert into jobs_registry (id, apscheduler_id, name, last_run, last_result) values "
                      "(gen_random_uuid(), 'heartbeat', 'Scheduler heartbeat', now(), 'ok')")
+    await fans(db)
     await db.execute("update projects set owner = 'Example Owner'")
+    # The pages are pictured as if every time in the answers had passed
+    await db.execute("update approval_requests set expires_at = null")
+    # A new build, and what the hourly job would have seen of it
+    day = datetime.now(timezone.utc).date()
+    await db.execute("update projects set metadata = coalesce(metadata, '{}') || $2 where id = $1", second["id"],
+                     json.dumps({"prototype": {"first": str(day - timedelta(days=40)), "commit": "a" * 40, "code": 24,
+                                               "tests": 2, "looked": str(day), "waiting": str(day),
+                                               "own": {"leverage": {"value": 8, "reason": "Two more blogs can use it"},
+                                                       "quality": {"value": 4, "reason": "It loses drafts"}}}}))
     return {"project": first["id"], "idea": idea["id"]}
+
+
+async def fans(db):
+    """Two made-up fan profiles: one with a change to make, one whose change is made and measured."""
+    now = datetime.now(timezone.utc)
+    figures = {"idle_c": 41.0, "idle_minutes": 400, "load_c": 74.0, "load_minutes": 90, "hot_minutes": 0}
+    kept = {"error": None, "since": (now - timedelta(days=3)).isoformat(), "missing": [], "minutes": 900}
+    change = {"how": "move", "curve": "Example curve", "fans": ["Example fan"], "at": 80, "from": 60, "to": 80}
+    advice = {"at": (now - timedelta(hours=5)).isoformat(), "changes": [change], "hot": ["cpu"],
+              "why": ["A made-up reason."], "before": {"cpu": 84.0, "gpu": None}}
+    await db.execute(
+        "insert into events (id, kind, source, module, payload) values "
+        "(gen_random_uuid(), 'machine.fans', 'sentinel', 'sentinel', $1::jsonb)", json.dumps({
+            "at": now.isoformat(), "problem": None, "to_send": [], "noticed": [
+                {"at": (now - timedelta(days=1)).isoformat(), "profile": "normal"}],
+            "profiles": {
+                "normal": kept | {"verdict": "good", "figures": {"cpu": figures, "gpu": figures}},
+                "high_performance": kept | {"verdict": "change", "figures": {
+                    "cpu": figures | {"load_c": 84.0, "hot_minutes": 40}, "gpu": figures}},
+                "quiet_build": kept | {"verdict": "watching", "missing": ["gpu"], "figures": {
+                    "cpu": figures, "gpu": figures | {"load_c": None, "load_minutes": 0}}},
+                "covert_sleep": kept | {"verdict": "watching", "minutes": 0, "figures": {}}},
+            "advice": [
+                advice | {"id": str(uuid.uuid4()), "profile": "normal", "state": "made", "closed_at": now.isoformat(),
+                          "after": "The CPU is at 74°C under load now, 84°C before"},
+                advice | {"id": str(uuid.uuid4()), "profile": "high_performance", "state": "open"}]}))
 
 
 @pytest.fixture

@@ -43,7 +43,7 @@ PROC = Path("/proc")
 # sensor would mix in its history and its alerts
 OWN_SENSORS = re.compile(
     r"^(gpu\d+\.(util_pct|vram_used_mb|vram_total_mb|vram_used_pct|temp_c|fan_pct|power_w)"
-    r"|cpu\.(util_pct|load_1m)|mem\..+|swap\..+|disk\..+)$")
+    r"|cpu\.(util_pct|load_1m)|mem\..+|swap\..+|disk\..+|watch\..+)$")
 
 
 class CollectorError(Exception):

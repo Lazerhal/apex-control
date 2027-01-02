@@ -26,6 +26,7 @@ from src.auth import get_current_user_or_bot
 from src.config import get_settings
 from src.db.models import ActionLevel, ApprovalRequest, Project
 from src.db.session import get_db
+from src.ventures import drafts
 
 router = APIRouter(prefix="/api/approvals", tags=["approvals"])
 control_router = APIRouter(prefix="/api/control", tags=["control"])
@@ -116,12 +117,24 @@ async def create_approval(data: ApprovalCreate, request: Request, db: AsyncSessi
     # An idea's spec request is filed only by /build (POST /api/ideas/{id}/build), which lets
     # only Hunter's own request through at once; the idea-specs job acts on every approved one
     # A repo's is filed by /build too (POST /api/ideas/{id}/repo): the job makes what its text says
+    # And its project's first build (POST /api/idea-gates/{id}/start), for the same reason
+    from src.first_build import KIND as FIRST_BUILD
     from src.idea_build import KIND as IDEA_SPEC
     from src.scaffold import KIND as IDEA_REPO
-    for kind, path in ((IDEA_SPEC, "build"), (IDEA_REPO, "repo")):
+    for kind, path in ((IDEA_SPEC, "ideas/{id}/build"), (IDEA_REPO, "ideas/{id}/repo"),
+                       (FIRST_BUILD, "idea-gates/{id}/start")):
         if data.type == kind or data.type.startswith(kind + "."):
             raise HTTPException(status_code=422, detail=f"{kind} is filed with /build "
-                                                        f"(POST /api/ideas/{{id}}/{path})")
+                                                        f"(POST /api/{path})")
+    # So is a Claude session's proposal: the connector files it, and its job does what it says
+    from src.connector.proposals import PREFIX as CONNECTOR
+    if data.type == CONNECTOR or data.type.startswith(CONNECTOR + "."):
+        raise HTTPException(status_code=422, detail=f"{data.type} is filed only through the Claude "
+                                                    "connector")
+    # A Ventures draft is filed only by its role (src/ventures/drafts.py), so that the words Austin
+    # shows Hunter are always the ones he approves
+    if data.type.startswith("outreach.") and "draft" in data.proposed_action:
+        raise HTTPException(status_code=422, detail="Only a Ventures role files a draft")
     # An L4 is approved as it is filed, so only APEX's own parts (the bot key) and the owner
     # file one that way; anyone else's waits for an OK
     automatic = user.get("type") == "bot"
@@ -229,8 +242,17 @@ async def approve_approval(ref: SafeText, request: Request,
                            db: AsyncSession = Depends(get_db),
                            user: dict = Depends(get_current_user_or_bot)):
     actor, channel = owner(request, user)
-    note = data.note if data else None
-    return await _decide(db, ref, lambda req: approvals.approve(db, req, actor, channel, note))
+    data = data or ApprovalDecision()
+
+    async def step(req: ApprovalRequest) -> str | None:
+        # A page that is a little old still shows a draft's words from before they were changed
+        if data.draft_version is not None and req.status == "pending":
+            draft = drafts.of(req)
+            if draft is not None and draft.version != data.draft_version:
+                raise approvals.Refused(409, f"{rules.key(req.number)} has other words by now. Read them "
+                                             "before you approve it")
+        return await approvals.approve(db, req, actor, channel, data.note)
+    return await _decide(db, ref, step)
 
 
 @router.post("/{ref}/confirm", response_model=ApprovalResponse)

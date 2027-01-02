@@ -72,7 +72,7 @@ SOURCES = {
     "kill-score": "oracle", "reuse-suggestions": "oracle", "ledger": "ledger", "gpu_backlog": "ledger",
     "credit-watchdog": "ledger", "scribe": "scribe", "sentinel": "sentinel", "findings-ingest": "sentinel",
     "forge_worker": "forge", "forge-look": "forge", "grok-learn": "forge", "scout": "scout", "scout-scans": "scout",
-    "ventures": "ventures",
+    "ventures": "ventures", "morpheus": "morpheus",
 }
 # The other sources: how a request came in, or someone outside APEX. None is a module, so an event from
 # one has a sender only if its actor names one
