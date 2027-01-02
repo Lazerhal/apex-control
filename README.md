@@ -1157,7 +1157,9 @@ turns it off (then restart `apex-api`). By hand, from the live folder:
 
 The `local` model (on this PC, so nothing leaves it and it costs nothing) writes the words. It gets the
 project's name and description, what was merged lately in the overnight batch's words, and the newest Scout
-report about the project's audience or growth unless that is private. Visitors, income, costs, goals and tasks
+report about the project's audience or growth unless that is private, and what its newest growth scan says of the
+places there. For you, a draft names up to three places that the scan found for it, each with what the place says
+about promotion; those that forbid it are left out. Visitors, income, costs, goals and tasks
 are left out, since a draft is meant for strangers. Code then checks the words: names and numbers have to be in
 that material, claims such as "best", "free" or "customers say" only where the material makes them, and the only
 link is the project's own. It is asked once more when that fails, and then there is no draft. These checks

@@ -40,6 +40,8 @@ from src.events import emit
 from src.idea_build import storable
 from src.scribe.diff_summary import LINK, ChangeSummary, Known, fenced, summaries, unknown_names
 from src.scribe.handoff import one_line
+from src.scout import scans
+from src.scout.scan_rules import Scan
 from src.scribe.validate import SECRETS
 from src.ventures import drafts
 from src.ventures.base import Line
@@ -57,6 +59,7 @@ TOKENS = 900
 MODEL_ERRORS = 2                                  # in a row, before a look stops
 CHANGES_SINCE, CHANGES = timedelta(days=45), 5    # merged changes the model gets
 SCOUT_SINCE, SCOUT_CHARS = timedelta(days=60), 2_000
+PLACES = 3                                        # of Scout's, named beside a draft
 NOTES, NOTE_CHARS = 3, 300                        # Hunter's reasons for turning earlier ones down
 FILING_LOCK = 7_301_947                           # one filing at a time: the job and a hand run
 
@@ -68,6 +71,7 @@ class Way:
     ask: str     # for the model: what to write
     limit: int   # characters
     subject: bool = False
+    places: str | None = None  # the kind of place in Scout's growth scans where it would go
 
 
 WAYS = (
@@ -76,14 +80,15 @@ WAYS = (
     Way("community", "a forum or group where such people meet, if its rules allow it",
         "One post for a forum or group of the people who would use it, 60 to 120 words. Begin with the "
         "problem it helps with, say openly that you made it, and end with a question that asks for their "
-        "honest feedback.", 900),
+        "honest feedback.", 900, places="community"),
     Way("email", "the owner of a site or newsletter that the same people read: you choose who",
         "One short email of 60 to 120 words to the owner of a site or newsletter that the same people read. "
         "Say what the project is, why their readers could use it, and ask one thing: whether they would "
-        "take a look. Begin with \"Hi,\" and add no name and no sign-off.", 900, subject=True),
+        "take a look. Begin with \"Hi,\" and add no name and no sign-off.", 900, subject=True,
+        places="newsletter"),
     Way("listing", "directories and lists of sites or tools of its kind",
         "The text for an entry in a directory of sites or tools: first a line of at most 10 words that says "
-        "what it is, then 30 to 60 words on what somebody can do with it.", 600),
+        "what it is, then 30 to 60 words on what somebody can do with it.", 600, places="directory"),
 )
 
 SYSTEM = """You write for the owner of a small software project who wants more people to know about it. You \
@@ -130,6 +135,7 @@ class Material:
     way: Way
     changes: list[ChangeSummary] = field(default_factory=list)
     scout: ScoutReport | None = None
+    growth: Scan | None = None  # Scout's newest look for places with its audience
     notes: list[str] = field(default_factory=list)
     last: int | None = None  # the number of its newest draft, when this was gathered
 
@@ -146,10 +152,12 @@ class Material:
 
     def question(self) -> str:
         parts = [f"Write this: {self.way.ask}", fenced(self.facts(), "MATERIAL")]
-        if self.scout:
+        background = [self.scout.answer[:SCOUT_CHARS]] if self.scout else []
+        if self.growth:
+            background.append("\n".join(f"- {place.what.quote}" for place in self.growth.places)[:SCOUT_CHARS])
+        if background:
             parts.append("Background on the people it is for. Use it to choose what to say, but name "
-                         "nobody and quote nothing from it:\n"
-                         + fenced(self.scout.answer[:SCOUT_CHARS], "BACKGROUND"))
+                         "nobody and quote nothing from it:\n" + fenced("\n\n".join(background), "BACKGROUND"))
         if self.notes:
             parts.append("Why the owner turned down earlier drafts. Don't do that again:\n"
                          + "\n".join(f"- {note}" for note in self.notes))
@@ -162,7 +170,18 @@ class Material:
         if self.scout:
             found.append(drafts.Source(label=f"Scout, {self.scout.created_at:%b} {self.scout.created_at.day}",
                                        text=one_line(self.scout.question, 200)))
-        return found
+        return found + self.places()
+
+    def places(self) -> list[drafts.Source]:
+        """Where the draft could go, as Scout found it: for Hunter, never for the model."""
+        if self.growth is None or self.way.places is None:
+            return []
+        fitting = [p for p in self.growth.places if p.kind == self.way.places and p.promotion != "forbidden"]
+        return [drafts.Source(
+            label=f"A place Scout found on {self.growth.on:%b} {self.growth.on.day}: {one_line(place.name, 80)}",
+            text=one_line(f"On promotion it says: {place.rules.quote}" if place.rules
+                          else "It wasn't found what it says about promotion", 300),
+            url=place.url) for place in fitting[:PLACES]]
 
 
 # For Postgres, where \m and \M are the edges of a word
@@ -176,6 +195,12 @@ async def _scout(db: AsyncSession, project: Project, now: datetime) -> ScoutRepo
                                   ScoutReport.created_at >= now - SCOUT_SINCE,
                                   ScoutReport.question.regexp_match(GROWTH, flags="i"))
         .order_by(ScoutReport.created_at.desc()).limit(1))
+
+
+async def _growth(db: AsyncSession, project: Project, now: datetime) -> Scan | None:
+    """Scout's newest growth scan of the project. Never a private one."""
+    found = await scans.latest(db, project.id, "growth")
+    return found if found and not found.private and found.written_at >= now - SCOUT_SINCE else None
 
 
 # ── Whose turn it is ──────────────────────────────────────────────
@@ -235,7 +260,8 @@ async def gather(db: AsyncSession, project: Project, now: datetime, asked: bool 
     notes = [one_line(req.response_note, NOTE_CHARS) for req, _ in filed
              if req.status == "rejected" and (req.response_note or "").strip()][:NOTES]
     return Material(project, next_way(filed), (await summaries(db, project.id, now - CHANGES_SINCE))[:CHANGES],
-                    await _scout(db, project, now), notes, filed[0][0].number if filed else None)
+                    await _scout(db, project, now), await _growth(db, project, now), notes,
+                    filed[0][0].number if filed else None)
 
 
 # ── The model's words, and their checks ───────────────────────────
