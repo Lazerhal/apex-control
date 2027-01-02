@@ -1117,7 +1117,7 @@ export default function MachinePage() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(420px, 100%), 1fr))', gap: '12px' }}>
             {charts.map(c => history[c.id]
               ? <LineChart key={c.id} chart={c} history={history[c.id]!} rules={rules} loadedAt={loadedAt} />
-              : <div key={c.id} style={card}><h3 style={{ fontSize: '13px', fontWeight: 600, margin: '0 0 6px' }}>{c.title}</h3><Empty>{history[c.id] === null ? 'This chart could not be loaded.' : 'Loading...'}</Empty></div>)}
+              : <div key={c.id} style={card}><h3 style={{ fontSize: '13px', fontWeight: 600, margin: '0 0 6px' }}>{c.title}</h3><Empty>{/* After an error nothing is on its way any more, until the next load */}{history[c.id] === undefined && !loadError ? 'Loading...' : 'This chart could not be loaded.'}</Empty></div>)}
           </div>
         )}
       </Section>

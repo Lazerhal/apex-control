@@ -201,6 +201,21 @@ describe('the Machine page', () => {
     assert.ok(headings(page.tree).includes('Now'));
   });
 
+  test('a Refresh that fails while the first charts load leaves none of them loading for ever', async () => {
+    let asked = 0;
+    const answer = api({ '/api/machine/fans': noFans });
+    const page = await open('app/dashboard/machine/page.tsx', async url => {
+      if (url.startsWith('/api/machine/history')) return new Promise(() => {});
+      if (url === '/api/machine/now' && ++asked > 1) throw down;
+      return answer(url);
+    });
+    const history = () => words(one(page.tree, n => n.props.id === 'history'));
+    assert.match(history(), /Loading\.\.\./);
+    await page.press('Refresh');
+    assert.match(history(), /This chart could not be loaded\./);
+    assert.doesNotMatch(history(), /Loading\.\.\./);
+  });
+
   test('Refresh after a first load that failed shows that it loads', async () => {
     for (const [name, path, loading] of [['machine', '/api/machine/now', 'Loading the newest readings...'], ['reuse', '/api/reuse', 'Loading the registry and the suggestions...']]) {
       let asked = 0;
