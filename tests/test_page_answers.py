@@ -10,6 +10,7 @@ again and commit the file:
 import json
 import os
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -32,7 +33,8 @@ READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api
 /api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts
 /api/prototype-scores /api/reports
 /api/reuse /api/scout/reports /api/scout/scans /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
-/api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
+/api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/machine/fans
+/api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
 
 
@@ -127,6 +129,7 @@ async def made_up(client, db) -> dict[str, str]:
         for sensor, value in (("gpu0.temp_c", 52 + minutes % 40 / 10), ("cpu.util_pct", 21 + minutes % 30)):
             await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                              "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
+    await fans(db)
     await db.execute("update projects set owner = 'Example Owner'")
     # A new build, and what the hourly job would have seen of it
     day = datetime.now(timezone.utc).date()
@@ -136,6 +139,32 @@ async def made_up(client, db) -> dict[str, str]:
                                                "own": {"leverage": {"value": 8, "reason": "Two more blogs can use it"},
                                                        "quality": {"value": 4, "reason": "It loses drafts"}}}}))
     return {"project": first["id"], "idea": idea["id"]}
+
+
+async def fans(db):
+    """Two made-up fan profiles: one with a change to make, one whose change is made and measured."""
+    now = datetime.now(timezone.utc)
+    figures = {"idle_c": 41.0, "idle_minutes": 400, "load_c": 74.0, "load_minutes": 90, "hot_minutes": 0}
+    kept = {"error": None, "since": (now - timedelta(days=3)).isoformat(), "missing": [], "minutes": 900}
+    change = {"how": "move", "curve": "Example curve", "fans": ["Example fan"], "at": 80, "from": 60, "to": 80}
+    advice = {"at": (now - timedelta(hours=5)).isoformat(), "changes": [change], "hot": ["cpu"],
+              "why": ["A made-up reason."], "before": {"cpu": 84.0, "gpu": None}}
+    await db.execute(
+        "insert into events (id, kind, source, module, payload) values "
+        "(gen_random_uuid(), 'machine.fans', 'sentinel', 'sentinel', $1::jsonb)", json.dumps({
+            "at": now.isoformat(), "problem": None, "to_send": [], "noticed": [
+                {"at": (now - timedelta(days=1)).isoformat(), "profile": "normal"}],
+            "profiles": {
+                "normal": kept | {"verdict": "good", "figures": {"cpu": figures, "gpu": figures}},
+                "high_performance": kept | {"verdict": "change", "figures": {
+                    "cpu": figures | {"load_c": 84.0, "hot_minutes": 40}, "gpu": figures}},
+                "quiet_build": kept | {"verdict": "watching", "missing": ["gpu"], "figures": {
+                    "cpu": figures, "gpu": figures | {"load_c": None, "load_minutes": 0}}},
+                "covert_sleep": kept | {"verdict": "watching", "minutes": 0, "figures": {}}},
+            "advice": [
+                advice | {"id": str(uuid.uuid4()), "profile": "normal", "state": "made", "closed_at": now.isoformat(),
+                          "after": "The CPU is at 74°C under load now, 84°C before"},
+                advice | {"id": str(uuid.uuid4()), "profile": "high_performance", "state": "open"}]}))
 
 
 @pytest.fixture

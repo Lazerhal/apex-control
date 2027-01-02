@@ -21,7 +21,7 @@ from decimal import Decimal
 from itertools import combinations
 
 from src import idea_spec
-from src.forge_rules import PROJECT_KEY_PATTERN
+from src.forge_rules import PROJECT_KEY_PATTERN, key_refusal
 from src.forge_worker.runner import cut_text
 from src.grok_guard import ASSIGNED, PLACEHOLDER, SECRET_SHAPES, secret_path, unsafe
 from src.scribe.markdown import ROOT_FILE, write
@@ -39,10 +39,6 @@ DESCRIPTION_CHARS = 280   # short_description in APEX_MARKDOWN_SCHEMA.md
 GOAL_CHARS = 600
 TITLE_CHARS = 200         # of a task, which its column would let be 300
 TASKS = 10
-
-# Words of Austin's commands that stand where a project key may (/forge hide, /recommend today), and the
-# names of the other Forge builders
-RESERVED_KEYS = frozenset({"HIDE", "TODAY", "GROK", "LITE"})
 
 # What each type is, in a few words, and words in a spec that speak for it. The first that has two of
 # them is the guess, in this order; none: product-tool
@@ -130,7 +126,7 @@ def default_key(name: str, taken: set[str]) -> str | None:
     tries += [f"{letters[0]}{a}{b}" for a in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
               for b in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
     return next((key for key in tries if len(key) >= 3 and re.fullmatch(PROJECT_KEY_PATTERN, key)
-                 and key not in taken and key not in RESERVED_KEYS), None)
+                 and key not in taken and not key_refusal(key)), None)
 
 
 def guess_type(text: str, known: set[str]) -> str:

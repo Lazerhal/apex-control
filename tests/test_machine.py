@@ -301,7 +301,8 @@ def test_rules_match_only_their_sensors():
     # A gap between the two keeps a reading at the limit from starting and ending it again; the
     # sleep timers are a yes or no (above 0, or never), so theirs is none
     assert len(ids) == len(set(ids)) and all(
-        rule.clear < rule.over or rule.id in ("plan_sleep", "plan_hibernate", "guard_unseen") for rule in alerts.RULES)
+        rule.clear < rule.over or rule.id in ("plan_sleep", "plan_hibernate", "guard_unseen")
+        or rule.sensors.startswith("watch.") for rule in alerts.RULES)  # so is the watch over the cooling
 
 
 async def test_an_alert_starts_is_told_and_ends(session, db, sent):

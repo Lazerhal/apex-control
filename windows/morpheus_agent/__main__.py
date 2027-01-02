@@ -14,7 +14,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import VERSION
+from . import VERSION, fan_control
 from .actions import choices
 from .agent import Agent, setup_logging
 from .apex import ApexError
@@ -48,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{len(readings)} readings:")
         for name, value in readings:
             print(f"  {name} = {value}")
+        if cfg.fan_configs:
+            print("Fan Control configs, as read for APEX's fan check (nothing is changed):")
+            for name, config in agent.fans()["configs"].items():
+                print("\n".join(fan_control.in_words(name, config)))
         if args.send:
             try:
                 print(f"APEX stored {agent.apex.send_readings(readings)} readings.")
