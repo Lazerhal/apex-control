@@ -169,6 +169,15 @@ async def test_a_paused_project_keeps_its_first_build_as_one_job(client, db, on_
     assert await only(client, "ref", "title", "stage") == ("QUT-2", "Quote tracker", "review")
 
 
+async def test_a_first_build_that_failed_is_gone_with_its_project(client, db, on_github, told):
+    await approve(client, await start(client, on_github))
+    await first_build.run_job(sessions())
+    await db.execute("update change_requests set status = 'failed', finished_at = now(), error = 'tests failed'")
+    for stage in ("paused", "retired"):
+        await db.execute("update projects set stage = $1", stage)
+        assert (await board(client))["jobs"] == [], stage
+
+
 @pytest.mark.parametrize("change", ["status = 'cancelled'", "hidden_at = now()",
                                     "finished_at = now() - interval '15 days'"])
 async def test_a_first_build_he_is_done_with_needs_no_look(client, db, on_github, told, change):
@@ -315,6 +324,16 @@ async def test_other_approvals_are_counted_once(client, db, idea, shop):
     ("Widen the button (#7) again", None), ("Fix #7", None), ("", None)])
 def test_the_pull_request_of_a_commit(subject, number):
     assert workflow.pull_number(subject) == number
+
+
+@pytest.mark.parametrize("subject, found", [
+    ("Merge pull request #14 from x/revert-12-widen", (12, True)), ('Revert "Widen (#12)" (#14)', (12, True)),
+    ('Revert "Merge pull request #12 from x/y"', (12, True)), ('Reapply "Widen (#12)" (#15)', (12, False)),
+    ('Revert "Revert "Widen (#12)" (#14)" (#15)', (14, True)), ('Revert "Revert "Widen (#12)""', (12, False)),
+    ('Reapply "Revert "Widen (#12)""', (12, True)), ('Revert "Reapply "Widen (#12)""', (12, True)),
+    ('Revert "Revert "Revert "Widen (#12)"""', (12, True)), ('Revert "Widen"', None), ("Widen (#12)", None)])
+def test_what_a_commit_takes_back(subject, found):
+    assert workflow.undone(subject) == found
 
 
 async def test_apex_itself_is_live_once_its_folder_has_the_change(client, db, shop, tmp_path, monkeypatch):
@@ -503,6 +522,22 @@ async def test_a_revert_inside_a_pull_request_goes_by_that_one(tmp_path):
     commits(folder, "Merge pull request #15 from x/revert-14-back")
     assert await looked_up(folder, 12) == "in"
     commits(folder, 'Revert "Widen (#12)"')  # straight on main
+    assert await looked_up(folder, 12) == "reverted"
+    # Put back on a branch whose name says nothing
+    git(folder, "checkout", "-q", "-b", "again")
+    commits(folder, 'Reapply "Widen (#12)"')
+    git(folder, "checkout", "-q", "-")
+    git(folder, "merge", "-q", "--no-ff", "-m", "Merge pull request #16 from x/again", "again")
+    assert await looked_up(folder, 12) == "in"
+    commits(folder, 'Revert "Merge pull request #16 from x/again"')
+    assert await looked_up(folder, 12) == "reverted"
+
+
+async def test_a_change_that_was_put_back_is_live_again(tmp_path):
+    folder = tmp_path / "shop"
+    commits(folder, "Widen (#12)", 'Revert "Widen (#12)" (#14)', 'Reapply "Widen (#12)" (#15)')
+    assert await looked_up(folder, 12) == "in"
+    commits(folder, 'Revert "Reapply "Widen (#12)" (#15)" (#16)')
     assert await looked_up(folder, 12) == "reverted"
 
 

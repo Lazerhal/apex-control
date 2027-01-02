@@ -116,11 +116,18 @@ def pull_number(subject: str) -> int | None:
     return int(found[1]) if found else None
 
 
-def taken_back(subject: str) -> int | None:
-    """The pull request that the one of this commit reverts, as GitHub's Revert button names it."""
-    found = re.match(r"Merge pull request #\d+ from \S+/revert-(\d+)-", subject) or re.match(
-        r'Revert ".*\(#(\d+)\)"', subject)
-    return int(found[1]) if found else None
+def undone(subject: str) -> tuple[int, bool] | None:
+    """The pull request that a commit takes back (True), or puts back after that (False). GitHub's Revert button
+    and git name it: Revert "...", Revert "Revert ..." and git's Reapply "..."."""
+    if found := re.match(r"Merge pull request #\d+ from \S+/revert-(\d+)-", subject):
+        return int(found[1]), True
+    taken = True
+    while found := re.fullmatch(r'(Revert|Reapply) "(.*)"(?: \(#\d+\))?', subject.rstrip()):
+        kind, subject = found.groups()
+        if (number := pull_number(subject)) is not None:
+            return number, taken == (kind == "Revert")
+        taken = taken == (kind == "Reapply")  # a revert of what the words inside did
+    return None
 
 
 class Repos:
@@ -158,22 +165,31 @@ class Repos:
         lines = [line.split("\x1f", 3) for line in (log or "").split("\n") if line]
         if not lines:
             return None
-        seen = {sha: (parents.split(), datetime.fromtimestamp(int(when), timezone.utc), pull_number(subject))
-                for sha, parents, when, subject in lines}
-        main, on_main, at = [], set(), sha
+        seen = {one: (parents.split(), datetime.fromtimestamp(int(when), timezone.utc), subject)
+                for one, parents, when, subject in lines}
+        line, at = [], sha
         while at in seen:
-            parents, when, number = seen[at]
-            main.append((when, number))
-            on_main.add(at)
-            at = parents[0] if parents else None
-        # A revert that was itself taken back, by a later one that still counts, takes nothing back. One
-        # without a number counts on main only: inside a pull request it is that request's own, seen with it
-        gone: set[int] = set()
-        for commit_sha, _, _, subject in lines:
-            number, back = pull_number(subject), taken_back(subject)
-            if back is not None and number not in gone and (number is not None or commit_sha in on_main):
-                gone.add(back)
-        found = History(frozenset(n for _, _, n in seen.values() if n is not None), frozenset(gone), tuple(main))
+            line.append(at)
+            at = seen[at][0][0] if seen[at][0] else None
+        # Which commit of the main branch brought each one in: the oldest that builds on it
+        by: dict[str, int] = {}
+        for place in reversed(range(len(line))):
+            todo = [line[place]]
+            while todo:
+                if (one := todo.pop()) in seen and one not in by:
+                    by[one] = place
+                    todo += seen[one][0]
+        # The newest word on a pull request counts, unless what says it was itself taken back
+        gone: dict[int, bool] = {}
+        for one in sorted(seen, key=by.__getitem__):
+            subject = seen[one][2]
+            if not any(gone.get(pull_number(text)) for text in (subject, seen[line[by[one]]][2])) and (
+                    found := undone(subject)):
+                gone.setdefault(*found)
+        numbers = {one: pull_number(subject) for one, (_, _, subject) in seen.items()}
+        found = History(frozenset(n for n in numbers.values() if n is not None),
+                        frozenset(n for n, taken in gone.items() if taken),
+                        tuple((seen[one][1], numbers[one]) for one in line))
         if len(_kept) >= 50:
             _kept.clear()
         _kept[folder, sha] = found
@@ -403,10 +419,10 @@ async def build(db: AsyncSession) -> dict:
 
     jobs, backlog, claimed = [], 0, set()
     for idea, at in standings:
+        claimed |= {at.build, *at.lost}  # also of one that is set aside: they are no jobs of their own
         if at.stage == "backlog" or (at.stage == "closed" and not at.build):
             backlog += at.stage == "backlog"
             continue
-        claimed |= {at.build, *at.lost}
         if not at.build:
             last = requests.get(at.lost[-1]) if at.lost else None
             failed = last is not None and last[0].status == "failed"
