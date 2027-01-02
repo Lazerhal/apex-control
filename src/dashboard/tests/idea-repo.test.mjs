@@ -17,7 +17,7 @@ const lib = compiled.exports;
 
 const request = { key: 'A-7', level: 'L3', approved: false, step: 'scaffold', description: 'x' };
 const project = { id: '1', key: 'QUT', name: 'Quote tracker', local_path: '~/repos/quote-tracker', github_repo: null };
-const repo = (extra = {}) => ({ idea_ref: 'abc123', state: 'ready', project: null, request: null, ...extra });
+const repo = (extra = {}) => ({ idea_ref: 'abc123', state: 'ready', project: null, request: null, failed: null, ...extra });
 
 test('the headline says where the repo stands', () => {
   assert.equal(lib.repoHeadline(repo()), 'None yet.');
@@ -31,6 +31,14 @@ test('a request says what it waits for', () => {
   assert.match(lib.repoRequestNote(repo({ request })), /^Making it waits for you: approve A-7 .* confirm it with the code/);
   assert.match(lib.repoRequestNote(repo({ request: { ...request, approved: true } })), /^Making it starts within a minute/);
   assert.match(lib.repoRequestNote(repo({ request: { ...request, step: 'github' } })), /^Putting it on GitHub waits/);
+});
+
+test('a request that failed says why, until another is under way', () => {
+  const failed = { key: 'A-7', said: 'nothing was made: the spec changed.' };
+  assert.equal(lib.repoFailedNote(repo()), null);
+  assert.equal(lib.repoFailedNote(repo({ failed })), 'A-7: nothing was made: the spec changed.');
+  assert.equal(lib.repoHeadline(repo({ failed })), '');
+  assert.equal(lib.repoFailedNote(repo({ failed, request })), null);
 });
 
 test('after asking it says what comes next', () => {

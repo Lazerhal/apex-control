@@ -38,11 +38,23 @@ async def _read_event_json(event_id: str) -> str | None:
         return None
     return EventResponse.model_validate(event).model_dump_json()
 
-# Loads still running, also those no stream waits for any more: asyncio itself keeps no hold on them
-_loads: set[asyncio.Task] = set()
+# Loads still running and when each is cut off, also those no stream waits for any more: asyncio
+# itself keeps no hold on them
+_loads: dict[asyncio.Task, asyncio.TimerHandle] = {}
+
+def _cut_off_after(seconds: float, task: asyncio.Task) -> None:
+    _loads[task] = asyncio.get_running_loop().call_later(seconds, _cut_off, task)
+
+def _cut_off(task: asyncio.Task) -> None:
+    """End a load whose connection doesn't close, and try again until it has ended."""
+    task.cancel()
+    # One try can be lost: when the whole app stood still past both limits, the query's own timeout
+    # and this come at the same moment and count as one, and the close after it then never ends.
+    # Far enough apart that a close that works is over by then
+    _cut_off_after(DB_CLOSE_SECONDS, task)
 
 def _load_done(task: asyncio.Task) -> None:
-    _loads.discard(task)
+    _loads.pop(task).cancel()
     if task.cancelled():
         # The cut-off left its connection to garbage collection, which alone gives its place in the
         # pool back and may be hours away. A second later, as the stream's own error must be gone too.
@@ -56,13 +68,11 @@ async def _load_event_json(event_id: str) -> str | None:
     # Its own task: a connection to a database that stopped answering may never close, and the
     # stream must not wait for that
     task = asyncio.create_task(_read_event_json(event_id))
-    _loads.add(task)
     task.add_done_callback(_load_done)
     limit = DB_TIMEOUT_SECONDS + DB_CLOSE_SECONDS
-    # Cut off after all, once, whether or not a stream still waits: a query's connection that went
-    # silent would otherwise keep its place in the pool until a restart. _load_done gets it back
-    cut_off = asyncio.get_running_loop().call_later(limit, task.cancel)
-    task.add_done_callback(lambda _: cut_off.cancel())
+    # Cut off after all, whether or not a stream still waits: a query's connection that went silent
+    # would otherwise keep its place in the pool until a restart. _load_done gets it back
+    _cut_off_after(limit, task)
     # Shielded so a client disconnect leaves no load behind that ends in time
     with anyio.CancelScope(shield=True):
         await asyncio.wait({task}, timeout=limit)

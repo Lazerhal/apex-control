@@ -12,6 +12,7 @@ import {
   repoError,
   repoFiledNote,
   repoHeadline,
+  repoFailedNote,
   repoRequestNote,
   sameForm,
 } from '@/lib/idea-repo';
@@ -108,6 +109,7 @@ export default function RepoSection({ ideaId, status, refresh, onStatus }: {
   if (!repo) return failed ? <div style={{ ...muted, marginBottom: '6px' }}>Could not load the repo.</div> : null;
   if (repo.state === 'no_spec' && !repo.request) return null;
   const request = repoRequestNote(repo);
+  const lost = repoFailedNote(repo);
   const { preview, form } = shown ?? { preview: null, form: null };
   const changed = !!(preview && form && !sameForm(form, formOf(preview)));
   const change = (one: Partial<RepoForm>) => setShown(now => now && { ...now, form: { ...now.form, ...one } });
@@ -139,6 +141,7 @@ export default function RepoSection({ ideaId, status, refresh, onStatus }: {
           <div style={body}>{repo.request?.description}</div>
         </details>
       )}
+      {lost && !notice && <div style={{ fontSize: '12px', color: '#F59E0B', marginTop: '4px', overflowWrap: 'anywhere' }}>{lost} <Link href="/dashboard/approvals" style={{ color: 'var(--accent)' }}>Open Approvals</Link></div>}
       {notice && !request && <div role="status" style={{ ...muted, marginTop: '4px' }}>{notice}</div>}
       {failed && <div role="alert" style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px' }}>Could not refresh this: it is from the last load.</div>}
       {problem && <div role="alert" style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px', overflowWrap: 'anywhere' }}>{problem}</div>}

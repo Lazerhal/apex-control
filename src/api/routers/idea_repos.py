@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import approval_rules, approvals, idea_build, idea_spec, scaffold, scaffold_files
-from src.api.idea_repo_schemas import (IdeaRepo, RepoAsk, RepoFile, RepoOptions, RepoPreview, RepoProject,
+from src.api.idea_repo_schemas import (IdeaRepo, RepoAsk, RepoFailure, RepoFile, RepoOptions, RepoPreview, RepoProject,
                                        RepoRequest, RepoType)
 from src.api.routers.approvals import owner
 from src.api.routers.idea_specs import _idea
@@ -34,6 +34,7 @@ async def get_repo(idea_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     project = idea.promoted_to_project_id and await db.scalar(select(Project).where(
         Project.id == idea.promoted_to_project_id, Project.deleted_at.is_(None)))
     req = await scaffold.open_request(db, idea.id)
+    failed = None if req else await scaffold.last_failure(db, idea.id)
     return IdeaRepo(
         idea_ref=idea_build.ref(idea.id),
         state="made" if project else "ready" if idea_spec.approved(idea) else "no_spec",
@@ -41,7 +42,10 @@ async def get_repo(idea_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
                             local_path=project.local_path, github_repo=project.github_repo) if project else None,
         request=req and RepoRequest(
             key=approval_rules.key(req.number), level=req.level, approved=req.status == "approved",
-            step="github" if req.type == scaffold.GITHUB_KIND else "scaffold", description=req.description))
+            step="github" if req.type == scaffold.GITHUB_KIND else "scaffold", description=req.description),
+        failed=failed and RepoFailure(
+            key=approval_rules.key(failed.number),
+            said=str((failed.proposed_action or {}).get("said") or "It failed. Austin said why in Telegram.")))
 
 
 def _options(data: RepoOptions) -> scaffold.Options:
