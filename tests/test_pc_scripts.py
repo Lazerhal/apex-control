@@ -470,7 +470,7 @@ def test_a_service_that_keeps_restarting_is_noticed(deploy, unit):
     done, _ = deploy.run(crashing=unit)
     assert done.returncode == 1 and "STOP: not everything runs" in done.stdout
     for other in UNITS:
-        state = "active, but it keeps restarting" if other == unit else "active"
+        state = "active, but it restarted in the last 20 seconds" if other == unit else "active"
         assert f"{other}: {state}\n" in done.stdout
     assert deploy.slept == 60
     done, calls = deploy.run()  # fixed: this finishes it
@@ -484,16 +484,18 @@ def test_a_service_that_settles_is_fine(deploy, crashes, seconds):
     """As when Austin crashed once or twice before the API answered. A healthy deploy waits 20 seconds."""
     deploy.merge({"src/main.py": "b"})
     done, _ = deploy.run(crashing="apex-bot", crashes=crashes)
-    assert done.returncode == 0 and "keeps restarting" not in done.stdout
+    assert done.returncode == 0 and "restarted in the last" not in done.stdout
     assert deploy.slept == seconds
     assert_up_to_date(deploy)
 
 
-def test_a_service_that_was_steady_is_not_asked_again(deploy):
-    """One that got through its 20 seconds isn't called restarting for something while another is watched."""
+def test_a_service_that_starts_to_crash_later_is_noticed(deploy):
+    """The dashboard gets through 40 seconds, and restarts while Austin is still being watched."""
     deploy.merge({"src/main.py": "b"})
     done, _ = deploy.run(crashing="apex-bot", crashes=3, once="apex-dashboard")
-    assert done.returncode == 0 and "keeps restarting" not in done.stdout
+    assert done.returncode == 1 and "STOP: not everything runs" in done.stdout
+    assert "apex-dashboard: active, but it restarted in the last 20 seconds\n" in done.stdout
+    assert "apex-bot: active\n" in done.stdout
 
 
 def test_a_service_without_an_id_is_not_taken_for_steady(deploy):

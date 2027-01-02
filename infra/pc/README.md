@@ -27,10 +27,11 @@ last deploy stopped, and does every step after Pull again for all that changed s
 what was merged since. That includes the restarts, so a build that the Forge worker is doing can be cut
 off. It makes a new backup too, and first renames that day's earlier one to `apex-DAY-earlier-1.dump` (then
 `-2` and so on), since that may be the only one from before a migration. Those go after 14 days as well. A
-service that you stopped on purpose also counts as not running. So does one that doesn't stay up for 20
-seconds in a row, in three tries: "active, but it keeps restarting". Only one deploy runs at a time. Two
-deploys that both finish on one day still leave only the second one's backup: copy the first to `keep` if
-you want both.
+service that you stopped on purpose also counts as not running. So does one that
+crashes and starts again every few seconds. All four have to run for 20 seconds without a restart, in one
+of three tries. Else it says "active, but it restarted in the last 20 seconds". Only one deploy runs at a
+time. Two deploys that both finish on one day still leave only the second one's backup: copy the first to
+`keep` if you want both.
 
 Each deploy that finishes writes its version to `.git/apex-deploy-done`. When the folder holds another
 version the next time, someone changed it by hand (`git pull`, or going back a version), and the services

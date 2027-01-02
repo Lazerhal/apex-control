@@ -99,23 +99,22 @@ for i in $(seq 1 13); do
   if [ "$i" = 13 ]; then echo "The API doesn't answer"; RUNS=no; else sleep 5; fi
 done
 # A service that crashes every few seconds is active in between. So each has to get through 20 seconds in
-# one go. One that doesn't gets two more chances: it may have crashed once, before the API answered
-UNSTEADY=("${UNITS[@]}")
+# one go. When one doesn't, all get two more chances: it may have crashed once, before the API answered.
+# The last 20 seconds count for all four, so one that starts to crash later is noticed too
 for round in 1 2 3; do
   sleep 20
-  AGAIN=()
-  for unit in "${UNSTEADY[@]}"; do
+  UNSTEADY=()
+  for unit in "${UNITS[@]}"; do
     NOW=$(run_id "$unit")
-    if [ -z "$NOW" ] || [ "$NOW" != "${RUN[$unit]}" ] || ! systemctl is-active -q "$unit"; then AGAIN+=("$unit"); fi
+    if [ -z "$NOW" ] || [ "$NOW" != "${RUN[$unit]}" ] || ! systemctl is-active -q "$unit"; then UNSTEADY+=("$unit"); fi
     RUN[$unit]=$NOW
   done
-  UNSTEADY=("${AGAIN[@]}")
   [ "${#UNSTEADY[@]}" -gt 0 ] || break
 done
 for unit in "${UNITS[@]}"; do
   NOW=$(systemctl is-active "$unit") || RUNS=no
   if [ "$NOW" = active ] && [[ " ${UNSTEADY[*]} " == *" $unit "* ]]; then
-    if [ -n "${RUN[$unit]}" ]; then NOW="active, but it keeps restarting"
+    if [ -n "${RUN[$unit]}" ]; then NOW="active, but it restarted in the last 20 seconds"
     else NOW="active, but systemd doesn't say whether it restarted"; fi
     RUNS=no
   fi
