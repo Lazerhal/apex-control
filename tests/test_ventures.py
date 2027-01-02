@@ -287,6 +287,13 @@ async def test_the_cfo_view_has_ledgers_figures(client, apx, db):
     assert lines[1] == ("Income of the projects: $0.00 net in the last 30 days, as far as it was read: "
                         "some of it may be missing.")
     await db.execute("update income_sources set read_through = now(), backfilled_at = now()")
+    # Also when a part of the sum is from an account that can't be read any more
+    await db.execute("insert into income_records (source, account, external_id, kind, project_id, occurred_at, currency, "
+                     "amount_minor, net_minor) values ('stripe', 'gone', 'x', 'sale', $1, now() - interval '1 day', "
+                     "'usd', 500, 500)", uuid.UUID(apx["id"]))
+    lines = [line["text"] for line in role_of(await page(client), "cfo")["lines"]]
+    assert lines[1].startswith("Income of the projects: $5.00 net") and "may be missing" in lines[1]
+    await db.execute("delete from income_records")
     body = (await client.get("/api/ledger")).json()["totals"]
     lines = [line["text"] for line in role_of(await page(client), "cfo")["lines"]]
     month = body["projects_monthly_usd"] + body["shared_monthly_usd"]
