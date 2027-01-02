@@ -1119,6 +1119,7 @@ class MachineNowResponse(BaseModel):
     sensors: list[MachineReadingNow]
     sources: list[MachineSourceState]
     alerts: list[MachineAlertItem]  # the open ones
+    unused_fans: list[str]  # of the sensors: fan plugs that never turned, so nothing is on them
 
 class MachinePoint(BaseModel):
     start: datetime

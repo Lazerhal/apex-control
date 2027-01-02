@@ -234,6 +234,11 @@ describe('the fan curve check', () => {
   });
   test('what the watch works out is in no card, and its alerts read as in Austin', () => {
     const r = sensor => ({ sensor, value: 0, unit: '', source: 'linux', taken_at: at(0) });
+    const now = { sensors: [r('fan.cpu_fan.rpm'), r('fan.system_fan_1.rpm')], sources: [], alerts: [], unused_fans: ['fan.system_fan_1.rpm'] };
+    assert.deepEqual(m.shownReadings(now).map(x => x.sensor), ['fan.cpu_fan.rpm']);
+    assert.equal(m.unusedNote(now), 'Fan plugs left out, because nothing on them ever turned: system fan 1.');
+    assert.equal(m.unusedNote({ ...now, unused_fans: [] }), '');
+    assert.equal(m.shownReadings({ ...now, unused_fans: undefined }).length, 2); // an API from before this
     assert.deepEqual(m.groupReadings([r('watch.warm.cpu.at_c'), r('fan.cpu_fan.rpm')]).flatMap(g => g.readings.map(x => x.sensor)), ['fan.cpu_fan.rpm']);
     const named = (id, sensor) => m.ruleName(RULES.find(rule => rule.id === id), sensor);
     assert.equal(named('fans_warm', 'watch.warm.cpu.at_c'), 'Hotter than usual: CPU');
@@ -298,6 +303,22 @@ describe('charts', () => {
     assert.deepEqual(t(0, 1200, 'rpm'), ['0 rpm', '300 rpm', '600 rpm', '900 rpm', '1200 rpm']);
     assert.deepEqual(t(0, 1, 'W'), ['0.00 W', '0.25 W', '0.50 W', '0.75 W', '1.00 W']);
     assert.deepEqual(m.axisTicks(5, 5).values, [5]);
+  });
+  test('gives the y axis room for its longest label, so none loses its first figure', () => {
+    const room = (lo, hi, unit) => { const { values, step } = m.axisTicks(lo, hi); return m.axisRoom(values.map(v => m.fmtTick(v, step, unit)), 48); };
+    // Each letter is 6 wide, and the label ends 6 before the chart
+    assert.ok(room(0, 2500, 'rpm') - 6 >= '2500 rpm'.length * 6);
+    assert.ok(room(0, 12000, 'rpm') - 6 >= '12000 rpm'.length * 6);
+    assert.ok(room(0, 1, 'rpm') - 6 >= '0.25 rpm'.length * 6);
+    assert.ok(room(-150, 1000, '°C') - 6 >= '-250°C'.length * 6);
+    for (const [hi, unit] of [[100, '%'], [80, '°C'], [300, 'W']]) assert.equal(room(0, hi, unit), 48); // as it was
+    assert.equal(m.axisRoom([], 48), 48);
+  });
+  test('shows no parts of a turn on a chart whose fans all stand still', () => {
+    const still = [{ sensor: 'fan.a.rpm', unit: 'rpm', points: [point(at(0), 0), point(at(1), 0)] }];
+    const [lo, hi] = m.yDomain(still, 'rpm');
+    const { values, step } = m.axisTicks(lo, hi);
+    assert.deepEqual(values.map(v => m.fmtTick(v, step, 'rpm')), ['0 rpm', '250 rpm', '500 rpm', '750 rpm', '1000 rpm']);
   });
   test('finds the nearest point to a moment', () => {
     const pts = [point(at(0), 1), point(at(10), 2), point(at(20), 3)];

@@ -33,6 +33,7 @@ export type MachineNow = {
   sensors: MachineReading[];
   sources: MachineSource[];
   alerts: MachineAlert[]; // the open ones
+  unused_fans?: string[]; // of the sensors: fan plugs that never turned, so nothing is on them
 };
 
 export type MachinePoint = { start: string; avg: number; min: number; max: number };
@@ -322,6 +323,7 @@ export function describeSensor(sensor: string): { group: SensorGroup; label: str
   m = sensor.match(/^power\.plan\.(.+)\.(sleep|hibernate)_ac_min$/);
   if (m) return { group: 'sleep', label: `${words(m[1])}: ${m[2] === 'sleep' ? 'sleep' : 'hibernate'} after` };
   if (sensor === 'fan_control.running') return { group: 'fans', label: 'Fan Control running (1 = yes)' };
+  if (sensor === 'fan_control.speeds') return { group: 'fans', label: 'Fan Control gives its speeds (1 = yes)' };
   if (sensor === 'power.guard.unseen') return { group: 'sleep', label: "Timers the guard can't see" };
   return { group: 'other', label: sensor };
 }
@@ -343,6 +345,18 @@ function rank(sensor: string): number {
 
 export function compareSensors(a: string, b: string): number {
   return rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+// The readings the page shows: without the plugs on the motherboard that have no fan on them
+export function shownReadings(now: MachineNow): MachineReading[] {
+  const unused = new Set(now.unused_fans ?? []);
+  return now.sensors.filter(r => !unused.has(r.sensor));
+}
+
+// The line under the readings that says which were left out, so a fan that never worked is still named
+export function unusedNote(now: MachineNow): string {
+  const names = (now.unused_fans ?? []).map(s => describeSensor(s).label);
+  return names.length ? `Fan plugs left out, because nothing on them ever turned: ${names.join(', ')}.` : '';
 }
 
 // True when a reading shows inside its percentage's detail line (detailOf) rather than on its own:
@@ -627,6 +641,7 @@ export function yDomain(series: MachineSeries[], unit: string, limits: number[] 
     high = Math.max(high, p.max);
   }
   for (const l of limits) high = Math.max(high, l);
+  if (unit === 'rpm' && high === 0) return [low, 1000]; // fans that all stand still: no quarters of a turn
   if (low < 0) low = -niceCeil(-low);
   return [low, niceCeil(high * 1.05)];
 }
@@ -671,6 +686,12 @@ export function axisTicks(low: number, high: number): { values: number[]; step: 
     values.push(Number(v.toPrecision(12)));
   }
   return { values, step };
+}
+
+// The room the y axis needs for its labels, in the chart's own units: the page draws them 10 high in
+// a font whose letters are all 0.6 as wide, with 6 between them and the chart
+export function axisRoom(labels: string[], least: number): number {
+  return Math.max(least, Math.ceil(Math.max(0, ...labels.map(l => l.length)) * 6.02) + 6 + 2);
 }
 
 // An axis label: as many decimals as the step has (2.5 → 1, 0.25 → 2, 20 → 0)

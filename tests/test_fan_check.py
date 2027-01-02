@@ -143,6 +143,36 @@ def test_a_fahrenheit_file_s_figures_are_not_trusted():
     assert p.curves["CPU"].kind == "other" and p.curves["CPU"].at(60) is None
 
 
+def test_a_flat_curve_is_a_speed_set_by_hand():
+    """A pump at 70% all the time: nothing to change in it, and a watch that knows it must turn."""
+    flat = curve("Pump", [], (0, 70), kind="flat")
+    mix = {"name": "Both", "kind": "mix", "sensors": [], "points": [], "of": ["Pump", "CPU"], "max": True}
+    p = fan_curves.parse(config(CPU_CURVE, flat, mix, fans=[fan("Pump", "Pump", offset=5.0), fan("Case", "Both")]))
+    pump, case = p.fans
+    assert (pump.curve, p.speed(pump, {}), p.least(pump)) == (None, 75, 75)
+    assert p.speed(case, {"cpu.temp_c": 40}) == 70 and p.speed(case, {"cpu.temp_c": 88}) == 100
+    assert p.best(p.curves["CPU"], 40) == 70  # it never runs slower, whatever that curve asks
+
+
+def test_sensors_newer_files_give_only_an_id():
+    def reads(ident):
+        return fan_curves.reading_of({"id": ident, "name": ""}, "/amdcpu/0/temperature/2")
+    assert reads("NVApiWrapper/0-AD103-A/sensor/0") == reads("/gpu-nvidia/0/temperature/0") == "gpu0.temp_c"
+    assert reads("NVApiWrapper/0-AD103-A/sensor/1") is None  # the hot spot or the memory: not known which
+    assert reads("/amdcpu/0/temperature/2") == "cpu.temp_c" and reads("/amdcpu/0/temperature/3") is None
+
+
+def test_a_window_in_fahrenheit_gets_its_own_figures():
+    shown = config(CPU_CURVE, GPU_CURVE) | {"shows_fahrenheit": True}
+    found = judge(heat(cpu={"heavy": 84, "hot": 84}, gpu={"heavy": 70}), fan_curves.parse(shown), HIGH)
+    said = [fan_curves.words(c) for c in found.changes]
+    assert "at 80°C (176°F)" in said[0]
+    plain = judge(heat(cpu={"heavy": 84, "hot": 84}, gpu={"heavy": 70}), profile(CPU_CURVE, GPU_CURVE), HIGH)
+    assert [s.replace(" (176°F)", "").replace(" (183.2°F)", "").replace(" (190.4°F)", "") for s in said] \
+        == [fan_curves.words(c) for c in plain.changes]
+    assert fan_curves.fingerprint(shown) == fan_curves.fingerprint(config(CPU_CURVE, GPU_CURVE))
+
+
 def test_the_same_curves_have_the_same_fingerprint():
     one = config(CPU_CURVE, GPU_CURVE)
     again = json.loads(json.dumps(one)) | {"saved_at": "2027-01-01T00:00:00+00:00"}
@@ -341,12 +371,13 @@ class Agent:
     def __init__(self):
         self.configs = {name: config(CPU_CURVE, GPU_CURVE) for name in TARGETS}
         self.last_closed, self.booted_at, self.status, self.asked = None, None, 200, []
-        self.cpu_sensor = None
+        self.cpu_sensor, self.own_fans = None, []
 
     def __call__(self, request):
         self.asked.append((request.method, request.url.path))
         return httpx.Response(self.status, json={"configs": self.configs, "last_closed": self.last_closed,
-                                                 "booted_at": self.booted_at, "cpu_sensor": self.cpu_sensor})
+                                                 "booted_at": self.booted_at, "cpu_sensor": self.cpu_sensor,
+                                                 "own_fans": self.own_fans})
 
 
 @pytest.fixture

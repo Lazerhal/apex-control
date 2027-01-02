@@ -114,9 +114,10 @@ async def last_seen(db: AsyncSession) -> dict[str, datetime]:
     return {source: moment for source, moment in rows}
 
 
-async def sensor_last_seen(db: AsyncSession, sensor: str) -> datetime | None:
-    return await db.scalar(select(func.max(MachineReading.taken_at))
-                           .where(MachineReading.sensor == sensor))
+async def sensor_last_seen(db: AsyncSession, sensor: str, value: float | None = None) -> datetime | None:
+    """When the sensor last sent a reading, or last sent this value."""
+    query = select(func.max(MachineReading.taken_at)).where(MachineReading.sensor == sensor)
+    return await db.scalar(query if value is None else query.where(MachineReading.value == value))
 
 
 async def collected_throughout(db: AsyncSession, since: datetime,

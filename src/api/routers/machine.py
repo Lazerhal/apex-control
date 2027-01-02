@@ -22,7 +22,7 @@ from src.api.schemas import (
 from src.config import get_settings
 from src.db.models import ApprovalRequest, MachineAlert
 from src.db.session import get_db
-from src.machine import alerts, fan_check, modes, morpheus, power, store, windows
+from src.machine import alerts, fan_check, fan_watch, modes, morpheus, power, store, windows
 from src.machine.sensors import SOURCES, unit_of
 
 router = APIRouter(prefix="/api/machine", tags=["machine"])
@@ -38,12 +38,13 @@ MAX_HOURS = store.HOURLY_DAYS * 24
 @router.get("/now", response_model=MachineNowResponse)
 async def machine_now(db: AsyncSession = Depends(get_db)):
     """The newest reading of each sensor from the last day, whether each source is sending, and
-    the open alerts."""
+    the open alerts. unused_fans: the fan plugs among them that never turned."""
     latest = await store.latest(db)
     seen = await store.last_seen(db)
     moment = store.now()
     open_alerts = await db.scalars(select(MachineAlert).where(MachineAlert.ended_at.is_(None))
                                    .order_by(MachineAlert.started_at.desc()))
+    unused = await fan_watch.unused_plugs(db, moment)
     return MachineNowResponse(
         sensors=[MachineReadingNow(sensor=r.sensor, value=r.value, unit=unit_of(r.sensor),
                                    source=r.source, taken_at=r.taken_at) for r in latest],
@@ -51,7 +52,8 @@ async def machine_now(db: AsyncSession = Depends(get_db)):
             source=source, last_seen=seen.get(source),
             connected=source in seen and moment - seen[source] <= CONNECTED_WITHIN)
             for source in SOURCES],
-        alerts=list(open_alerts))
+        alerts=list(open_alerts),
+        unused_fans=[r.sensor for r in latest if r.sensor in unused])
 
 
 @router.get("/history", response_model=MachineHistoryResponse)

@@ -310,7 +310,7 @@ def _cooler(part: Part, heat: Heat, profile: Profile | None, target: Target) -> 
         return why, [fan_curves.more_offset([f], step) for f in unseen[:MAX_CHANGES]]
     return why, [{"how": "none", "text":
                   f"No fan in this profile follows the {part.label}'s temperature. Give one a curve "
-                  f"that does, with {NEARLY_ENOUGH}% at {limit}°C"}]
+                  f"that does, with {NEARLY_ENOUGH}% at {fan_curves.degrees(limit, profile.shows_f)}"}]
 
 
 def _top(part: Part, profile: Profile) -> dict | None:
@@ -385,6 +385,8 @@ def judge(heat: dict[str, Heat], profile: Profile | None, target: Target) -> Ver
     for change in sorted((c | {"n": n} for changes in each for n, c in enumerate(changes)),
                          key=lambda c: (c["n"], bool(c.get("early")))):
         del change["n"]
+        if profile is not None and profile.shows_f:
+            change["shows_f"] = True
         at = (change["how"], change.get("curve"), change.get("at"), change.get("text"),
               tuple(change.get("fans", ())) if change["how"] == "offset" else ())
         if (other := merged.get(at)) is not None:  # two reasons for one point: the stronger one
@@ -624,6 +626,8 @@ def update(state: dict, answer: dict | None, minutes_of, now: datetime) -> dict:
     if answer is not None:
         if answer.get("cpu_sensor"):  # not known while LibreHardwareMonitor is closed: the last one holds
             state["cpu_sensor"] = answer["cpu_sensor"]
+        if answer.get("own_fans"):  # the same: the agent can't read its list of them for a while
+            state["own_fans"] = answer["own_fans"]
         for gone in set(state["profiles"]) - set(configs):
             _unsay(state, gone)
             del state["profiles"][gone]
@@ -653,7 +657,7 @@ def update(state: dict, answer: dict | None, minutes_of, now: datetime) -> dict:
                     _close(advice, "made" if done else "changed", now)
                 kept |= {"fingerprint": print_now, "since": since.isoformat(), "told_good": False,
                          "offered": False, "skipped": [], "said_made": [], "usual": {}}
-            kept["config"] = {k: config.get(k) for k in ("controls", "curves", "fahrenheit")}
+            kept["config"] = {k: config.get(k) for k in ("controls", "curves", "fahrenheit", "shows_fahrenheit")}
         if kept.get("config"):
             kept["config"]["cpu_sensor"] = state.get("cpu_sensor")
         config = kept.get("config")

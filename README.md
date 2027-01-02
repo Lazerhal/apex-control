@@ -2348,7 +2348,9 @@ the machine.
   `windows/morpheus_agent`); Windows' memory use comes from Windows itself, since
   LibreHardwareMonitor's RAM readings stay off. Each power plan's sleep and hibernate timers on
   wall power (the never-sleep guard, `power.plan.<plan>.sleep_ac_min` and `.hibernate_ac_min`,
-  0 meaning never) come from Windows' own power settings. The agent sends them to
+  0 meaning never) come from Windows' own power settings. Fans and pumps LibreHardwareMonitor can't
+  see, such as Corsair's iCUE ones, come from Fan Control's own live readings, under the names they
+  have there. The agent sends them to
   `POST /api/machine/readings`; the names it uses are in `src/machine/windows.py`. While it isn't
   running, the Machine page shows the Windows source as not connected.
 
@@ -2357,7 +2359,8 @@ average) for 180 days, written by the `machine-history` job at 5 past each hour,
 deletes what is past its time. Ended alerts are kept for 180 days.
 
 The page reads `GET /api/machine/now` (the newest reading of each sensor, whether each source is
-sending, the open alerts), `GET /api/machine/history?sensor=gpu0.temp_c&sensor=cpu.util_pct&hours=24`
+sending, the open alerts, and `unused_fans`: the fan plugs that never turned in all the hours kept, at
+least 24 of them, which the page leaves out and names in one line), `GET /api/machine/history?sensor=gpu0.temp_c&sensor=cpu.util_pct&hours=24`
 (at most about 360 points per sensor), `GET /api/machine/alerts` and `GET /api/machine/rules`.
 
 The dashboard's Machine page (`/dashboard/machine`) shows whether each source is sending, any open
@@ -2469,16 +2472,18 @@ starts, at any hour, and one when it is over.
 | A fan that doesn't speed up | asked for 25 points more than before, and no faster | 3 to 5 minutes |
 | Hotter than usual | 10°C over the week's usual for the same power draw in the same profile | 10 to 15 minutes |
 | A silent sensor | no CPU, GPU or fan reading, or nothing from Windows at all | 10 minutes |
+| No speeds from Fan Control | it runs, but no longer gives the speeds of its own fans and pumps: one message, not one for each | 10 minutes |
 | Fan Control closed | the agent doesn't see it running | 3 minutes |
 | Another profile than the mode's | as far as the above shows | 15 minutes |
 
 "Over" is said only once the watch has seen it: a fan that stands still in a PC that cooled down keeps
-its alert until it turns. "Hotter than usual" is how a stopped pump shows, or a fan whose speed LibreHardwareMonitor doesn't
-give (fans on a Corsair iCUE Link hub, most likely). It needs an hour of readings at that power draw
+its alert until it turns. The speeds of iCUE fans and pumps come from Fan Control, and each is watched by
+the curve that drives it. While Fan Control is closed or doesn't give them, they count as not seen,
+never as stopped; "hotter than usual" is then how a stopped pump or fan shows. It needs an hour of readings at that power draw
 first. An overheating alert doesn't wait for any of this.
 
 Both are on once `APEX_MORPHEUS_KEY` is set; `FAN_CHECK=false` turns both off. The agent must be at
-least version 1.4.0 (`windows/morpheus_agent/README.md`, Updating it).
+least version 1.5.0, the first that reads the files and the speeds of Fan Control 291 (`windows/morpheus_agent/README.md`, Updating it).
 
     .venv/bin/python -m src.machine.fan_check     # print what it sees now; saves and sends nothing
 

@@ -34,9 +34,12 @@ EXPECTED = {
     "gpu0.hotspot_c": "GPU hot spot temperature (nvidia-smi only has the core)",
     "gpu0.fan.rpm": "GPU fan speed, where WSL's nvidia-smi has none",
     "board.temp_c": "Motherboard temperature",
-    "fan.<name>.rpm": "Each fan LibreHardwareMonitor shows, named with fan_name()",
+    "fan.<name>.rpm": "Each fan LibreHardwareMonitor shows, named with fan_name(), and each fan or "
+                      "pump only Fan Control sees (Corsair's iCUE ones), by its name there",
     "fan_control.running": "1 while Fan Control runs on Windows, else 0 (sent once the agent's "
                            "settings list a Fan Control config)",
+    "fan_control.speeds": "1 when Fan Control gave the agent its live speeds this round, else 0 "
+                          "(not sent while it is closed)",
     "drive.<letter>.temp_c": "Each drive's temperature, e.g. drive.c.temp_c (the agent's "
                              "drive_letters; without one, the drive's name)",
     "ups.on_battery": "1 while the PC runs on the UPS's battery, else 0",

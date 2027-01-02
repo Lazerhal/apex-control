@@ -44,6 +44,66 @@ def saved(controls, curves=(), custom=(), **main):
 CPU_CURVE = graph("CPU", CPU_SENSOR, (70.5, 60), (40, 30), (80, 70))
 
 
+class NEWER:
+    """Ids in the form Fan Control 291 gives the fans of its Corsair plugin."""
+    HUB = r"CorsairLink/CorsairLink/\\?\hid#vid_0000&pid_0001&mi_00#a&example&0&0000#{example}"
+
+
+def newer(names, hub_name="Example Hub (0123456789ABCDEF)", **extra):
+    """A config as version 291 saves it. names: what each of the hub's fans is called on its control
+    card, by its number."""
+    water = {"Identifier": f"{NEWER.HUB}/TemperatureSensor/0"}
+    return {"__VERSION__": "291", "FanControl": {
+        "Controls": [{"NickName": name, "Identifier": f"{NEWER.HUB}/SpeedController/{n}", "IsHidden": False,
+                      "Enable": True, "SelectedFanCurve": {"Name": "Case" if n > 1 else "Water"}, "SelectedOffset": 0,
+                      "PairedFanSensor": {"Identifier": f"{NEWER.HUB}/SpeedSensor/{n}", "Mode": 0},
+                      "MinimumPercent": 0, "MaximumPercent": 100, "ManualControlValue": 50, "ManualControl": False,
+                      "Calibration": None} for n, name in names.items()],
+        "CustomSensors": [{"NickName": "Case sensor", "Identifier": "Mix/Case sensor", "IsHidden": False,
+                           "SelectedMixFunction": 1, "SelectedSensors": [
+                               {"Identifier": "NVApiWrapper/0-AD103-A/sensor/0"}]}],
+        "FanCurves": [
+            {"Name": "Water", "CommandMode": 0, "SelectedTempSource": water, "Points": ["30,30", "45,100"],
+             "MaximumTemperature": 120, "MinimumTemperature": 20, "MaximumCommand": 100},
+            {"Name": "Case", "CommandMode": 0, "SelectedTempSource": {"Identifier": "Mix/Case sensor"},
+             "Points": ["40,30", "80,100"]},
+            {"Name": "Always", "CommandMode": 0, "IsHidden": False, "Percent": 70}],
+        "FanSensors": [{"Identifier": f"{NEWER.HUB}/SpeedSensor/{n}", "IsHidden": False,
+                        "NickName": f"{hub_name} {n}: RX120"} for n in names], "TemperatureSensors": [], **extra},
+        "Sensors": {}, "MainWindow": {"Fahrenheit": True}}
+
+
+def test_a_file_of_version_291():
+    raw = newer({1: "Radiator", 2: "Back", 3: "Example Hub (0123456789ABCDEF) 3: RX120"})
+    raw["FanControl"]["Controls"][0]["SelectedFanCurve"] = {"Name": "Always"}
+    got = fan_control.parse(raw, {f"{NEWER.HUB}/SpeedSensor/2".lower(): "fan.back.rpm"})
+    # A device's serial number stays on the PC
+    assert [c["name"] for c in got["controls"]] == ["Radiator", "Back", "Example Hub 3: RX120"]
+    assert [c["rpm_sensor"] for c in got["controls"]] == [None, "fan.back.rpm", None]
+    assert {c["name"]: (c["kind"], c["points"]) for c in got["curves"]} == {
+        "Always": ("flat", [[0.0, 70.0]]), "Case": ("graph", [[40.0, 30.0], [80.0, 100.0]])}
+    assert {c["name"]: c["sensors"] for c in got["curves"]} == {
+        "Always": [], "Case": [{"id": "NVApiWrapper/0-AD103-A/sensor/0", "name": ""}]}
+    # Its window shows °F and the file holds °C
+    assert got["shows_fahrenheit"] is True and got["fahrenheit"] is False
+    with pytest.raises(fan_control.FanConfigError, match="no Controls"):
+        fan_control.parse({"FanControl": {"FanCurves": []}})
+
+
+def test_what_each_fan_is_called(tmp_path):
+    one, two, bad = (tmp_path / f"{n}.json" for n in ("one", "two", "bad"))
+    one.write_text(json.dumps(newer({1: "Radiator", 2: "Example Hub (0123456789ABCDEF) 2: RX120"})))
+    two.write_text(json.dumps(saved(
+        [fan("Rear", None, "CorsairLink/X/SpeedController/2", PairedFanSensor=None),
+         fan("Paired", None, "X/control/1", PairedFanSensor={"Identifier": "/lpc/a/0/fan/1"})],
+        FanSensors=[{"Identifier": "X/1", "Name": "Same", "NickName": "Same"}, {"Identifier": 5}, "odd"])))
+    bad.write_text("{nope")
+    names = fan_control.nicknames({"bad": str(bad), "one": str(one), "two": str(two)})
+    assert names == {f"{NEWER.HUB}/SpeedSensor/1".lower(): ["Example Hub 1: RX120", "Radiator"],
+                     f"{NEWER.HUB}/SpeedSensor/2".lower(): ["Example Hub 2: RX120"] * 2,
+                     "x/1": ["Same"], "corsairlink/x/speedsensor/2": ["Rear"], "/lpc/a/fan/1": ["Paired"]}
+
+
 def test_the_fans_and_their_curves_are_read():
     speed = {"Identifier": "/lpc/nct6799d/fan/1", "Name": "CPU Fan"}
     got = fan_control.parse(saved(

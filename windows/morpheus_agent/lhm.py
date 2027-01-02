@@ -49,6 +49,8 @@ DRIVE_TEMPS = ("temperature", "composite temperature", "temperature 1", "composi
 NVIDIA = ("gpu-nvidia", "nvidiagpu", "nvidia")
 
 _NUMBER = re.compile(r"^\s*(-?\d+(?:[.,]\d+)?)\s*(.*?)\s*$")
+# In brackets, with a digit in it: 8 or more of a hex number, or 12 or more of any kind. "(Waterpump)" isn't one
+_SERIAL = re.compile(r"\s*\((?=[A-Za-z]*\d)(?:[0-9A-Fa-f]{8,}|[0-9A-Za-z]{12,})\)")
 MAX_BYTES = 4 * 1024 * 1024
 
 
@@ -179,6 +181,12 @@ def _named_fans(all_sensors: list[dict], ignore: set[str]) -> list[tuple[str, di
             name = f"fan.{base}_{n}.rpm"
         out[name] = fan
     return list(out.items())
+
+
+def plain_name(name: str) -> str:
+    """A fan's name without its device's serial number, which Fan Control's Corsair plugin puts in it
+    ("Hub (0A1B2C3D4E5F) 1") and which has no place in APEX."""
+    return " ".join(_SERIAL.sub(" ", name).split())
 
 
 def plain_id(sensor_id: str) -> str:
