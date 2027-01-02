@@ -241,6 +241,7 @@ def test_a_round_sends_them_by_hunter_s_own_names(make):
     got = fans_of(agent)
     assert got["fan.top.rpm"] == 904 and got["fan.rear.rpm"] == 911 and got["fan_control.speeds"] == 1
     assert got["fan.cpu_fan.rpm"] == dict(lhm.readings(NEW_TREE))["fan.cpu_fan.rpm"]  # the board's own, as before
+    assert agent.fans()["own_fans"] == ["fan.example_hub_3_rx120.rpm", "fan.rear.rpm", "fan.top.rpm"]
     assert not [n for n in got if "0123" in n or "gpu" in n]
     # The curve check learns whose speed is whose
     assert [c["rpm_sensor"] for c in agent.fans()["configs"]["quiet"]["controls"]] == [
@@ -279,6 +280,22 @@ def test_a_fan_is_ignored_by_any_of_its_names_also_later(make):
     make().readings()
     assert "fan.top.rpm" not in fans_of(make(ignore_fans=["Top"]))
     assert "fan.top.rpm" not in fans_of(make(ignore_fans=[f"{NAME} 1: RX120"]))
+
+
+def test_the_speeds_are_given_also_when_none_is_sent(make):
+    names = [f"{NAME} {n}: RX120" for n in (1, 2, 3)]
+    got = fans_of(make(ignore_fans=names))
+    assert got["fan_control.speeds"] == 1 and "fan.top.rpm" not in got
+    none = b"".join(sensor(f"{HUB}/SpeedSensor/{n}", name) for n, name in enumerate(names, 1))  # the plugin lost them
+    assert fans_of(make(lambda: fan_speeds.sensors(none)))["fan_control.speeds"] == 0
+
+
+def test_without_their_names_it_is_one_thing(make, tmp_path):
+    agent = make()
+    (tmp_path / "logs" / "fans.json").write_text("{nope")
+    readings, problems = agent.readings()
+    assert dict(readings)["fan_control.speeds"] == 0 and "delete it" in problems[0]
+    assert agent.fans()["own_fans"] == []
 
 
 def test_a_problem_with_the_names_is_said(make, monkeypatch):

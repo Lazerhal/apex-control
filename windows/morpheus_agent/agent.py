@@ -17,7 +17,7 @@ from .server import make_server
 
 # 1 while Fan Control runs, else 0. Sent only once fan_control.configs lists a config
 FAN_CONTROL_SENSOR = "fan_control.running"
-# 1 when Fan Control gave its live speeds this round, else 0. Not sent while it is closed
+# 1 when Fan Control gave the speed of any fan only it sees this round, else 0. Not sent while it is closed
 SPEEDS_SENSOR = "fan_control.speeds"
 MAX_READINGS = 200  # APEX takes at most this many in one request
 logger = logging.getLogger("morpheus")
@@ -86,13 +86,18 @@ class Agent:
             found.append((FAN_CONTROL_SENSOR, float(exe in running)))
             if exe in running:
                 speeds: list[tuple[str, float]] = []
+                given = False
                 try:
-                    speeds = self._speeds({name for name, _ in found}, board_read)
+                    fans = fan_speeds.fans(self.read_speeds())
+                    # Also when none of them is sent, as with all of them in ignore_fans
+                    given = any(fan["rpm"] is not None for fan in fans.values())
+                    speeds = self._speeds(fans, {name for name, _ in found}, board_read)
                     if self._fan_names.problem:
                         problems.append(self._fan_names.problem)
                 except fan_speeds.SpeedsError as e:
+                    given = False  # also without their names: APEX says it once, not for each fan
                     problems.append(str(e))
-                found += [(SPEEDS_SENSOR, float(bool(speeds)))] + speeds
+                found += [(SPEEDS_SENSOR, float(given))] + speeds
         timers: list[tuple[str, float]] = []
         try:
             # The never-sleep guard: every power plan's sleep and hibernate timers, and how many
@@ -124,12 +129,11 @@ class Agent:
                             f"{MAX_READINGS} go in one round")
         return found[:room] + timers + ups, problems
 
-    def _speeds(self, taken: set[str], board_read: bool) -> list[tuple[str, float]]:
-        """The speeds of the fans and pumps only Fan Control sees. taken: this round's other readings.
+    def _speeds(self, fans: dict[str, dict], taken: set[str], board_read: bool) -> list[tuple[str, float]]:
+        """The readings of the fans and pumps only Fan Control sees (fan_speeds.fans). taken: this round's other readings.
         A fan seen for the first time waits for a round with the board's fans in it (board_read), so
         that it never gets one of their names. Raises fan_speeds.SpeedsError."""
         ignore = {f.lower() for f in self.cfg.ignore_fans}
-        fans = fan_speeds.fans(self.read_speeds())
         named = self._fan_names.all()
         nicknames = fan_control.nicknames(self.cfg.fan_configs) if ignore or fans.keys() - named.keys() else {}
         labels = {}
@@ -143,13 +147,14 @@ class Agent:
         return [(name, fans[ident]["rpm"]) for ident, name in names.items() if fans[ident]["rpm"] is not None]
 
     def fans(self) -> dict:
-        """What the listed Fan Control configs hold (GET /fans). Reads files only."""
+        """What the listed Fan Control configs hold (GET /fans). Reads files only. own_fans: APEX's
+        sensors of the fans only Fan Control sees."""
         try:
             names = self._fan_names.all()  # all it ever saw: which is which doesn't change meanwhile
         except fan_speeds.SpeedsError:
             names = {}
         return {**fan_control.read_all(self.cfg.fan_configs, {**names, **self._fan_ids}),
-                "cpu_sensor": self._cpu_sensor, "booted_at": power.booted_at()}
+                "cpu_sensor": self._cpu_sensor, "own_fans": sorted(names.values()), "booted_at": power.booted_at()}
 
     def _say(self, part: str, problems: list[str]) -> None:
         """A problem goes in the log once, not every round; its end is logged too. The readings

@@ -186,6 +186,13 @@ async def test_a_sensor_or_windows_going_silent(session, db, agent):
 TOP = "fan.top.rpm"  # one only Fan Control sees
 
 
+@pytest.fixture
+async def top(session, agent):
+    """The agent's list of such fans, as the last look at it kept it."""
+    agent.own_fans = [TOP]
+    await fan_check.look(session, NOW)
+
+
 async def sent_by_fan_control(db, first, last, speeds):
     """What the agent sends of Fan Control from first to last minutes ago: speeds 1 with the fan's, 0
     without, None while it is closed."""
@@ -197,7 +204,7 @@ async def sent_by_fan_control(db, first, last, speeds):
                          sensor, float(value), last, first)
 
 
-async def test_fan_control_s_speeds_going_silent_is_one_thing(session, db, agent):
+async def test_fan_control_s_speeds_going_silent_is_one_thing(session, db, agent, top):
     await turned(db, FAN, TOP)
     await ran(db, 60, 61, **{FAN: 900})
     await sent_by_fan_control(db, 60, 21, 1)
@@ -210,13 +217,9 @@ async def test_fan_control_s_speeds_going_silent_is_one_thing(session, db, agent
         assert sum(bool(rule.pattern().match(sensor)) for rule in alerts.RULES) == 1
 
 
-async def test_a_board_fan_that_goes_silent_with_them_is_still_said(session, db, agent):
+async def test_a_board_fan_that_goes_silent_with_them_is_still_said(session, db, agent, top):
     await turned(db, FAN, TOP)
-    agent.configs["normal"] = config(CPU_CURVE, fans=[fan("CPU fan", "CPU", "/lpc/nct6799d/0/control/1", rpm_sensor=FAN),
-                                                      fan("Top", "CPU", rpm_sensor=TOP)])
-    await switched(db, "normal", 100)
     await ran(db, 60, 61)
-    await fan_check.look(session, NOW)
     await sent_by_fan_control(db, 60, 21, 1)
     await sent_by_fan_control(db, 20, 0, 0)
     await db.execute("insert into machine_readings (taken_at, source, sensor, value) "
@@ -226,7 +229,7 @@ async def test_a_board_fan_that_goes_silent_with_them_is_still_said(session, db,
     assert got["watch.silent.fan.top.for_min"] == 0
 
 
-async def test_closed_fan_control_is_said_as_that_and_it_has_time_to_start(session, db, agent):
+async def test_closed_fan_control_is_said_as_that_and_it_has_time_to_start(session, db, agent, top):
     await turned(db, TOP)
     await ran(db, 60, 61)
     await sent_by_fan_control(db, 60, 31, 1)
@@ -241,7 +244,7 @@ async def test_closed_fan_control_is_said_as_that_and_it_has_time_to_start(sessi
     assert got["watch.fan_control.closed"] == got["watch.silent.fan_speeds.for_min"] == 0
 
 
-async def test_a_fan_whose_speed_comes_a_moment_later_isn_t_silent(session, db, agent):
+async def test_a_fan_whose_speed_comes_a_moment_later_isn_t_silent(session, db, agent, top):
     """Open again after half an hour closed: one fan gives its speed already, the other not yet."""
     await turned(db, TOP)
     await ran(db, 60, 61)
@@ -253,7 +256,7 @@ async def test_a_fan_whose_speed_comes_a_moment_later_isn_t_silent(session, db, 
     assert got["watch.silent.fan.top.for_min"] == got["watch.silent.fan_speeds.for_min"] == 0
 
 
-async def test_one_of_its_fans_going_silent_is_said_of_that_one(session, db, agent):
+async def test_one_of_its_fans_going_silent_is_said_of_that_one(session, db, agent, top):
     await turned(db, TOP)
     await ran(db, 60, 61)
     await sent_by_fan_control(db, 60, 0, 1)
@@ -281,6 +284,26 @@ async def test_plugs_with_nothing_on_them(client, db):
     # It turned for a while since, and stands still again: no empty plug
     await db.execute("insert into machine_readings (taken_at, source, sensor, value) "
                      "values (now() - interval '20 minutes', 'windows', 'fan.empty.rpm', 700)")
+    assert (await client.get("/api/machine/now")).json()["unused_fans"] == []
+
+
+async def test_a_fan_only_fan_control_sees_is_no_empty_plug(client, db, top):
+    """One with nothing on it has no speed there, so one that reads 0 all day is a fan that rests, or is broken."""
+    for sensor in (TOP, "fan.empty.rpm"):
+        await db.execute("insert into machine_readings_hourly (sensor, hour, source, min_value, max_value, avg_value, samples) "
+                         "select $1, date_trunc('hour', now()) - make_interval(hours => h), 'windows', 0, 0, 0, 60 "
+                         "from generate_series(1, 30) h", sensor)
+        await db.execute("insert into machine_readings (source, sensor, value) values ('windows', $1, 0)", sensor)
+    assert (await client.get("/api/machine/now")).json()["unused_fans"] == ["fan.empty.rpm"]
+
+
+async def test_the_hours_not_summed_up_yet_count_too(client, db):
+    """The hourly job is five hours behind, and the fan turned three and a half hours ago."""
+    await db.execute("insert into machine_readings_hourly (sensor, hour, source, min_value, max_value, avg_value, samples) "
+                     "select 'fan.side.rpm', date_trunc('hour', now()) - make_interval(hours => h), 'windows', 0, 0, 0, 60 "
+                     "from generate_series(5, 40) h")
+    await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
+                     "(now() - interval '210 minutes', 'windows', 'fan.side.rpm', 800), (now(), 'windows', 'fan.side.rpm', 0)")
     assert (await client.get("/api/machine/now")).json()["unused_fans"] == []
 
 

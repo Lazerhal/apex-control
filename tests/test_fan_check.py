@@ -371,12 +371,13 @@ class Agent:
     def __init__(self):
         self.configs = {name: config(CPU_CURVE, GPU_CURVE) for name in TARGETS}
         self.last_closed, self.booted_at, self.status, self.asked = None, None, 200, []
-        self.cpu_sensor = None
+        self.cpu_sensor, self.own_fans = None, []
 
     def __call__(self, request):
         self.asked.append((request.method, request.url.path))
         return httpx.Response(self.status, json={"configs": self.configs, "last_closed": self.last_closed,
-                                                 "booted_at": self.booted_at, "cpu_sensor": self.cpu_sensor})
+                                                 "booted_at": self.booted_at, "cpu_sensor": self.cpu_sensor,
+                                                 "own_fans": self.own_fans})
 
 
 @pytest.fixture

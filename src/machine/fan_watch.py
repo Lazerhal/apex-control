@@ -167,33 +167,41 @@ async def turning_fans(db: AsyncSession, now: datetime) -> set[str]:
     return _turning[1]
 
 
-_unused: tuple[datetime, set[str]] | None = None
+def _own(state: dict) -> set[str]:
+    """The fans only Fan Control sees, as the agent last listed them."""
+    return set(state.get("own_fans") or [])
+
+
+_unused: tuple[datetime, set[str], datetime] | None = None
 
 
 async def unused_plugs(db: AsyncSession, now: datetime) -> set[str]:
     """The fan plugs with nothing on them: no turning in all the hours that are kept (store.HOURLY_DAYS),
-    at least UNUSED_AFTER of them, nor since. So a fan that stops is never taken for one. The hours are
-    looked up once an hour."""
+    at least UNUSED_AFTER of them, nor since. So a fan that stops is never taken for one, and neither is one only Fan Control sees: an
+    empty port there has no speed at all, so one at 0 has a fan on it. The hours are looked up once an hour."""
     global _unused
     if _unused is None or not timedelta(0) <= now - _unused[0] < timedelta(hours=1):
         hourly = MachineReadingHourly
-        found = await db.scalars(select(hourly.sensor).where(hourly.sensor.like("fan.%.rpm")).group_by(hourly.sensor)
+        fans = hourly.sensor.like("fan.%.rpm")
+        newest = await db.scalar(select(func.max(hourly.hour)).where(fans))
+        found = await db.scalars(select(hourly.sensor).where(fans).group_by(hourly.sensor)
                                  .having(func.max(hourly.max_value) <= STOPPED, func.count() >= UNUSED_AFTER))
-        _unused = (now, set(found))
-    # The newest hours aren't summed up yet, or came after that look
-    raw = MachineReading
+        _unused = (now, set(found) - _own(await fan_check.load_state(db)), newest or now)
+    if not _unused[1]:
+        return set()
+    raw = MachineReading  # what came after the newest hour that is summed up
     return _unused[1] - set(await db.scalars(select(raw.sensor).where(
-        raw.sensor.in_(_unused[1]), raw.taken_at >= now - timedelta(hours=3), raw.value > STOPPED).distinct()))
+        raw.sensor.in_(_unused[1]), raw.taken_at >= _unused[2], raw.value > STOPPED).distinct()))
 
 
 async def silent(db: AsyncSession, fans: set[str], now: datetime, runs: bool | None,
-                 board: frozenset[str] = frozenset()) -> dict[str, float | None]:
+                 own: set[str]) -> dict[str, float | None]:
     """Minutes since each thing last sent a reading, 0 while it sends: only once APEX itself has
     been reading all that time (not just after the PC woke up). With the whole Windows side silent,
     only that is said: of its sensors nothing can be told then (None), as of one never seen or
     last seen before the readings that are kept. The same when Fan Control (runs: whether it does) no
-    longer gives its speeds: that is one thing, not one for each fan that came from it. board: fans
-    LibreHardwareMonitor reads, so never one of those."""
+    longer gives its speeds: that is one thing, not one for each fan that came from it. own: the
+    fans only Fan Control sees."""
     async def quiet(at: datetime | None) -> float | None:
         if at is None:
             return None
@@ -212,9 +220,10 @@ async def silent(db: AsyncSession, fans: set[str], now: datetime, runs: bool | N
         for fan in fans:
             at = await store.sensor_last_seen(db, fan)
             # It went silent when Fan Control's speeds did, so it is one of those
-            among = fan not in board and at and given and now - given > timedelta(minutes=FRESH) and abs(at - given) <= timedelta(minutes=FRESH)
+            among = fan in own and at and given and now - given > timedelta(minutes=FRESH) \
+                and abs(at - given) <= timedelta(minutes=FRESH)
             found[f"fan.{part_of(fan)}"] = None if windows != 0 or among else \
-                await quiet(max(at, closed) if at and closed and runs and fan not in board else at)
+                await quiet(max(at, closed) if at and closed and runs and fan in own else at)
         if given:
             found["fan_speeds"] = await quiet(max(given, closed or given)) if windows == 0 and runs else None
     return found
@@ -246,9 +255,6 @@ async def watch(db: AsyncSession, now: datetime | None = None) -> list[Reading]:
     curves_since = fan_check.curves_since(kept) if profile else None
     other = next((at for at, value in running if (value != 0) != runs), None) if runs is not None else None
     fans_since = max(since, *(int(at.timestamp() // 60) for at in (curves_since, other) if at), 0)
-    # Fan Control calls what the board drives by LibreHardwareMonitor's own ids (/lpc/...)
-    board = frozenset(c["rpm_sensor"] for c in ((kept or {}).get("config") or {}).get("controls") or []
-                      if c.get("rpm_sensor") and str(c.get("id") or "").startswith("/"))
     values: dict[str, float | None] = {}
     for sensor in sorted(fans):
         if newest - max((m for m in minutes if sensor in minutes[m]), default=0) > FRESH:
@@ -269,7 +275,7 @@ async def watch(db: AsyncSession, now: datetime | None = None) -> list[Reading]:
                   and temp in minutes[m] and power in minutes[m]] if on else []
         if kept and kept.get("usual"):
             values[f"watch.warm.{part}.at_c"] = warmer(part, steady, kept["usual"])
-    for name, minutes_silent in (await silent(db, fans, now, runs, board)).items():
+    for name, minutes_silent in (await silent(db, fans, now, runs, _own(state))).items():
         values[f"watch.silent.{name}.for_min"] = minutes_silent
     if runs is not None:
         values["watch.fan_control.closed"] = float(not runs)

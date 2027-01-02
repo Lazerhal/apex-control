@@ -626,6 +626,8 @@ def update(state: dict, answer: dict | None, minutes_of, now: datetime) -> dict:
     if answer is not None:
         if answer.get("cpu_sensor"):  # not known while LibreHardwareMonitor is closed: the last one holds
             state["cpu_sensor"] = answer["cpu_sensor"]
+        if answer.get("own_fans"):  # the same: the agent can't read its list of them for a while
+            state["own_fans"] = answer["own_fans"]
         for gone in set(state["profiles"]) - set(configs):
             _unsay(state, gone)
             del state["profiles"][gone]
