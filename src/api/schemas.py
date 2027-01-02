@@ -846,6 +846,8 @@ class ApprovalDecision(RequestModel):
     model_config = ConfigDict(extra="forbid")
 
     note: Optional[str] = Field(default=None, max_length=2_000)
+    # Of a Ventures draft, to approve it: the version whose words were on the screen
+    draft_version: Optional[int] = Field(default=None, ge=1)
 
 
 class ApprovalConfirm(RequestModel):

@@ -310,6 +310,9 @@ class Settings(BaseSettings):
     # Oracle's daily look across everything APEX stores (src/daily_findings.py), at 6:30 every
     # morning: a few ranked findings with their evidence. false: none
     daily_findings: bool = True
+    # Ventures' promotion suggestions (src/ventures/promotion.py): the local model drafts how a live
+    # project could be promoted, one a week each at most, for Hunter's OK. Nothing is sent. false: none
+    ventures_promotion: bool = True
     # Sentinel's findings ingestor (src/findings_ingest): every hour, Sentry errors and Plausible
     # traffic into findings, read only. false: none. Each source is off until its settings are set
     findings_ingest: bool = True

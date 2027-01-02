@@ -139,6 +139,11 @@ async def kill_scores() -> None:
     await run_job()
 
 
+async def ventures_promotion() -> str | None:
+    from src.ventures.promotion import run_job
+    return await run_job()
+
+
 async def semantic_index() -> str | None:
     from src.semantic.index import run_job
     return await run_job()
@@ -465,6 +470,15 @@ JOBS = (
         # Early, so that it is there for the day. Only APEX's own tables are read
         trigger=lambda tz: CronTrigger(hour=6, minute=20, timezone=tz),
         run=kill_scores, timeout_seconds=300, module="oracle", quiet=True),
+    JobSpec(
+        id="ventures-promotion", name="Promotion suggestions",
+        description="Has the local model draft how a live project could be promoted, one draft a week "
+                    "for each at most. A draft waits for Hunter's OK (outreach, L2) and nothing is sent. "
+                    "Waits for another day while APEX is paused or the GPU is held; off when "
+                    "VENTURES_PROMOTION is false.",
+        trigger=lambda tz: CronTrigger(hour=9, minute=0, timezone=tz),
+        # Two answers a project at most, each 185 s (src/llm.py) after its turn on the GPU
+        run=ventures_promotion, timeout_seconds=60 * 60, grace_seconds=6 * 3600, quiet=True),
     JobSpec(
         id="semantic-index", name="Semantic search index",
         description="Indexes new and changed findings, notes, tasks and other items for semantic "
