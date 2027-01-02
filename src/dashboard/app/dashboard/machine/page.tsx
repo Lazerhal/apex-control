@@ -350,6 +350,7 @@ function FanCurvesSection({ loadedAt }: { loadedAt: number }) {
       const fans: FanOverview = await apiFetch(`/api/machine/fans/${encodeURIComponent(advice.profile)}`, { method: 'POST', body: JSON.stringify({ done, advice_id: advice.id }) });
       latestLoad.current++;  // a load still on its way is older than this answer
       setState(fans);
+      setError(null);
       setNote(done ? `Noted. ${advice.label} is checked again from now on.` : `Skipped. It isn\u2019t suggested again for ${advice.label} until its curves change.`);
     } catch (e) {
       setNote(e instanceof ApiError && e.detail ? e.detail : 'That could not be noted.');
