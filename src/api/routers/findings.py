@@ -130,9 +130,10 @@ async def findings_check(db: AsyncSession = Depends(get_db)):
         kind = await db.scalar(trouble.order_by(Event.created_at.desc()).limit(1))
         if kind:
             previous = PREVIOUS_TROUBLE[kind]
+        elif job.last_error:
+            previous = job.last_error if job.last_error in ("missed", "interrupted") else "failed"
         elif job.last_run:
-            previous = (job.last_error if job.last_error in ("missed", "interrupted") else
-                        "failed" if job.last_error else "ok")
+            previous = "ok"
     next_run = None
     if isinstance(next_at, (int, float)):
         try:
