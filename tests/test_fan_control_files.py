@@ -90,6 +90,14 @@ def test_sensors_that_name_each_other_are_followed_once():
     assert CPU_SENSOR["Identifier"] in {s["id"] for s in found} and len(found) <= fan_control.MAX_ITEMS
 
 
+def test_a_sensor_first_met_too_deep_is_found_by_a_shorter_way():
+    deep = [{"Identifier": f"Mix/{i}", "SelectedSensors": [{"Identifier": f"Mix/{i + 1}"}]} for i in range(5)]
+    deep[0]["SelectedSensors"].append({"Identifier": "Mix/5"})
+    deep.append({"Identifier": "Mix/5", "SelectedSensors": [CPU_SENSOR]})
+    found = fan_control._sensors(deep[0], {c["Identifier"]: c for c in deep})
+    assert CPU_SENSOR["Identifier"] in {s["id"] for s in found}
+
+
 def test_long_names_that_start_the_same_stay_two():
     one, two = ("x" * 60 + end for end in (" CPU", " GPU"))
     got = fan_control.parse(saved([fan("A", graph(one, CPU_SENSOR, (40, 30))), fan("B", graph(two, GPU_SENSOR, (40, 60)))]))

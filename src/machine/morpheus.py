@@ -511,14 +511,14 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
 
     async def fans_say(step: dict, known: bool, **more) -> None:
         """What became of the fan step, and when, for the fan curve check: a request's outcome alone
-        can't say how far it got. Done and not written down: the next round does it all again, as
-        when the agent is busy (it answers a step it already did from its own record)."""
+        can't say how far it got. Done or left out, and not written down: the next round does it all
+        again, as when the agent is busy (it answers a step it already did from its own record)."""
         if step["action"] != "fan_config":
             return
         saved = await emit(FAN_STEP, "morpheus", module="sentinel", target=name, payload={
             "request": str(request_id), "profile": step["value"], "done": known, **more})
-        if saved is None and known:
-            raise AgentError("the fan step was done, and that couldn't be saved")
+        if saved is None and (known or more):
+            raise AgentError("what became of the fan step couldn't be saved")
     try:
         # A mode's steps in order. Each sets a state, so when the agent is busy halfway the
         # next round does them all again (the agent answers a step it already did from its own

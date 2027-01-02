@@ -234,11 +234,17 @@ async def test_a_failed_mode_says_what_became_of_its_fans(client, agent, db, ste
         [{"request": request, "profile": "quiet_build", "done": True}] if fans else [])
 
 
-async def test_a_fan_step_taken_out_of_the_settings_is_said_to_be_skipped(client, agent, db):
+async def test_a_fan_step_taken_out_of_the_settings_is_said_to_be_skipped(client, agent, db, monkeypatch):
     agent.choices |= {"fan_config": ["quiet_build"]}
     key = (await client.post("/api/machine/mode", json={"mode": "quiet_build"})).json()["key"]
     await approve(client, key)
     agent.choices |= {"fan_config": []}
+
+    async def lost(*args, **kw):
+        return None
+    with monkeypatch.context() as down:  # not written down: an "ok" alone would read as done
+        down.setattr(morpheus, "emit", lost)
+        assert (await carry_out())["waiting"] == 1
     assert (await carry_out())["ok"] == 1
     said = json.loads(await db.fetchval("select payload from events where kind = $1", morpheus.FAN_STEP))
     assert said["skipped"] is True and said["done"] is False

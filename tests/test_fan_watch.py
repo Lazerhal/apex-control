@@ -55,7 +55,7 @@ def test_old_minutes_don_t_stand_in_for_new_ones():
     before = [(1000, 75)] * 3 + [(1000, 55)] * 5
     assert fan_watch.slow(fan_watch.GPU_FAN, card(*[(1900, None)] * 3, *before), None, None) is None
     assert fan_watch.slow(fan_watch.GPU_FAN, card(*[(1900, 75)] * 3, *before), None, None) == 0
-    assert fan_watch.slow(fan_watch.GPU_FAN, card((1000, None), *before), None, None) == 75  # only the newest lacks it
+    assert fan_watch.slow(fan_watch.GPU_FAN, card(*[(1900, None)] * 2, *before), None, None) is None
 
 
 def test_a_fan_its_curve_lets_rest_has_not_stopped():

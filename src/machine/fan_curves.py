@@ -303,9 +303,9 @@ def kept(change: dict, profile: Profile) -> bool:
         return False
     if change["how"] in ("load_speed", "max_speed"):
         return curve.points[-1][1] >= change["to"] - 1 \
-            and ("load" not in change or curve.points[-1][0] <= change["load"][1] + 1)
+            and ("load" not in change or curve.points[-1][0] <= change["load"][1])
     if change["how"] == "load_temp":
-        return curve.points[-1][0] <= change["to"] + 1
+        return curve.points[-1][0] <= change["to"]
     if "at" not in change or (speed := curve.at(change["at"])) is None:
         return False
     return speed <= change["to"] + 2 if change.get("lower") else speed >= change["to"] - 2

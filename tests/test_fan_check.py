@@ -118,6 +118,7 @@ def test_a_raise_moves_the_temperatures_it_needs(kind, points, at, to, said):
     assert fan_curves.words(change) == f'Curve "X" (X fan): {said}'
     if change["how"] in ("load_speed", "max_speed"):  # the speed alone isn't the change
         assert not fan_curves.kept(change, profile(curve("X", CPU_ID, points[0], (84, 60), kind=kind)))
+        assert not fan_curves.kept(change, profile(curve("X", CPU_ID, points[0], (81, 60), kind=kind)))
         assert fan_curves.kept(change, profile(curve("X", CPU_ID, points[0], (80, 60), kind=kind)))
 
 

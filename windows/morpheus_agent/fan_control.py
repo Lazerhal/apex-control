@@ -64,18 +64,19 @@ def _items(value) -> list[dict]:
     return [x for x in value if isinstance(x, dict)][:MAX_ITEMS] if isinstance(value, list) else []
 
 
-def _sensors(sensor, custom: dict[str, dict], depth: int = 0, seen: set[str] | None = None) -> list[dict]:
+def _sensors(sensor, custom: dict[str, dict], depth: int = 0,
+             seen: dict[str, int] | None = None) -> list[dict]:
     """The real sensors behind a curve's temperature source: a mix or an average over time is
-    followed to what it is made of, each only once. One that shifts its source or reads a file is not
+    followed to what it is made of, each once (again only by a shorter way). One that shifts its source or reads a file is not
     followed: its figure isn't the sensor's."""
-    seen = set() if seen is None else seen
+    seen = {} if seen is None else seen
     if not isinstance(sensor, dict) or depth > 5:
         return []
     ident = sensor.get("Identifier") if isinstance(sensor.get("Identifier"), str) else ""
     if ident.startswith(("Time/", "Mix/")):
-        if ident in seen:
+        if seen.get(ident, depth + 1) <= depth:
             return []
-        seen.add(ident)
+        seen[ident] = depth
         whole = custom.get(ident, {}) | sensor
         inner = [whole["SelectedTempSource"]] if isinstance(whole.get("SelectedTempSource"), dict) \
             else _items(whole.get("SelectedSensors"))

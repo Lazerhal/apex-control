@@ -115,7 +115,7 @@ def slow(sensor: str, minutes: list[dict[str, float]], fan: Fan | None, profile:
     def seen(some: list[dict[str, float]]) -> list[tuple[float, float, dict[str, float]]]:
         return [(a, m[sensor], m) for m in some if sensor in m and (a := asked(m)) is not None]
     # Now is the newest minutes, whether or not they have the temperature: older ones are no stand-in
-    now, before = seen(minutes[:3 + FRESH])[:3], [s for s in seen(minutes[3:]) if s[1] >= TURNS]
+    now, before = seen(minutes[:3]), [s for s in seen(minutes[3:]) if s[1] >= TURNS]
     if len(now) < 3 or not before:
         return None
     least = min(before, key=lambda s: s[0])
