@@ -915,9 +915,10 @@ opens the other half or anything else in APEX, and no other key or sign-in opens
 
        cd ~/repos/apex-control
        for half in read:READ propose:PROPOSE; do
+         key=$(.venv/bin/python -c "import dotenv; print(dotenv.dotenv_values('.env')['APEX_CONNECTOR_${half##*:}_KEY'])")
          claude mcp add --transport http --scope user "apex-${half%%:*}" \
            http://127.0.0.1:8001/api/connector/mcp \
-           --header "Authorization: Bearer $(sed -n "s/^APEX_CONNECTOR_${half##*:}_KEY=//p" .env | tail -1 | tr -d "\"' \r")"
+           --header "Authorization: Bearer $key"
        done
        claude mcp list        # apex-read and apex-propose: Connected
 
