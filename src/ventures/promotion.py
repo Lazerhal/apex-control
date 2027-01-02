@@ -104,6 +104,8 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["subject
 LINK_MARK = "[link]"
 # An address without https:// too: tales.co.uk, tales.com/daily, me@tales.com, @tales
 ADDRESS = re.compile(r"[^\s@]*@[^\s@]+|(?<![\w.-])(?:[\w-]+\.)+[^\W\d_][\w-]+(?:[/:?#]\S*)?")
+# Only looks like one: Node.js, ASP.NET
+NO_ADDRESS = re.compile(r"\w\.(?:js|NET)$")
 # What a stranger would take as a promise or a fact about others. Only as the material has it
 CLAIMS = re.compile(
     r"\b(?:best|leading|top[- ]rated|number one|award\w*|trusted|loved|proven|guarantee\w*|revolutionary"
@@ -243,9 +245,10 @@ class Words(BaseModel):
     text: str
 
 
-def addresses_in(said: str, known: Known) -> str | None:
-    """The web and email addresses in the words that aren't in the material, as ": a, b", or None."""
-    found = [a for one in ADDRESS.findall(said) if not known.has(a := one.rstrip(".,;:!?)\"'”’"))]
+def addresses_in(said: str, fine: Known) -> str | None:
+    """The web and email addresses in the words, as ": a, b", or None. fine: where a web address may be from."""
+    found = [a for one in ADDRESS.findall(said) if "@" in (a := one.rstrip(".,;:!?)\"'”’"))
+             or not (fine.has(a) or NO_ADDRESS.search(a))]
     return f": {', '.join(found[:3])}" if found else "" if LINK.search(said) else None
 
 
@@ -282,7 +285,9 @@ def problems_in(words: Words, material: Material) -> list[str]:
     if len(words.subject) > 100:
         wrong.append("the subject is too long: at most 100 characters")
     said = f"{words.subject}\n{text.replace(LINK_MARK, ' ')}"
-    if (addresses := addresses_in(said, known)) is not None:
+    # Others in the material don't belong in the draft either. Its own may be its name
+    own = Known.of(f"{material.project.name} {_address(material.project) or ''}")
+    if (addresses := addresses_in(said, own)) is not None:
         wrong.append("write no address yourself" + addresses)
     if SECRETS.search(said):
         wrong.append("something in it looks like a key or password")

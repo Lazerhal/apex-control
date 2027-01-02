@@ -1,0 +1,7 @@
+[Unit]
+Description=APEX heartbeat to Uptime Kuma
+
+[Service]
+Type=oneshot
+User=lazerhal
+ExecStart=/home/lazerhal/apex-heartbeat.sh

@@ -302,7 +302,7 @@ export default function VenturesPage() {
       {problem && <div role="alert" style={alert}>{problem}</div>}
       {failed && <div role="alert" style={alert}>Could not refresh: this is from the last load.</div>}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(300px, 100%), 1fr))', gap: '12px', marginBottom: '28px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(240px, 100%), 1fr))', gap: '12px', marginBottom: '28px' }}>
         {data.roles.map(r => (
           <RoleCard key={r.id} role={r} drafts={data.drafts} active={r.id === role} onPick={() => setRole(r.id === role ? null : r.id)} />
         ))}

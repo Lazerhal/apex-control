@@ -116,10 +116,16 @@ async def create_approval(data: ApprovalCreate, request: Request, db: AsyncSessi
                           user: dict = Depends(get_current_user_or_bot)):
     # An idea's spec request is filed only by /build (POST /api/ideas/{id}/build), which lets
     # only Hunter's own request through at once; the idea-specs job acts on every approved one
+    # A repo's is filed by /build too (POST /api/ideas/{id}/repo): the job makes what its text says
+    # And its project's first build (POST /api/idea-gates/{id}/start), for the same reason
+    from src.first_build import KIND as FIRST_BUILD
     from src.idea_build import KIND as IDEA_SPEC
-    if data.type == IDEA_SPEC or data.type.startswith(IDEA_SPEC + "."):
-        raise HTTPException(status_code=422, detail=f"{IDEA_SPEC} is filed with /build "
-                                                    "(POST /api/ideas/{id}/build)")
+    from src.scaffold import KIND as IDEA_REPO
+    for kind, path in ((IDEA_SPEC, "ideas/{id}/build"), (IDEA_REPO, "ideas/{id}/repo"),
+                       (FIRST_BUILD, "idea-gates/{id}/start")):
+        if data.type == kind or data.type.startswith(kind + "."):
+            raise HTTPException(status_code=422, detail=f"{kind} is filed with /build "
+                                                        f"(POST /api/{path})")
     # A Ventures draft is filed only by its role (src/ventures/drafts.py), so that the words Austin
     # shows Hunter are always the ones he approves
     if data.type.startswith("outreach.") and "draft" in data.proposed_action:

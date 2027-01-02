@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import approval_rules, approvals, idea_build, idea_spec
+from src import approval_rules, approvals, idea_aside, idea_build, idea_spec
 from src.api.idea_spec_schemas import (IdeaSpec, SpecApprove, SpecChange, SpecRedraft,
                                        SpecRedraftFiled, SpecRequest, SpecVersion, SpecVersionText)
 from src.api.routers.approvals import owner
@@ -45,13 +45,18 @@ def _fields(version: idea_spec.Version) -> dict:
 def _now(idea: Idea) -> idea_spec.Version | None:
     """The newest version. A text on an idea that has no spec by its status is none yet, as every
     step here has it."""
-    return idea_spec.current(idea) if idea.status in idea_build.NO_NEW_SPEC else None
+    has_one = idea.status in idea_build.NO_NEW_SPEC or (
+        idea.status == idea_aside.BACKLOG and idea_aside.before(idea) in idea_spec.WITH_SPEC)
+    return idea_spec.current(idea) if has_one else None
 
 
 async def _view(db: AsyncSession, idea: Idea) -> IdeaSpec:
-    closed = idea.status in idea_build.NO_NEW_SPEC - idea_spec.WITH_SPEC
     now = _now(idea)
-    given = idea_spec.approval(idea)
+    # One in the backlog without a spec can still get one: asking for it takes the idea out of there
+    closed = idea.status in idea_build.NO_NEW_SPEC - idea_spec.WITH_SPEC or (
+        idea.status == idea_aside.BACKLOG and now is not None)
+    # One that is only there to read still says that he approved it
+    given = idea_spec.stands(idea) if closed else idea_spec.approval(idea)
     req = None if closed else await idea_build.open_request(db, idea.id)
     if req and idea_build.gone(idea, req.proposed_action or {}):
         req = None  # left over: no draft would come of it

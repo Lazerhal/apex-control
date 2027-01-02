@@ -1,0 +1,18 @@
+[Unit]
+Description=APEX Forge - Claude Code Telegram channel (tmux)
+Wants=network-online.target
+After=network-online.target apex-api.service
+
+[Service]
+Type=forking
+ExecStartPre=/bin/sleep 30
+User=lazerhal
+WorkingDirectory=/home/lazerhal/repos
+Environment=PATH=/home/lazerhal/.nvm/versions/node/v20.20.2/bin:/usr/local/bin:/usr/bin:/bin
+Environment=MCP_TIMEOUT=60000
+ExecStart=/usr/bin/tmux -L apex-forge new-session -d -s apex-forge "claude --channels plugin:telegram@claude-plugins-official --permission-mode acceptEdits --model sonnet"
+ExecStop=/usr/bin/tmux -L apex-forge kill-session -t apex-forge
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,5 @@
 {
- "made_up_at": "2027-01-01T22:40:38.382510Z",
+ "made_up_at": "2027-01-02T09:36:57.059261Z",
  "answers": {
   "/auth/me": {
    "username": "tester",
@@ -31,8 +31,8 @@
   },
   "/api/projects": [
    {
-    "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-    "apex_id": "APEX-CONT-202701-27B5",
+    "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+    "apex_id": "APEX-CONT-202701-27F6",
     "key": "EXB",
     "name": "Example Blog",
     "type": "content-engine",
@@ -47,12 +47,12 @@
     "monthly_revenue_usd": 0.0,
     "cost_efficiency_flag": "healthy",
     "completeness_score": 0,
-    "created_at": "2027-01-01T22:40:37.429048Z",
-    "updated_at": "2027-01-01T22:40:37.429048Z"
+    "created_at": "2027-01-02T09:36:56.582776Z",
+    "updated_at": "2027-01-02T09:36:56.582776Z"
    },
    {
-    "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-    "apex_id": "APEX-SAAS-202701-1DA0",
+    "id": "cee43c40-0094-4317-a525-8085a408b576",
+    "apex_id": "APEX-SAAS-202701-08F0",
     "key": "EXS",
     "name": "Example Shop",
     "type": "saas",
@@ -67,13 +67,13 @@
     "monthly_revenue_usd": 310.0,
     "cost_efficiency_flag": "healthy",
     "completeness_score": 0,
-    "created_at": "2027-01-01T22:40:37.405829Z",
-    "updated_at": "2027-01-01T22:40:37.405829Z"
+    "created_at": "2027-01-02T09:36:56.573284Z",
+    "updated_at": "2027-01-02T09:36:56.573284Z"
    }
   ],
   "/api/projects/{id}": {
-   "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-   "apex_id": "APEX-SAAS-202701-1DA0",
+   "id": "cee43c40-0094-4317-a525-8085a408b576",
+   "apex_id": "APEX-SAAS-202701-08F0",
    "key": "EXS",
    "name": "Example Shop",
    "type": "saas",
@@ -88,34 +88,34 @@
    "monthly_revenue_usd": 310.0,
    "cost_efficiency_flag": "healthy",
    "completeness_score": 0,
-   "created_at": "2027-01-01T22:40:37.405829Z",
-   "updated_at": "2027-01-01T22:40:37.405829Z"
+   "created_at": "2027-01-02T09:36:56.573284Z",
+   "updated_at": "2027-01-02T09:36:56.573284Z"
   },
   "/api/projects/{id}/notes": [
    {
-    "id": "6d63d63f-477e-4463-a287-2851ac6ec2d3",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "id": "9b607694-faf7-472c-85b9-75ca831d884c",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "content": "The made-up deploy is slow",
     "source": "dashboard",
     "tags": [
      "friction",
      "friction:annoyance"
     ],
-    "created_at": "2027-01-01T22:40:37.566869Z"
+    "created_at": "2027-01-02T09:36:56.649021Z"
    },
    {
-    "id": "6b0f1c70-a31b-43e6-86e3-ce9cfabd3b65",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "id": "455e2d18-30ea-4936-9695-ba68c9eedcea",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "content": "The supplier answers on Mondays.",
     "source": "dashboard",
     "tags": [],
-    "created_at": "2027-01-01T22:40:37.478884Z"
+    "created_at": "2027-01-02T09:36:56.607141Z"
    }
   ],
   "/api/projects/{id}/tasks": [
    {
-    "id": "3610eaf9-31be-4008-ae85-71edbc7ba952",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "id": "565fc2e7-1d8d-4b0f-ad19-508c60a97cb4",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "apex_task_id": "T-002",
     "title": "Write the shipping page",
     "description": null,
@@ -124,11 +124,11 @@
     "estimated_effort": null,
     "assigned_to": null,
     "status": "open",
-    "created_at": "2027-01-01T22:40:37.455866Z"
+    "created_at": "2027-01-02T09:36:56.595657Z"
    },
    {
-    "id": "371f9a95-2f42-4bf9-902f-1f7ed05406a5",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "id": "09a7e1a5-e34e-4fb3-87de-040612d85b87",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "apex_task_id": "T-001",
     "title": "Fix the checkout button",
     "description": null,
@@ -137,14 +137,14 @@
     "estimated_effort": null,
     "assigned_to": null,
     "status": "open",
-    "created_at": "2027-01-01T22:40:37.442002Z"
+    "created_at": "2027-01-02T09:36:56.589075Z"
    }
   ],
   "/api/projects/{id}/changes": [],
   "/api/tasks": [
    {
-    "id": "371f9a95-2f42-4bf9-902f-1f7ed05406a5",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "id": "09a7e1a5-e34e-4fb3-87de-040612d85b87",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "apex_task_id": "T-001",
     "title": "Fix the checkout button",
     "description": null,
@@ -153,21 +153,21 @@
     "estimated_effort": null,
     "assigned_to": null,
     "status": "open",
-    "created_at": "2027-01-01T22:40:37.442002Z",
+    "created_at": "2027-01-02T09:36:56.589075Z",
     "parent_task_id": null,
     "blocked_by": null,
     "completed_at": null,
-    "updated_at": "2027-01-01T22:40:37.442002Z",
+    "updated_at": "2027-01-02T09:36:56.589075Z",
     "project": {
-     "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-     "apex_id": "APEX-SAAS-202701-1DA0",
+     "id": "cee43c40-0094-4317-a525-8085a408b576",
+     "apex_id": "APEX-SAAS-202701-08F0",
      "key": "EXS",
      "name": "Example Shop"
     }
    },
    {
-    "id": "3610eaf9-31be-4008-ae85-71edbc7ba952",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "id": "565fc2e7-1d8d-4b0f-ad19-508c60a97cb4",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "apex_task_id": "T-002",
     "title": "Write the shipping page",
     "description": null,
@@ -176,21 +176,21 @@
     "estimated_effort": null,
     "assigned_to": null,
     "status": "open",
-    "created_at": "2027-01-01T22:40:37.455866Z",
+    "created_at": "2027-01-02T09:36:56.595657Z",
     "parent_task_id": null,
     "blocked_by": null,
     "completed_at": null,
-    "updated_at": "2027-01-01T22:40:37.455866Z",
+    "updated_at": "2027-01-02T09:36:56.595657Z",
     "project": {
-     "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-     "apex_id": "APEX-SAAS-202701-1DA0",
+     "id": "cee43c40-0094-4317-a525-8085a408b576",
+     "apex_id": "APEX-SAAS-202701-08F0",
      "key": "EXS",
      "name": "Example Shop"
     }
    },
    {
-    "id": "beb8687e-2318-4c4e-93e4-fa7db3b89157",
-    "project_id": "e5a6ae32-4557-43dc-a17d-09028d866051",
+    "id": "2ebf61f0-748e-4865-9132-085ae7a02f3c",
+    "project_id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
     "apex_task_id": "T-001",
     "title": "Pick the first ten topics",
     "description": null,
@@ -199,14 +199,14 @@
     "estimated_effort": null,
     "assigned_to": null,
     "status": "open",
-    "created_at": "2027-01-01T22:40:37.467248Z",
+    "created_at": "2027-01-02T09:36:56.601883Z",
     "parent_task_id": null,
     "blocked_by": null,
     "completed_at": null,
-    "updated_at": "2027-01-01T22:40:37.467248Z",
+    "updated_at": "2027-01-02T09:36:56.601883Z",
     "project": {
-     "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-     "apex_id": "APEX-CONT-202701-27B5",
+     "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+     "apex_id": "APEX-CONT-202701-27F6",
      "key": "EXB",
      "name": "Example Blog"
     }
@@ -214,26 +214,194 @@
   ],
   "/api/ideas": [
    {
-    "id": "2525ba1d-6748-4a2f-b37b-c7bfd5e45e8c",
+    "id": "3fb3016b-0c26-4491-b9bc-e62be2568cd2",
     "title": "A made-up idea",
     "raw_description": "Something small that sells.",
     "score_total": null,
     "recommendation": null,
     "status": "spec_ready",
     "source": "dashboard",
-    "created_at": "2027-01-01T22:40:37.490568Z",
+    "created_at": "2027-01-02T09:36:56.612679Z",
     "intake": null
    }
   ],
+  "/api/ideas/{id}/score": {
+   "idea_ref": "3fb301",
+   "state": "none",
+   "total": null,
+   "recommendation": null,
+   "low": null,
+   "high": null,
+   "explanation": null,
+   "next_step": null,
+   "factors": [
+    {
+     "id": "time_to_mvp",
+     "name": "Time to MVP",
+     "weight": 10,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "a usable first version within days",
+     "worst": "a year or more before anyone can use it",
+     "ask": "What is the smallest version somebody could use, and how long would that take?"
+    },
+    {
+     "id": "complexity",
+     "name": "Complexity",
+     "weight": 10,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "simple, with parts that are well understood",
+     "worst": "many hard or unknown parts, or hardware",
+     "ask": "Which parts are hard or new: hardware, live data, payments, other companies' services?"
+    },
+    {
+     "id": "personal_fit",
+     "name": "Personal fit",
+     "weight": 10,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "Hunter knows the subject and wants to work on it",
+     "worst": "nothing to do with him",
+     "ask": "Do you know this subject, and would you use it yourself?"
+    },
+    {
+     "id": "code_reuse",
+     "name": "Code reuse potential",
+     "weight": 5,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "mostly built from what other projects already have",
+     "worst": "nothing existing helps",
+     "ask": "Which of your projects already has a part of this?"
+    },
+    {
+     "id": "cost_to_validate",
+     "name": "Cost to validate",
+     "weight": 10,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "a free test within days shows whether it works",
+     "worst": "only a costly build would show it",
+     "ask": "What is the cheapest way to find out whether anyone wants it?"
+    },
+    {
+     "id": "monetization",
+     "name": "Monetization likelihood",
+     "weight": 15,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "people clearly pay for this today",
+     "worst": "no way to earn from it",
+     "ask": "Who would pay for it, and for what?"
+    },
+    {
+     "id": "distribution",
+     "name": "Distribution potential",
+     "weight": 15,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "a known, cheap way to reach many of the right people",
+     "worst": "no idea how anyone would find it",
+     "ask": "How would the first hundred people hear of it?"
+    },
+    {
+     "id": "maintenance",
+     "name": "Maintenance burden",
+     "weight": 10,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "runs by itself for months",
+     "worst": "daily work, moderation or support",
+     "ask": "What would need doing every week once it is live?"
+    },
+    {
+     "id": "strategic_fit",
+     "name": "Strategic fit",
+     "weight": 10,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "makes the other projects stronger",
+     "worst": "stands apart from all of them",
+     "ask": "Which of your projects would it help, or be helped by?"
+    },
+    {
+     "id": "life_improvement",
+     "name": "Personal life improvement",
+     "weight": 5,
+     "value": null,
+     "points": 0.0,
+     "by": null,
+     "reason": "Not looked at yet",
+     "quote": null,
+     "suggested": null,
+     "suggested_reason": null,
+     "best": "makes Hunter's own days clearly better",
+     "worst": "costs him time and gives nothing back",
+     "ask": "What would it change in your own days?"
+    }
+   ],
+   "waiting": true,
+   "asked": false,
+   "questions_open": false,
+   "decided": false,
+   "problem": null,
+   "scored_at": null
+  },
   "/api/ideas/{id}/spec": {
-   "idea_ref": "2525ba",
+   "idea_ref": "3fb301",
    "idea_status": "spec_ready",
    "state": "ready",
    "closed": false,
    "now": {
     "number": 2,
     "by": "model",
-    "at": "2027-01-01T22:40:37+00:00",
+    "at": "2027-01-02T09:36:56+00:00",
     "comment": null,
     "text": "## Problem\nA better made-up answer.\n\n## Who it is for\nA better made-up answer.\n\n## Core features for a first version\nA better made-up answer.\n\n## Out of scope for now\nA better made-up answer.\n\n## Technical approach\nA better made-up answer.\n\n## Open questions\nA better made-up answer.\n\n## First three steps\nA better made-up answer."
    },
@@ -243,7 +411,7 @@
     {
      "number": 1,
      "by": "model",
-     "at": "2027-01-01T22:40:37+00:00",
+     "at": "2027-01-02T09:36:56+00:00",
      "comment": null
     }
    ],
@@ -252,15 +420,42 @@
   "/api/ideas/{id}/spec/versions/{id}": {
    "number": 1,
    "by": "model",
-   "at": "2027-01-01T22:40:37+00:00",
+   "at": "2027-01-02T09:36:56+00:00",
    "comment": null,
    "text": "## Problem\nA first, made-up answer.\n\n## Who it is for\nA first, made-up answer.\n\n## Core features for a first version\nA first, made-up answer.\n\n## Out of scope for now\nA first, made-up answer.\n\n## Technical approach\nA first, made-up answer.\n\n## Open questions\nA first, made-up answer.\n\n## First three steps\nA first, made-up answer."
   },
+  "/api/ideas/{id}/repo": {
+   "idea_ref": "3fb301",
+   "state": "no_spec",
+   "project": null,
+   "request": null,
+   "failed": null
+  },
+  "/api/idea-gates": [
+   {
+    "idea_id": "3fb3016b-0c26-4491-b9bc-e62be2568cd2",
+    "ref": "3fb301",
+    "title": "A made-up idea",
+    "status": "spec_ready",
+    "score_total": null,
+    "recommendation": null,
+    "stage": "spec",
+    "waits_for": "you",
+    "now": "Version 2 of its spec waits for you to read it.",
+    "next": "/build 3fb301 shows it, to approve or change",
+    "request": null,
+    "url": null,
+    "can": [
+     "backlog",
+     "drop"
+    ]
+   }
+  ],
   "/api/events": [
    {
-    "id": "6913bb64-833a-49d8-9571-c997b8f59efd",
+    "id": "fff2ce35-ee1e-4004-9213-08531fda5f46",
     "seq": 42,
-    "created_at": "2027-01-01T22:40:37.826428Z",
+    "created_at": "2027-01-02T09:36:56.768438Z",
     "kind": "findings.daily",
     "source": "oracle",
     "module": "oracle",
@@ -271,11 +466,11 @@
     "latency_ms": null,
     "cost_usd": null,
     "payload": {
-     "day": "2027-01-01",
+     "day": "2027-01-02",
      "held": 0,
      "note": "the local model gave no answer: no model is asked for made-up answers",
      "open": [
-      "5c1f07bb-8c48-4a89-b496-95953134fa15"
+      "bee65550-b537-4d08-bcba-e08540b927c0"
      ],
      "read": [
       {
@@ -305,10 +500,10 @@
        "title": "A made-up error on the checkout page",
        "points": 70,
        "project": {
-        "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+        "id": "cee43c40-0094-4317-a525-8085a408b576",
         "key": "EXS",
         "name": "Example Shop",
-        "apex_id": "APEX-SAAS-202701-1DA0"
+        "apex_id": "APEX-SAAS-202701-08F0"
        },
        "evidence": [
         {
@@ -318,7 +513,7 @@
         }
        ],
        "severity": "high",
-       "finding_id": "5c1f07bb-8c48-4a89-b496-95953134fa15"
+       "finding_id": "bee65550-b537-4d08-bcba-e08540b927c0"
       }
      ],
      "skipped": [
@@ -360,14 +555,14 @@
     }
    },
    {
-    "id": "c6a6a76e-7455-4382-9f0a-2115f650c8e8",
+    "id": "d550ebf8-1bb2-471a-a25d-9668febaac91",
     "seq": 41,
-    "created_at": "2027-01-01T22:40:37.747853Z",
+    "created_at": "2027-01-02T09:36:56.732244Z",
     "kind": "approval.approved",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": "made-up",
     "status": "ok",
     "latency_ms": null,
@@ -377,18 +572,18 @@
      "key": "A-8",
      "type": "outreach.newsletter",
      "level": "L2",
-     "approval_id": "5ec71e3f-810b-44ee-8722-a9d9a141e83d"
+     "approval_id": "708b7754-bfb0-4722-92fe-76cd7209b621"
     }
    },
    {
-    "id": "51a12195-ce33-45ea-bff1-4a2248bd45d2",
+    "id": "e5cce0fd-82b5-42f0-884d-4531ab1be71d",
     "seq": 40,
-    "created_at": "2027-01-01T22:40:37.740164Z",
+    "created_at": "2027-01-02T09:36:56.729308Z",
     "kind": "approval.requested",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": "Ventures CMO",
     "status": "ok",
     "latency_ms": null,
@@ -398,18 +593,18 @@
      "key": "A-8",
      "type": "outreach.newsletter",
      "level": "L2",
-     "approval_id": "5ec71e3f-810b-44ee-8722-a9d9a141e83d"
+     "approval_id": "708b7754-bfb0-4722-92fe-76cd7209b621"
     }
    },
    {
-    "id": "3a957642-77f2-4146-9a61-294f69472edc",
+    "id": "89c61641-203f-4b5f-a90d-623f29cddaa8",
     "seq": 39,
-    "created_at": "2027-01-01T22:40:37.726941Z",
+    "created_at": "2027-01-02T09:36:56.723620Z",
     "kind": "approval.requested",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": "Ventures CMO",
     "status": "ok",
     "latency_ms": null,
@@ -419,18 +614,18 @@
      "key": "A-7",
      "type": "outreach.email",
      "level": "L2",
-     "approval_id": "abc078ad-d3ca-4e03-bfb0-d65e07ecaad2"
+     "approval_id": "a2e8f8f0-e612-47b2-b3af-2307860ca3dd"
     }
    },
    {
-    "id": "41df1a92-f919-4932-9724-94c61cc29dea",
+    "id": "f607c595-b8c4-4e6b-95eb-dd31ec483263",
     "seq": 38,
-    "created_at": "2027-01-01T22:40:37.712198Z",
+    "created_at": "2027-01-02T09:36:56.716955Z",
     "kind": "approval.requested",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": "Ventures CMO",
     "status": "ok",
     "latency_ms": null,
@@ -440,18 +635,18 @@
      "key": "A-6",
      "type": "outreach.post",
      "level": "L2",
-     "approval_id": "c9981921-5c2f-4e56-867f-51296f712a38"
+     "approval_id": "53aeaa8c-feb4-4ed6-b4fd-b41f01a04bf3"
     }
    },
    {
-    "id": "53565773-7fab-4929-b7b4-94c08ff32c55",
+    "id": "4bbc8129-242d-4111-9498-221fe693b168",
     "seq": 37,
-    "created_at": "2027-01-01T22:40:37.693010Z",
+    "created_at": "2027-01-02T09:36:56.709576Z",
     "kind": "finding.created",
     "source": "findings-ingest",
     "module": "sentinel",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
@@ -460,18 +655,18 @@
      "type": "bug-fix",
      "source": "sentry",
      "severity": "high",
-     "finding_id": "5c1f07bb-8c48-4a89-b496-95953134fa15"
+     "finding_id": "bee65550-b537-4d08-bcba-e08540b927c0"
     }
    },
    {
-    "id": "df7ebb6e-8dd4-472b-a6dd-723a0766f668",
+    "id": "578c248c-1a90-4ded-8c4b-080be02639b3",
     "seq": 36,
-    "created_at": "2027-01-01T22:40:37.676899Z",
+    "created_at": "2027-01-02T09:36:56.699132Z",
     "kind": "prompt.archived",
     "source": "api",
     "module": "scribe",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
@@ -479,13 +674,13 @@
     "payload": {
      "kind": "writing",
      "source": "manual",
-     "prompt_id": "b0d872be-9274-45e2-b5ce-12cd4354e130"
+     "prompt_id": "cc9f6173-ca2d-46e1-961c-3d5ecc4f8e3e"
     }
    },
    {
-    "id": "0ac7c32f-f3bf-4155-991e-58dad1617615",
+    "id": "7f768a9a-4eec-42c9-8c7d-2a7d0810801f",
     "seq": 35,
-    "created_at": "2027-01-01T22:40:37.659423Z",
+    "created_at": "2027-01-02T09:36:56.690508Z",
     "kind": "reuse.asset.created",
     "source": "api",
     "module": "oracle",
@@ -497,30 +692,30 @@
     "cost_usd": null,
     "payload": {
      "type": "component",
-     "asset_id": "5e034422-37e8-46a3-8151-517d97ed0059"
+     "asset_id": "46587ce7-6e38-46fb-b25e-05636cb04ae1"
     }
    },
    {
-    "id": "e77205ad-f9e0-4e7b-b770-449883c36113",
+    "id": "e997c440-1336-4a71-918d-23c51c09220c",
     "seq": 34,
-    "created_at": "2027-01-01T22:40:37.646444Z",
+    "created_at": "2027-01-02T09:36:56.684024Z",
     "kind": "ledger.purchase.booked",
     "source": "api",
     "module": "ledger",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
     "cost_usd": null,
     "payload": {
-     "purchase_id": "ef31c801-716b-4c7d-9ec8-74a90a527513"
+     "purchase_id": "9858beb2-2d6d-4ccc-a7fb-8b11aaeed70b"
     }
    },
    {
-    "id": "a48281c1-7d1a-4667-afae-819a6c69a054",
+    "id": "4cade82f-80b3-4e7f-8bc7-f49b33784315",
     "seq": 33,
-    "created_at": "2027-01-01T22:40:37.586781Z",
+    "created_at": "2027-01-02T09:36:56.658173Z",
     "kind": "ledger.vendor.created",
     "source": "api",
     "module": "ledger",
@@ -534,18 +729,18 @@
      "projects": [
       "EXS"
      ],
-     "vendor_id": "f0f28e79-bcd7-4ff3-b855-da229ce251d0"
+     "vendor_id": "916fd457-6d26-47c4-bc81-4640775d06ab"
     }
    },
    {
-    "id": "3a49d25c-d3d0-4399-8200-314c7c0dacb4",
+    "id": "ad6d35be-1b7e-41cf-a7ca-5c2b3e2a73d9",
     "seq": 32,
-    "created_at": "2027-01-01T22:40:37.571251Z",
+    "created_at": "2027-01-02T09:36:56.651011Z",
     "kind": "friction.reported",
     "source": "api",
     "module": "oracle",
-    "target": "d75283fa874b",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "target": "a02a84c3267c",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
@@ -553,36 +748,36 @@
     "payload": {
      "kind": "annoyance",
      "times": 1,
-     "note_id": "6d63d63f-477e-4463-a287-2851ac6ec2d3"
+     "note_id": "9b607694-faf7-472c-85b9-75ca831d884c"
     }
    },
    {
-    "id": "bc9be46c-940e-492e-bda0-6b01aed22dc1",
+    "id": "737a50be-4ea1-4bff-9cf7-f0d251071ad4",
     "seq": 31,
-    "created_at": "2027-01-01T22:40:37.550085Z",
+    "created_at": "2027-01-02T09:36:56.641541Z",
     "kind": "decision.created",
     "source": "api",
     "module": "scribe",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
     "cost_usd": null,
     "payload": {
      "ref": "D-001",
-     "decision_id": "42582d6d-e3eb-4767-97f4-a339157e95bc"
+     "decision_id": "9da1a990-a51b-4846-bff6-642ec7018bfe"
     }
    },
    {
-    "id": "f0c0f571-072d-4cea-965d-c626e0494539",
+    "id": "5c76d67f-cacc-436b-a010-1eee2eb83676",
     "seq": 30,
-    "created_at": "2027-01-01T22:40:37.536540Z",
+    "created_at": "2027-01-02T09:36:56.635677Z",
     "kind": "approval.requested",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "e5a6ae32-4557-43dc-a17d-09028d866051",
+    "project_id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
     "actor": "made-up",
     "status": "ok",
     "latency_ms": null,
@@ -592,18 +787,18 @@
      "key": "A-5",
      "type": "newsletter.send",
      "level": "L2",
-     "approval_id": "a8899f00-b496-42d7-b1e8-310c236bb0f4"
+     "approval_id": "a2a4c35f-87f2-40e6-9a1a-df942145ec1d"
     }
    },
    {
-    "id": "f779fb61-762d-46ad-a092-d8c7c7db5497",
+    "id": "a9b4a0cb-0df5-4ab2-999a-bd8630c7173d",
     "seq": 29,
-    "created_at": "2027-01-01T22:40:37.512828Z",
+    "created_at": "2027-01-02T09:36:56.622592Z",
     "kind": "change_request.created",
     "source": "api",
     "module": "forge",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": "tester",
     "status": "ok",
     "latency_ms": null,
@@ -612,13 +807,13 @@
      "to": "queued",
      "key": "EXS-1",
      "model": "claude",
-     "change_request_id": "b55dd0f8-5e4a-410c-8315-a6d2dcee1d0e"
+     "change_request_id": "179cb380-952d-4ea4-b0f0-2b6633cde613"
     }
    },
    {
-    "id": "c2953103-4546-4340-9b88-5574c2b11a6a",
+    "id": "e2ba9e2e-5a8b-4b3d-9310-2ae4b8cc063d",
     "seq": 28,
-    "created_at": "2027-01-01T22:40:37.496996Z",
+    "created_at": "2027-01-02T09:36:56.615209Z",
     "kind": "idea.created",
     "source": "api",
     "module": "core",
@@ -630,128 +825,128 @@
     "cost_usd": null,
     "payload": {
      "title": "A made-up idea",
-     "idea_id": "2525ba1d-6748-4a2f-b37b-c7bfd5e45e8c",
+     "idea_id": "3fb3016b-0c26-4491-b9bc-e62be2568cd2",
      "idea_source": "dashboard"
     }
    },
    {
-    "id": "e3d3f3d7-8b70-4648-8820-c74442400508",
+    "id": "47ebb378-04a4-4625-bd43-3daeb3678852",
     "seq": 27,
-    "created_at": "2027-01-01T22:40:37.485663Z",
+    "created_at": "2027-01-02T09:36:56.610298Z",
     "kind": "note.created",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
     "cost_usd": null,
     "payload": {
-     "note_id": "6b0f1c70-a31b-43e6-86e3-ce9cfabd3b65",
+     "note_id": "455e2d18-30ea-4936-9695-ba68c9eedcea",
      "note_source": "dashboard"
     }
    },
    {
-    "id": "4dd5a9e1-c549-4dcb-9b46-3e789dc9c916",
+    "id": "e69d2802-2077-4f69-b96f-cd663e7f684b",
     "seq": 26,
-    "created_at": "2027-01-01T22:40:37.473856Z",
+    "created_at": "2027-01-02T09:36:56.604738Z",
     "kind": "task.created",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "e5a6ae32-4557-43dc-a17d-09028d866051",
+    "project_id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
     "cost_usd": null,
     "payload": {
      "title": "Pick the first ten topics",
-     "task_id": "beb8687e-2318-4c4e-93e4-fa7db3b89157",
+     "task_id": "2ebf61f0-748e-4865-9132-085ae7a02f3c",
      "apex_task_id": "T-001"
     }
    },
    {
-    "id": "886223ae-1603-419a-a387-fe06783f69c6",
+    "id": "910d38df-979a-414f-9925-df0e67ac9d22",
     "seq": 25,
-    "created_at": "2027-01-01T22:40:37.461956Z",
+    "created_at": "2027-01-02T09:36:56.598949Z",
     "kind": "task.created",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
     "cost_usd": null,
     "payload": {
      "title": "Write the shipping page",
-     "task_id": "3610eaf9-31be-4008-ae85-71edbc7ba952",
+     "task_id": "565fc2e7-1d8d-4b0f-ad19-508c60a97cb4",
      "apex_task_id": "T-002"
     }
    },
    {
-    "id": "09d49a54-1e0e-45a2-ba8a-06c205f235b0",
+    "id": "a025cdaa-3fac-4e14-ac2b-610b412fe8b3",
     "seq": 24,
-    "created_at": "2027-01-01T22:40:37.450844Z",
+    "created_at": "2027-01-02T09:36:56.593107Z",
     "kind": "task.created",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
     "cost_usd": null,
     "payload": {
      "title": "Fix the checkout button",
-     "task_id": "371f9a95-2f42-4bf9-902f-1f7ed05406a5",
+     "task_id": "09a7e1a5-e34e-4fb3-87de-040612d85b87",
      "apex_task_id": "T-001"
     }
    },
    {
-    "id": "f3cb544d-6ead-4833-97ce-74436f5150c5",
+    "id": "34edf929-63af-4d75-ba16-a99be7b50f3d",
     "seq": 23,
-    "created_at": "2027-01-01T22:40:37.436695Z",
+    "created_at": "2027-01-02T09:36:56.586264Z",
     "kind": "project.created",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "e5a6ae32-4557-43dc-a17d-09028d866051",
+    "project_id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
     "cost_usd": null,
     "payload": {
      "name": "Example Blog",
-     "apex_id": "APEX-CONT-202701-27B5"
+     "apex_id": "APEX-CONT-202701-27F6"
     }
    },
    {
-    "id": "388fe63e-f27e-41a6-b771-3501beade28c",
+    "id": "ecd1f35b-75ca-4827-a283-b0dbd3b863b7",
     "seq": 22,
-    "created_at": "2027-01-01T22:40:37.421303Z",
+    "created_at": "2027-01-02T09:36:56.579348Z",
     "kind": "project.created",
     "source": "api",
     "module": "core",
     "target": null,
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "actor": null,
     "status": "ok",
     "latency_ms": null,
     "cost_usd": null,
     "payload": {
      "name": "Example Shop",
-     "apex_id": "APEX-SAAS-202701-1DA0"
+     "apex_id": "APEX-SAAS-202701-08F0"
     }
    }
   ],
   "/api/approvals": [
    {
-    "id": "a8899f00-b496-42d7-b1e8-310c236bb0f4",
+    "id": "a2a4c35f-87f2-40e6-9a1a-df942145ec1d",
     "number": 5,
     "key": "A-5",
-    "project_id": "e5a6ae32-4557-43dc-a17d-09028d866051",
+    "project_id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
     "project_key": "EXB",
     "type": "newsletter.send",
     "level": "L2",
@@ -769,15 +964,15 @@
     "responded_at": null,
     "response_note": null,
     "confirm_expires_at": null,
-    "created_at": "2027-01-01T22:40:37.519750Z",
-    "updated_at": "2027-01-01T22:40:37.519750Z",
+    "created_at": "2027-01-02T09:36:56.625338Z",
+    "updated_at": "2027-01-02T09:36:56.625338Z",
     "apex_may_act": false
    },
    {
-    "id": "c9981921-5c2f-4e56-867f-51296f712a38",
+    "id": "53aeaa8c-feb4-4ed6-b4fd-b41f01a04bf3",
     "number": 6,
     "key": "A-6",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "project_key": "EXS",
     "type": "outreach.post",
     "level": "L2",
@@ -791,6 +986,7 @@
       "text": "I made a small shop for made-up things. Have a look: https://shop.example.com",
       "where": "A made-up place",
       "handed": null,
+      "notice": null,
       "details": {},
       "sources": [
        {
@@ -801,6 +997,7 @@
       ],
       "subject": null,
       "version": 1,
+      "try_after": null,
       "filed_text": null,
       "filed_subject": null
      }
@@ -816,15 +1013,15 @@
     "responded_at": null,
     "response_note": null,
     "confirm_expires_at": null,
-    "created_at": "2027-01-01T22:40:37.696786Z",
-    "updated_at": "2027-01-01T22:40:37.696786Z",
+    "created_at": "2027-01-02T09:36:56.710992Z",
+    "updated_at": "2027-01-02T09:36:56.710992Z",
     "apex_may_act": false
    },
    {
-    "id": "abc078ad-d3ca-4e03-bfb0-d65e07ecaad2",
+    "id": "a2e8f8f0-e612-47b2-b3af-2307860ca3dd",
     "number": 7,
     "key": "A-7",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "project_key": "EXS",
     "type": "outreach.email",
     "level": "L2",
@@ -838,6 +1035,7 @@
       "text": "Hi,\n\nI run Example Shop. Would you take a look?",
       "where": "A made-up place",
       "handed": null,
+      "notice": null,
       "details": {},
       "sources": [
        {
@@ -848,6 +1046,7 @@
       ],
       "subject": "A made-up shop your readers may like",
       "version": 1,
+      "try_after": null,
       "filed_text": null,
       "filed_subject": null
      }
@@ -863,15 +1062,15 @@
     "responded_at": null,
     "response_note": null,
     "confirm_expires_at": null,
-    "created_at": "2027-01-01T22:40:37.709544Z",
-    "updated_at": "2027-01-01T22:40:37.709544Z",
+    "created_at": "2027-01-02T09:36:56.716037Z",
+    "updated_at": "2027-01-02T09:36:56.716037Z",
     "apex_may_act": false
    },
    {
-    "id": "5ec71e3f-810b-44ee-8722-a9d9a141e83d",
+    "id": "708b7754-bfb0-4722-92fe-76cd7209b621",
     "number": 8,
     "key": "A-8",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "project_key": "EXS",
     "type": "outreach.newsletter",
     "level": "L2",
@@ -887,9 +1086,9 @@
       "handed": {
        "url": "https://lists.example.com/admin/campaigns/1",
        "words": "In Listmonk, as a draft campaign",
-       "problem": null,
-       "given_up": false
+       "problem": null
       },
+      "notice": null,
       "details": {},
       "sources": [
        {
@@ -900,6 +1099,7 @@
       ],
       "subject": "Two new made-up things",
       "version": 1,
+      "try_after": null,
       "filed_text": null,
       "filed_subject": null
      }
@@ -912,11 +1112,11 @@
     "expires_at": null,
     "telegram_message_id": null,
     "decided_by": "made-up",
-    "responded_at": "2027-01-01T22:40:37.741503Z",
+    "responded_at": "2027-01-02T09:36:56.729979Z",
     "response_note": null,
     "confirm_expires_at": null,
-    "created_at": "2027-01-01T22:40:37.724213Z",
-    "updated_at": "2027-01-01T22:40:37.745377Z",
+    "created_at": "2027-01-02T09:36:56.722506Z",
+    "updated_at": "2027-01-02T09:36:56.731361Z",
     "apex_may_act": true
    }
   ],
@@ -1034,7 +1234,7 @@
     "level": "L3",
     "level_name": "Confirm, then execute",
     "table_level": "L3",
-    "fixed": false,
+    "fixed": true,
     "clean_runs": 0,
     "promote_after": 20,
     "changed_by": null,
@@ -1255,9 +1455,9 @@
   },
   "/api/change-requests": [
    {
-    "id": "b55dd0f8-5e4a-410c-8315-a6d2dcee1d0e",
+    "id": "179cb380-952d-4ea4-b0f0-2b6633cde613",
     "key": "EXS-1",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
     "project_key": "EXS",
     "requested_by": "tester",
     "text": "Make the checkout button larger",
@@ -1269,15 +1469,15 @@
     "pr_number": null,
     "turns_used": 0,
     "error": null,
-    "created_at": "2027-01-01T22:40:37.501940Z",
-    "updated_at": "2027-01-01T22:40:37.501940Z",
+    "created_at": "2027-01-02T09:36:56.617843Z",
+    "updated_at": "2027-01-02T09:36:56.617843Z",
     "finished_at": null,
     "hidden_at": null
    }
   ],
   "/api/costs": {
    "days": 30,
-   "since": "2026-12-02T22:40:37.953411Z",
+   "since": "2026-12-03T09:36:56.838817Z",
    "totals": {
     "projects_monthly_usd": 42.5,
     "items_monthly_usd": 0.0,
@@ -1308,8 +1508,8 @@
    "projects": [
     {
      "project": {
-      "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-      "apex_id": "APEX-CONT-202701-27B5",
+      "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+      "apex_id": "APEX-CONT-202701-27F6",
       "key": "EXB",
       "name": "Example Blog",
       "deleted": false
@@ -1335,8 +1535,8 @@
     },
     {
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop",
       "deleted": false
@@ -1368,7 +1568,7 @@
   },
   "/api/costs/claude-code": {
    "days": 30,
-   "since": "2026-12-02T22:40:37.972609Z",
+   "since": "2026-12-03T09:36:56.847374Z",
    "timezone": "America/Chicago",
    "logs_state": {
     "on": true,
@@ -1708,7 +1908,7 @@
   },
   "/api/costs/watchdog": {
    "days": 30,
-   "since": "2026-12-02T22:40:37.998462Z",
+   "since": "2026-12-03T09:36:56.858802Z",
    "on": true,
    "levels": [
     100,
@@ -1722,8 +1922,8 @@
   },
   "/api/ledger": {
    "days": 30,
-   "since": "2026-12-02T22:40:38.016528Z",
-   "today": "2027-01-01",
+   "since": "2026-12-03T09:36:56.866472Z",
+   "today": "2027-01-02",
    "totals": {
     "vendors_monthly_usd": 0.0,
     "shared_monthly_usd": 0.0,
@@ -1737,15 +1937,15 @@
    "projects": [
     {
      "project": {
-      "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-      "apex_id": "APEX-CONT-202701-27B5",
+      "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+      "apex_id": "APEX-CONT-202701-27F6",
       "key": "EXB",
       "name": "Example Blog"
      },
      "status": {
       "stage": "active-development",
       "status_note": null,
-      "updated_at": "2027-01-01T22:40:37.429048Z",
+      "updated_at": "2027-01-02T09:36:56.582776Z",
       "money": "nothing",
       "cost_efficiency_flag": "healthy"
      },
@@ -1764,8 +1964,8 @@
        "field": "dependencies",
        "text": "Example Blog: no vendors or services recorded yet: what does it run on and pay for?",
        "project": {
-        "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-        "apex_id": "APEX-CONT-202701-27B5",
+        "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+        "apex_id": "APEX-CONT-202701-27F6",
         "key": "EXB",
         "name": "Example Blog"
        },
@@ -1775,8 +1975,8 @@
        "field": "status_note",
        "text": "Example Blog: no status note: where does it stand?",
        "project": {
-        "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-        "apex_id": "APEX-CONT-202701-27B5",
+        "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+        "apex_id": "APEX-CONT-202701-27F6",
         "key": "EXB",
         "name": "Example Blog"
        },
@@ -1786,15 +1986,15 @@
     },
     {
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
      "status": {
       "stage": "live",
       "status_note": null,
-      "updated_at": "2027-01-01T22:40:37.405829Z",
+      "updated_at": "2027-01-02T09:36:56.573284Z",
       "money": "unknown",
       "cost_efficiency_flag": "healthy"
      },
@@ -1810,12 +2010,12 @@
      "dependencies": [
       {
        "project": {
-        "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-        "apex_id": "APEX-SAAS-202701-1DA0",
+        "id": "cee43c40-0094-4317-a525-8085a408b576",
+        "apex_id": "APEX-SAAS-202701-08F0",
         "key": "EXS",
         "name": "Example Shop"
        },
-       "vendor_id": "f0f28e79-bcd7-4ff3-b855-da229ce251d0",
+       "vendor_id": "916fd457-6d26-47c4-bc81-4640775d06ab",
        "vendor": "Example Hosting",
        "category": "hosting",
        "vendor_status": "active",
@@ -1834,8 +2034,8 @@
        "field": "status_note",
        "text": "Example Shop: no status note: where does it stand?",
        "project": {
-        "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-        "apex_id": "APEX-SAAS-202701-1DA0",
+        "id": "cee43c40-0094-4317-a525-8085a408b576",
+        "apex_id": "APEX-SAAS-202701-08F0",
         "key": "EXS",
         "name": "Example Shop"
        },
@@ -1845,14 +2045,14 @@
        "field": "billing",
        "text": "Example Hosting: how does it bill (monthly, yearly, per use, free or one-time)?",
        "project": null,
-       "vendor_id": "f0f28e79-bcd7-4ff3-b855-da229ce251d0"
+       "vendor_id": "916fd457-6d26-47c4-bc81-4640775d06ab"
       }
      ]
     }
    ],
    "vendors": [
     {
-     "id": "f0f28e79-bcd7-4ff3-b855-da229ce251d0",
+     "id": "916fd457-6d26-47c4-bc81-4640775d06ab",
      "name": "Example Hosting",
      "category": "hosting",
      "plan": null,
@@ -1867,8 +2067,8 @@
      "projects": [
       {
        "project": {
-        "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-        "apex_id": "APEX-SAAS-202701-1DA0",
+        "id": "cee43c40-0094-4317-a525-8085a408b576",
+        "apex_id": "APEX-SAAS-202701-08F0",
         "key": "EXS",
         "name": "Example Shop"
        },
@@ -1876,8 +2076,8 @@
        "share_pct": 100.0
       }
      ],
-     "created_at": "2027-01-01T22:40:37.575938Z",
-     "updated_at": "2027-01-01T22:40:37.575938Z"
+     "created_at": "2027-01-02T09:36:56.653324Z",
+     "updated_at": "2027-01-02T09:36:56.653324Z"
     }
    ],
    "renewals": [],
@@ -1886,8 +2086,8 @@
      "field": "dependencies",
      "text": "Example Blog: no vendors or services recorded yet: what does it run on and pay for?",
      "project": {
-      "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-      "apex_id": "APEX-CONT-202701-27B5",
+      "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+      "apex_id": "APEX-CONT-202701-27F6",
       "key": "EXB",
       "name": "Example Blog"
      },
@@ -1897,8 +2097,8 @@
      "field": "status_note",
      "text": "Example Blog: no status note: where does it stand?",
      "project": {
-      "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-      "apex_id": "APEX-CONT-202701-27B5",
+      "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+      "apex_id": "APEX-CONT-202701-27F6",
       "key": "EXB",
       "name": "Example Blog"
      },
@@ -1908,8 +2108,8 @@
      "field": "status_note",
      "text": "Example Shop: no status note: where does it stand?",
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
@@ -1919,21 +2119,21 @@
      "field": "billing",
      "text": "Example Hosting: how does it bill (monthly, yearly, per use, free or one-time)?",
      "project": null,
-     "vendor_id": "f0f28e79-bcd7-4ff3-b855-da229ce251d0"
+     "vendor_id": "916fd457-6d26-47c4-bc81-4640775d06ab"
     }
    ]
   },
   "/api/ledger/purchases": {
    "days": 90,
-   "since": "2026-10-04",
+   "since": "2026-10-05",
    "timezone": "America/Chicago",
    "total_usd": 22.19,
    "count": 1,
    "projects": [
     {
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
@@ -1943,20 +2143,20 @@
    ],
    "items": [
     {
-     "id": "ef31c801-716b-4c7d-9ec8-74a90a527513",
+     "id": "9858beb2-2d6d-4ccc-a7fb-8b11aaeed70b",
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
-     "bought_on": "2026-12-30",
+     "bought_on": "2026-12-31",
      "shop": "Example Hardware",
      "amount_usd": 22.19,
      "tax_usd": 1.69,
      "note": null,
      "source": "dashboard",
-     "created_at": "2027-01-01T22:40:37.632453Z"
+     "created_at": "2027-01-02T09:36:56.677927Z"
     }
    ]
   },
@@ -1964,15 +2164,15 @@
    "total": 1,
    "decisions": [
     {
-     "id": "42582d6d-e3eb-4767-97f4-a339157e95bc",
+     "id": "9da1a990-a51b-4846-bff6-642ec7018bfe",
      "ref": "D-001",
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
-     "date": "2027-01-01",
+     "date": "2027-01-02",
      "title": "Ship on Mondays only",
      "decision_made": "Ship on Mondays only",
      "rationale": "The supplier answers on Mondays.",
@@ -1987,9 +2187,9 @@
   },
   "/api/findings": [
    {
-    "id": "5c1f07bb-8c48-4a89-b496-95953134fa15",
-    "project_id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-    "generated_at": "2027-01-01T22:40:37.682404Z",
+    "id": "bee65550-b537-4d08-bcba-e08540b927c0",
+    "project_id": "cee43c40-0094-4317-a525-8085a408b576",
+    "generated_at": "2027-01-02T09:36:56.705097Z",
     "type": "bug-fix",
     "severity": "high",
     "title": "A made-up error on the checkout page",
@@ -2003,11 +2203,11 @@
     "suggested_action": "Look at the made-up stack trace.",
     "status": "new",
     "reviewed_at": null,
-    "created_at": "2027-01-01T22:40:37.683102Z",
-    "updated_at": "2027-01-01T22:40:37.683102Z",
+    "created_at": "2027-01-02T09:36:56.705510Z",
+    "updated_at": "2027-01-02T09:36:56.705510Z",
     "project": {
-     "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-     "apex_id": "APEX-SAAS-202701-1DA0",
+     "id": "cee43c40-0094-4317-a525-8085a408b576",
+     "apex_id": "APEX-SAAS-202701-08F0",
      "key": "EXS",
      "name": "Example Shop"
     }
@@ -2033,13 +2233,13 @@
    }
   },
   "/api/findings/daily": {
-   "day": "2027-01-01",
+   "day": "2027-01-02",
    "picks": [
     {
-     "finding_id": "5c1f07bb-8c48-4a89-b496-95953134fa15",
+     "finding_id": "bee65550-b537-4d08-bcba-e08540b927c0",
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
@@ -2119,12 +2319,12 @@
    "model": null,
    "note": "the local model gave no answer: no model is asked for made-up answers",
    "on": true,
-   "id": "6913bb64-833a-49d8-9571-c997b8f59efd",
-   "written_at": "2027-01-01T22:40:37.826428Z",
-   "message": "Oracle's findings for Friday, Jan 1\n\n1. 5c1f07 [high] EXS: A made-up error on the checkout page\nWhy: It happened 12 times.\n- Sentry: 12 events in 24 hours\nDo: Look at the made-up stack trace.\n\nMark one: /recommend <ref> accepted (or reviewed, in-progress, done, rejected)",
+   "id": "fff2ce35-ee1e-4004-9213-08531fda5f46",
+   "written_at": "2027-01-02T09:36:56.768438Z",
+   "message": "Oracle's findings for Saturday, Jan 2\n\n1. bee655 [high] EXS: A made-up error on the checkout page\nWhy: It happened 12 times.\n- Sentry: 12 events in 24 hours\nDo: Look at the made-up stack trace.\n\nMark one: /recommend <ref> accepted (or reviewed, in-progress, done, rejected)",
    "brief": [
     "Oracle's findings today (1):",
-    "5c1f07 [high] EXS: A made-up error on the checkout page",
+    "bee655 [high] EXS: A made-up error on the checkout page",
     "Do: Look at the made-up stack trace",
     "With the evidence: /recommend today."
    ]
@@ -2133,49 +2333,49 @@
    "days": 30,
    "items": [
     {
-     "ref": "f179eec82951",
+     "ref": "ae7681274aa8",
      "source": "finding",
      "kind": "bug",
      "severity": "high",
      "title": "A made-up error on the checkout page",
      "detail": "It happened 12 times.",
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
      "times": null,
      "days": null,
-     "first_at": "2027-01-01T22:40:37.683102Z",
-     "last_at": "2027-01-01T22:40:37.682404Z",
+     "first_at": "2027-01-02T09:36:56.705510Z",
+     "last_at": "2027-01-02T09:36:56.705097Z",
      "status": "open",
      "came_back": false,
      "said": [],
      "close_in": "findings"
     },
     {
-     "ref": "d75283fa874b",
+     "ref": "a02a84c3267c",
      "source": "report",
      "kind": "annoyance",
      "severity": "medium",
      "title": "The made-up deploy is slow",
      "detail": null,
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
      "times": 1,
      "days": 1,
-     "first_at": "2027-01-01T22:40:37.566869Z",
-     "last_at": "2027-01-01T22:40:37.566869Z",
+     "first_at": "2027-01-02T09:36:56.649021Z",
+     "last_at": "2027-01-02T09:36:56.649021Z",
      "status": "open",
      "came_back": false,
      "said": [
       {
-       "at": "2027-01-01T22:40:37.566869Z",
+       "at": "2027-01-02T09:36:56.649021Z",
        "text": "The made-up deploy is slow"
       }
      ],
@@ -2199,8 +2399,8 @@
    "projects": [
     {
      "project": {
-      "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-      "apex_id": "APEX-CONT-202701-27B5",
+      "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+      "apex_id": "APEX-CONT-202701-27F6",
       "key": "EXB",
       "name": "Example Blog"
      },
@@ -2227,8 +2427,8 @@
     },
     {
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
@@ -2256,14 +2456,14 @@
    ]
   },
   "/api/kill-scores": {
-   "at": "2027-01-01T22:40:38.115814Z",
+   "at": "2027-01-02T09:36:56.912743Z",
    "flag_at": 50,
    "retire_at": 75,
    "projects": [
     {
      "project": {
-      "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-      "apex_id": "APEX-CONT-202701-27B5",
+      "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+      "apex_id": "APEX-CONT-202701-27F6",
       "key": "EXB",
       "name": "Example Blog"
      },
@@ -2279,8 +2479,8 @@
        "weight": 35,
        "reason": "Worked on in the last day (a task added)",
        "evidence": [
-        "A task added: 2027-01-01 (0 days ago)",
-        "The project was created: 2027-01-01 (0 days ago)",
+        "A task added: 2027-01-02 (0 days ago)",
+        "The project was created: 2027-01-02 (0 days ago)",
         "1 open task, 0 finished in the last 90 days"
        ]
       },
@@ -2314,8 +2514,8 @@
     },
     {
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
@@ -2331,9 +2531,9 @@
        "weight": 35,
        "reason": "Worked on in the last day (a note)",
        "evidence": [
-        "A note: 2027-01-01 (0 days ago)",
-        "A decision: 2027-01-01 (0 days ago)",
-        "A Forge request: 2027-01-01 (0 days ago)",
+        "A note: 2027-01-02 (0 days ago)",
+        "A decision: 2027-01-02 (0 days ago)",
+        "A Forge request: 2027-01-02 (0 days ago)",
         "2 open tasks, 0 finished in the last 90 days"
        ]
       },
@@ -2378,7 +2578,7 @@
   "/api/prompts": {
    "items": [
     {
-     "id": "b0d872be-9274-45e2-b5ce-12cd4354e130",
+     "id": "cc9f6173-ca2d-46e1-961c-3d5ecc4f8e3e",
      "source": "manual",
      "source_ref": null,
      "kind": "writing",
@@ -2387,8 +2587,8 @@
      "result_preview": "Example Goods, and nine more.",
      "link": null,
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
@@ -2411,7 +2611,7 @@
      "last_used_at": null,
      "redacted": false,
      "result_pending": false,
-     "worked_at": "2027-01-01T22:40:37.665839Z"
+     "worked_at": "2027-01-02T09:36:56.693940Z"
     }
    ],
    "total": 1,
@@ -2428,10 +2628,111 @@
     }
    ]
   },
+  "/api/prototype-scores": {
+   "at": "2027-01-02T09:36:56.942132Z",
+   "new_days": 90,
+   "builds": [
+    {
+     "project": {
+      "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+      "apex_id": "APEX-CONT-202701-27F6",
+      "key": "EXB",
+      "name": "Example Blog"
+     },
+     "stage": "active-development",
+     "started": "2026-11-23",
+     "days": 40,
+     "looked": "2027-01-02",
+     "result": "mixed",
+     "score": 60,
+     "low": 40,
+     "high": 76,
+     "summary": "60 of 100: mixed. Best: leverage. Held back by quality. Not known: monetization and maintainability. Depending on that it lands between 40 and 76.",
+     "went_well": null,
+     "holds_back": null,
+     "next_step": "Put a first version live, however small.",
+     "lines": [
+      {
+       "id": "leverage",
+       "name": "Leverage",
+       "about": "What it shares with your other projects, and what they can take from it",
+       "value": 8,
+       "by": "hunter",
+       "counts": true,
+       "reason": "The reuse check hasn't looked at its code yet. No part of it is in the reuse registry",
+       "evidence": [],
+       "worked_out": null,
+       "own_reason": "Two more blogs can use it"
+      },
+      {
+       "id": "quality",
+       "name": "Quality",
+       "about": "Whether its checks pass, and what is broken",
+       "value": 4,
+       "by": "hunter",
+       "counts": true,
+       "reason": "No critical or high problem is open in APEX. How its checks went isn't known: no GitHub repo is set for it",
+       "evidence": [],
+       "worked_out": null,
+       "own_reason": "It loses drafts"
+      },
+      {
+       "id": "speed",
+       "name": "Speed",
+       "about": "How long it took from the first commit until it was live",
+       "value": 6,
+       "by": "apex",
+       "counts": true,
+       "reason": "Its stage isn't live yet, 40 days after its first commit",
+       "evidence": [
+        "First commit: 2026-11-23"
+       ],
+       "worked_out": 6,
+       "own_reason": ""
+      },
+      {
+       "id": "monetization",
+       "name": "Monetization",
+       "about": "What it earns, and whether it has a way to be paid",
+       "value": null,
+       "by": null,
+       "counts": true,
+       "reason": "It isn't live yet, so whether it earns can't be known. Whether its code has a way to be paid isn't known yet",
+       "evidence": [],
+       "worked_out": null,
+       "own_reason": ""
+      },
+      {
+       "id": "maintainability",
+       "name": "Maintainability",
+       "about": "Its documents, its tests, and how many outside services it needs",
+       "value": null,
+       "by": null,
+       "counts": true,
+       "reason": "Its documents haven't been scored yet. It has 2 test files for 24 code files. What it depends on isn't recorded",
+       "evidence": [],
+       "worked_out": null,
+       "own_reason": ""
+      }
+     ]
+    }
+   ],
+   "unsure": [
+    {
+     "project": {
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
+      "key": "EXS",
+      "name": "Example Shop"
+     },
+     "why": "its code wasn't looked at yet"
+    }
+   ]
+  },
   "/api/reports": {
    "period": "week",
-   "since": "2026-12-25T22:40:38.164979Z",
-   "until": "2027-01-01T22:40:38.164979Z",
+   "since": "2026-12-26T09:36:56.957578Z",
+   "until": "2027-01-02T09:36:56.957578Z",
    "shipped": {
     "tasks_done": [],
     "tasks_done_count": 0,
@@ -2446,7 +2747,7 @@
     "forge_failed": [],
     "forge_failed_count": 0,
     "approvals_pending": 3,
-    "oldest_pending_approval_at": "2027-01-01T22:40:37.519750Z",
+    "oldest_pending_approval_at": "2027-01-02T09:36:56.625338Z",
     "stale_prs": [],
     "stale_pr_count": 0,
     "stale_prs_partial": false,
@@ -2454,15 +2755,15 @@
    },
    "next_up": [
     {
-     "id": "371f9a95-2f42-4bf9-902f-1f7ed05406a5",
+     "id": "09a7e1a5-e34e-4fb3-87de-040612d85b87",
      "title": "Fix the checkout button",
      "priority": "high",
      "status": "open",
      "completed_at": null,
-     "created_at": "2027-01-01T22:40:37.442002Z",
+     "created_at": "2027-01-02T09:36:56.589075Z",
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      }
@@ -2504,8 +2805,8 @@
    "projects": [
     {
      "project": {
-      "id": "e5a6ae32-4557-43dc-a17d-09028d866051",
-      "apex_id": "APEX-CONT-202701-27B5",
+      "id": "851c53fd-7262-42a5-b3e8-2bf222a59601",
+      "apex_id": "APEX-CONT-202701-27F6",
       "key": "EXB",
       "name": "Example Blog"
      },
@@ -2532,8 +2833,8 @@
     },
     {
      "project": {
-      "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-      "apex_id": "APEX-SAAS-202701-1DA0",
+      "id": "cee43c40-0094-4317-a525-8085a408b576",
+      "apex_id": "APEX-SAAS-202701-08F0",
       "key": "EXS",
       "name": "Example Shop"
      },
@@ -2565,7 +2866,7 @@
   "/api/reuse": {
    "assets": [
     {
-     "id": "5e034422-37e8-46a3-8151-517d97ed0059",
+     "id": "46587ce7-6e38-46fb-b25e-05636cb04ae1",
      "name": "Made-up login form",
      "type": "component",
      "description": "Email and password, with its errors.",
@@ -2574,8 +2875,8 @@
      "repo_url": null,
      "used_by": [
       {
-       "id": "d08ca323-8923-4d3e-a515-70ac5fd212ae",
-       "apex_id": "APEX-SAAS-202701-1DA0",
+       "id": "cee43c40-0094-4317-a525-8085a408b576",
+       "apex_id": "APEX-SAAS-202701-08F0",
        "key": "EXS",
        "name": "Example Shop"
       }
@@ -2588,8 +2889,8 @@
      "last_validated": null,
      "path_missing": false,
      "found_in": [],
-     "created_at": "2027-01-01T22:40:37.652347Z",
-     "updated_at": "2027-01-01T22:40:37.652347Z"
+     "created_at": "2027-01-02T09:36:56.686953Z",
+     "updated_at": "2027-01-02T09:36:56.686953Z"
     }
    ],
    "checks": [],
@@ -2613,14 +2914,14 @@
      "value": 21.0,
      "unit": "%",
      "source": "linux",
-     "taken_at": "2027-01-01T22:40:37.830180Z"
+     "taken_at": "2027-01-02T09:36:56.770560Z"
     },
     {
      "sensor": "gpu0.temp_c",
      "value": 52.0,
      "unit": "°C",
      "source": "linux",
-     "taken_at": "2027-01-01T22:40:37.828109Z"
+     "taken_at": "2027-01-02T09:36:56.769384Z"
     }
    ],
    "sources": [
@@ -2631,7 +2932,7 @@
     },
     {
      "source": "linux",
-     "last_seen": "2027-01-01T22:40:37.830180Z",
+     "last_seen": "2027-01-02T09:36:56.770560Z",
      "connected": true
     },
     {
@@ -2791,7 +3092,7 @@
      "kinds": [],
      "lines": [
       {
-       "text": "EXS: A made-up error on the checkout page (Oracle, Jan 1)",
+       "text": "EXS: A made-up error on the checkout page (Oracle, Jan 2)",
        "tone": "attention",
        "page": "/dashboard/findings"
       }
@@ -2869,7 +3170,7 @@
    ],
    "drafts": [
     {
-     "id": "c9981921-5c2f-4e56-867f-51296f712a38",
+     "id": "53aeaa8c-feb4-4ed6-b4fd-b41f01a04bf3",
      "key": "A-6",
      "state": "waiting",
      "status": "pending",
@@ -2895,13 +3196,13 @@
      "version": 1,
      "filed_text": null,
      "filed_subject": null,
-     "created_at": "2027-01-01T22:40:37.696786Z",
+     "created_at": "2027-01-02T09:36:56.710992Z",
      "expires_at": null,
      "responded_at": null,
      "response_note": null
     },
     {
-     "id": "abc078ad-d3ca-4e03-bfb0-d65e07ecaad2",
+     "id": "a2e8f8f0-e612-47b2-b3af-2307860ca3dd",
      "key": "A-7",
      "state": "waiting",
      "status": "pending",
@@ -2927,13 +3228,13 @@
      "version": 1,
      "filed_text": null,
      "filed_subject": null,
-     "created_at": "2027-01-01T22:40:37.709544Z",
+     "created_at": "2027-01-02T09:36:56.716037Z",
      "expires_at": null,
      "responded_at": null,
      "response_note": null
     },
     {
-     "id": "5ec71e3f-810b-44ee-8722-a9d9a141e83d",
+     "id": "708b7754-bfb0-4722-92fe-76cd7209b621",
      "key": "A-8",
      "state": "ready",
      "status": "approved",
@@ -2958,15 +3259,14 @@
      "handed": {
       "words": "In Listmonk, as a draft campaign",
       "url": "https://lists.example.com/admin/campaigns/1",
-      "problem": null,
-      "given_up": false
+      "problem": null
      },
      "version": 1,
      "filed_text": null,
      "filed_subject": null,
-     "created_at": "2027-01-01T22:40:37.724213Z",
+     "created_at": "2027-01-02T09:36:56.722506Z",
      "expires_at": null,
-     "responded_at": "2027-01-01T22:40:37.741503Z",
+     "responded_at": "2027-01-02T09:36:56.729979Z",
      "response_note": null
     }
    ]
@@ -3084,109 +3384,109 @@
      "unit": "°C",
      "points": [
       {
-       "start": "2027-01-01T19:48:00Z",
+       "start": "2027-01-02T06:44:00Z",
        "avg": 53.0,
        "min": 53.0,
        "max": 53.0
       },
       {
-       "start": "2027-01-01T20:00:00Z",
+       "start": "2027-01-02T06:56:00Z",
        "avg": 52.0,
        "min": 52.0,
        "max": 52.0
       },
       {
-       "start": "2027-01-01T20:08:00Z",
+       "start": "2027-01-02T07:04:00Z",
        "avg": 55.0,
        "min": 55.0,
        "max": 55.0
       },
       {
-       "start": "2027-01-01T20:20:00Z",
+       "start": "2027-01-02T07:16:00Z",
        "avg": 54.0,
        "min": 54.0,
        "max": 54.0
       },
       {
-       "start": "2027-01-01T20:28:00Z",
+       "start": "2027-01-02T07:24:00Z",
        "avg": 53.0,
        "min": 53.0,
        "max": 53.0
       },
       {
-       "start": "2027-01-01T20:40:00Z",
+       "start": "2027-01-02T07:36:00Z",
        "avg": 52.0,
        "min": 52.0,
        "max": 52.0
       },
       {
-       "start": "2027-01-01T20:48:00Z",
+       "start": "2027-01-02T07:44:00Z",
        "avg": 55.0,
        "min": 55.0,
        "max": 55.0
       },
       {
-       "start": "2027-01-01T21:00:00Z",
+       "start": "2027-01-02T07:56:00Z",
        "avg": 54.0,
        "min": 54.0,
        "max": 54.0
       },
       {
-       "start": "2027-01-01T21:08:00Z",
+       "start": "2027-01-02T08:04:00Z",
        "avg": 53.0,
        "min": 53.0,
        "max": 53.0
       },
       {
-       "start": "2027-01-01T21:20:00Z",
+       "start": "2027-01-02T08:16:00Z",
        "avg": 52.0,
        "min": 52.0,
        "max": 52.0
       },
       {
-       "start": "2027-01-01T21:28:00Z",
+       "start": "2027-01-02T08:24:00Z",
        "avg": 55.0,
        "min": 55.0,
        "max": 55.0
       },
       {
-       "start": "2027-01-01T21:40:00Z",
+       "start": "2027-01-02T08:36:00Z",
        "avg": 54.0,
        "min": 54.0,
        "max": 54.0
       },
       {
-       "start": "2027-01-01T21:48:00Z",
+       "start": "2027-01-02T08:44:00Z",
        "avg": 53.0,
        "min": 53.0,
        "max": 53.0
       },
       {
-       "start": "2027-01-01T22:00:00Z",
+       "start": "2027-01-02T08:56:00Z",
        "avg": 52.0,
        "min": 52.0,
        "max": 52.0
       },
       {
-       "start": "2027-01-01T22:08:00Z",
+       "start": "2027-01-02T09:04:00Z",
        "avg": 55.0,
        "min": 55.0,
        "max": 55.0
       },
       {
-       "start": "2027-01-01T22:20:00Z",
+       "start": "2027-01-02T09:16:00Z",
        "avg": 54.0,
        "min": 54.0,
        "max": 54.0
       },
       {
-       "start": "2027-01-01T22:28:00Z",
+       "start": "2027-01-02T09:24:00Z",
        "avg": 53.0,
        "min": 53.0,
        "max": 53.0
       },
       {
-       "start": "2027-01-01T22:40:00Z",
+       "start": "2027-01-02T09:36:00Z",
        "avg": 52.0,
        "min": 52.0,
        "max": 52.0

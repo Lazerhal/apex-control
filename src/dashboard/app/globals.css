@@ -31,3 +31,94 @@ body {
 ::-webkit-scrollbar { width: 6px; }
 ::-webkit-scrollbar-track { background: var(--bg-base); }
 ::-webkit-scrollbar-thumb { background: var(--border-bright); border-radius: 3px; }
+
+/* The dashboard's frame: app/dashboard/layout.tsx and components/sidebar.tsx */
+.app-frame { display: flex; min-height: 100vh; }
+
+.app-main {
+  flex: 1;
+  padding: 28px 32px;
+  /* What is wider than the page scrolls in here, and never widens the page itself */
+  overflow: auto;
+  background: var(--bg-base);
+}
+
+.side-menu {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 220px;
+  min-height: 100vh;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border);
+}
+
+.phone-bar { display: none; }
+
+.phone-menu {
+  position: fixed;
+  inset: 0 auto 0 0;
+  flex-direction: column;
+  width: min(280px, 85vw);
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 0;
+  border-right: 1px solid var(--border);
+}
+.phone-menu[open] { display: flex; }
+.phone-menu::backdrop { background: #000a; }
+.phone-menu button { min-height: 44px; }
+
+/* components/activity-feed.tsx */
+.feed-row { grid-template-columns: 84px minmax(120px, 1.2fr) minmax(80px, 1fr) minmax(100px, 1fr); }
+
+/* A bar for each day, up to 90: app/dashboard/costs/claude-tokens-section.tsx */
+.day-bars { gap: 3px; }
+.day-bars > div { min-width: 3px; }
+
+/* The readings at the line under the pointer, beside that line: app/dashboard/machine/page.tsx */
+.chart-readings { position: absolute; top: 44px; width: 240px; }
+
+/* A phone. components/sidebar.tsx closes the phone's menu from the same width up */
+@media (width < 768px) {
+  .app-frame { display: block; }
+  .side-menu { display: none; }
+
+  .phone-bar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .app-main { padding: 20px 16px; overflow-wrap: break-word; }
+  .app-main :is(input, select, textarea) { max-width: 100%; }
+  /* Over the pages' own smaller size, also at the login: under 16px an iPhone zooms in on a tapped field */
+  input, select, textarea { font-size: 16px !important; }
+  /* What is scrolled to the top, or reached by keyboard, stops under the bar */
+  html { scroll-padding-top: 56px; }
+
+  /* Two lines an event: when and what, then from where and for which project */
+  .feed-row { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  /* A project's stage goes under a long name: app/dashboard/page.tsx and projects/page.tsx */
+  .card-top { flex-wrap: wrap; gap: 6px 12px; }
+  .day-bars { gap: 1px; }
+  .day-bars > div { min-width: 1px; }
+  /* Under the chart: beside the line there is no room, and over it they hide the point */
+  .chart-readings { position: static; width: auto; margin-top: 6px; }
+
+  /* The page behind an open menu stays where it is */
+  html:has(.phone-menu[open]) { overflow: hidden; }
+}

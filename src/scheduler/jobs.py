@@ -174,6 +174,19 @@ async def idea_specs() -> None:
     await draft_specs()
 
 
+async def idea_scores() -> None:
+    from src.idea_score import score_ideas
+    await score_ideas()
+
+
+async def idea_scaffolds() -> None:
+    from src import first_build, scaffold
+    try:
+        await scaffold.run_job()
+    finally:  # one that keeps failing doesn't keep the other from running
+        await first_build.run_job()
+
+
 async def ledger_income() -> None:
     # Every account is read and saved first; then a failed read makes the job fail, so the
     # supervisor says so
@@ -183,6 +196,11 @@ async def ledger_income() -> None:
 
 async def reuse_check() -> None:
     from src.reuse.check import run_job
+    await run_job()
+
+
+async def prototype_scores() -> None:
+    from src.prototype_score import run_job
     await run_job()
 
 
@@ -350,6 +368,16 @@ JOBS = (
         # A few seconds for a project whose code changed, almost nothing for the others
         run=reuse_check, timeout_seconds=600, module="oracle", quiet=True),
     JobSpec(
+        id="prototype-scores", name="Prototype scorecard",
+        description="Finds which projects are new builds (a first commit at most 90 days ago) with "
+                    "git only, counts their code and test files, and has the local model put a new "
+                    "result into words. Changes no project.",
+        trigger=lambda tz: IntervalTrigger(hours=1, timezone=tz),
+        # A second for a project whose main branch moved. The model is asked only when a result is
+        # another one, for five builds at most (PER_ROUND in src/prototype_score.py)
+        run=prototype_scores, timeout_seconds=30 * 60, grace_seconds=30 * 60, module="oracle",
+        quiet=True),
+    JobSpec(
         id="daily-findings", name="Daily findings",
         description="Looks once a day across everything APEX stores about each project, makes at most a "
                     "few findings with their evidence, and ranks all open ones into the day's list. It "
@@ -489,4 +517,18 @@ JOBS = (
         # Two specs a round, each a few minutes on the local model at most (llm deadline 185 s,
         # plus a minute's wait for the GPU)
         run=idea_specs, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
+    JobSpec(
+        id="idea-scores", name="Idea scores",
+        description="Scores each idea on ten factors when it is new or its text changed, on the "
+                    "local model; your own values stay. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=5, timezone=tz),
+        # Three ideas a round, each as long as a spec at most (idea-specs, above)
+        run=idea_scores, timeout_seconds=900, grace_seconds=10 * 60, module="oracle", quiet=True),
+    JobSpec(
+        id="idea-scaffolds", name="Idea scaffolds",
+        description="Makes the repo and project of each approved spec Hunter confirmed with /build "
+                    "(idea.scaffold), or puts it on GitHub, private, when he confirmed that. Gives "
+                    "Forge a project's first build once he approved it. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        run=idea_scaffolds, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
 )

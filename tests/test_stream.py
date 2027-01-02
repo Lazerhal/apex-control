@@ -284,17 +284,22 @@ async def test_a_close_that_hangs_does_not_hold_the_stream(monkeypatch):
 
 @pytest.mark.filterwarnings("ignore:The garbage collector is trying to clean up")
 @pytest.mark.parametrize("stopped", [False, True], ids=["waited for", "waiter cancelled"])
+@pytest.mark.parametrize("frozen", [False, True], ids=["app running", "app frozen"])
 async def test_a_connection_that_went_silent_does_not_keep_its_place(database, monkeypatch,
-                                                                     caplog, stopped):
-    """Its close never ends: asyncpg waits without a limit for an answer to its cancel request."""
+                                                                     caplog, frozen, stopped):
+    """Its close never ends: asyncpg waits without a limit for an answer to its cancel request.
+
+    An app that stood still past both time limits finds them over at the same moment."""
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     # A log record that pytest keeps would hold on to the connection
     caplog.set_level(logging.CRITICAL, "sqlalchemy.pool.impl.AsyncAdaptedQueuePool")
-    address, silent, writers = urlsplit(database), asyncio.Event(), []
+    address, writers = urlsplit(database), []
+    silent, unanswered = asyncio.Event(), asyncio.Event()
 
     async def forward(reader, writer):
         while data := await reader.read(65536):
             if silent.is_set():
+                unanswered.set()
                 return  # nothing more arrives, and nobody hears that it is over
             writer.write(data)
             await writer.drain()
@@ -318,10 +323,13 @@ async def test_a_connection_that_went_silent_does_not_keep_its_place(database, m
         monkeypatch.setattr(stream_module, "DB_TIMEOUT_SECONDS", 0.3)
         silent.set()
         load = asyncio.create_task(stream_module._load_event_json(str(uuid.uuid4())))
+        async with asyncio.timeout(5):
+            await unanswered.wait()
+        assert stream_module._loads
         if stopped:
-            await asyncio.sleep(0.1)
-            assert stream_module._loads
             load.cancel()
+        if frozen:
+            time.sleep(0.7)  # not asyncio's: nothing else runs until both limits are over
         async with asyncio.timeout(5):
             with pytest.raises(asyncio.CancelledError if stopped else TimeoutError):
                 await load
