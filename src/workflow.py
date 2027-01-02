@@ -263,7 +263,7 @@ async def _merged(cr: ChangeRequest, project: Project, known: "Known") -> tuple[
             return None
         if pull_number(found[2] or "") == cr.pr_number:
             return IN
-        return await _look_up(repos, folder, found[1], cr, project) if folder and folder.is_dir() else None
+        return await _look_up(repos, folder, found[1], cr, project) if folder and folder.is_absolute() and folder.is_dir() else None
 
     runs, ran, older, failed, rid = [], [], [], [], []
     for row in hosts:
