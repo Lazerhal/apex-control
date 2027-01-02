@@ -256,6 +256,14 @@ async def test_an_answer_that_is_no_use_twice_gives_no_draft(answer):
         await shop_words.write(Model(answer, answer), Ask(kind="reply", theirs=LEAD), FACTS, None)
 
 
+async def test_one_that_outgrows_a_draft_with_its_marks_is_asked_for_again():
+    many, facts = said(("Yes. " * 540).strip()), FACTS.model_copy(update={"signature": "S" * 500})
+    with pytest.raises(shop_words.Unusable, match="with its marks"):
+        await shop_words.write(Model(many, many), Ask(kind="reply", theirs=LEAD), facts, None)
+    good = said("Hi Dana,\n\nCould you send the drawing?")
+    assert "drawing" in (await shop_words.write(Model(many, good), Ask(kind="reply", theirs=LEAD), facts, None)).text
+
+
 def test_only_the_model_on_this_pc_is_asked():
     assert shop.model().spec.on_this_pc and shop.model().gpu_kind == "interactive"
 

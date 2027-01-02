@@ -145,6 +145,11 @@ WHY = {"reply": "You asked for a reply to their message.", "followup": "You aske
        "intro": "You asked for a first message to them."}
 
 
+def _whole(words: Words, ground: Ground, signature: str) -> str:
+    text = "".join(marked(piece) if piece.strip() and wrong_in(piece, ground) else piece for piece in sentences(words.text))
+    return f"{text}\n\n{signature or '[fill in: your name]'}"
+
+
 async def write(model, ask: Ask, facts: Facts, earlier: drafts.Stored | None) -> drafts.Draft:
     """The draft, with marks where something is Hunter's to fill in or check. Unusable when two answers
     in a row can't be one, llm.ProviderError when the model gives no answer."""
@@ -165,6 +170,9 @@ async def write(model, ask: Ask, facts: Facts, earlier: drafts.Stored | None) ->
                 raise
             break  # the first answer does, with its marks
         broken = unusable(words)
+        # Each mark adds to it, so many short sentences can outgrow what a draft may hold
+        if not broken and len(_whole(words, ground, signature)) > drafts.MAX_TEXT:
+            broken = f"far too long with its marks: at most {MAX_CHARS} characters"
         wrong = [broken] if broken else problems_in(words, ask, ground)
         if not broken and (best is None or len(wrong) <= best[0]):
             best = len(wrong), words
@@ -175,7 +183,6 @@ async def write(model, ask: Ask, facts: Facts, earlier: drafts.Stored | None) ->
     if best is None:
         raise Unusable(f"what the local model wrote can't be used ({broken})")
     words = best[1]
-    text = "".join(marked(piece) if piece.strip() and wrong_in(piece, ground) else piece for piece in sentences(words.text))
     subject = None
     if ask.kind == "intro":
         subject = words.subject[:150] or "[fill in: the subject]"
@@ -183,5 +190,5 @@ async def write(model, ask: Ask, facts: Facts, earlier: drafts.Stored | None) ->
     who = ask.who or had.who
     return drafts.Draft(
         role=ROLE, kind=ask.kind, where=f"To {who or 'them'}. You send it yourself: APEX has no address of theirs",
-        subject=subject, text=f"{text}\n\n{signature or '[fill in: your name]'}", why=WHY[ask.kind],
+        subject=subject, text=_whole(words, ground, signature), why=WHY[ask.kind],
         sources=_sources(ask, facts), details={"ask": {**ask.model_dump(), "who": who}, "they_wrote": wrote})
