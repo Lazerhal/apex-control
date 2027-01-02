@@ -59,8 +59,10 @@ async def move(db: AsyncSession, idea: Idea, to: str) -> bool:
                                 "minute (not while APEX is paused)")
     # Also when it is there already: questions can have started again since
     idea_aside.set_aside(idea, status if there else MOVES[to])
-    await idea_build.end_requests(db, idea, "Not needed any more: you set the idea aside",
-                                  ApprovalRequest.type.in_(KINDS))  # later steps' too, of a deleted project
+    # Later steps' too, of a deleted project. Then again for one that an /approve held at that moment
+    for held in (False, True):
+        await idea_build.end_requests(db, idea, "Not needed any more: you set the idea aside",
+                                      ApprovalRequest.type.in_(KINDS), held=held)
     return not there
 
 

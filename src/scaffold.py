@@ -822,6 +822,7 @@ async def _publish(request_id: uuid.UUID, action: dict, description: str, sessio
 async def _published(request_id: uuid.UUID, project_id: uuid.UUID, repo: str, folder: Path,
                      session_factory) -> str:
     """The branch is there: APEX's side of it."""
+    from src.first_build import OVER  # first_build comes after this step
     url = f"https://github.com/{repo}"
     async with session_factory() as db:
         idea_id = await db.scalar(select(Idea.id).where(
@@ -830,6 +831,7 @@ async def _published(request_id: uuid.UUID, project_id: uuid.UUID, repo: str, fo
         project = await db.scalar(select(Project).where(Project.id == project_id).with_for_update())
         if project is not None:
             project.github_repo, project.repo_visibility = url, "private"
+        goes_on = idea_id is not None and project is not None and project.stage not in OVER
         if req is None:
             await db.commit()
         else:
@@ -841,7 +843,7 @@ async def _published(request_id: uuid.UUID, project_id: uuid.UUID, repo: str, fo
         logger.warning("%s: main doesn't follow origin yet", repo)
     await idea_build._tell(f"{repo} is on GitHub, private: {url}" + (
         f"\nNext: /build {ref(idea_id)} start shows what Forge would build first, and asks for your OK."
-        if idea_id else ""))
+        if goes_on else ""))
     await _event("project.published", project_id, {"repo": repo, "private": True})
     return "published"
 

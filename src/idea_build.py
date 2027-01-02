@@ -160,9 +160,10 @@ async def end_redrafts(db: AsyncSession, idea: Idea) -> None:
                         & ApprovalRequest.proposed_action["base"].astext.is_not(None)) | other)
 
 
-async def end_requests(db: AsyncSession, idea: Idea, note: str, *which) -> None:
+async def end_requests(db: AsyncSession, idea: Idea, note: str, *which, held: bool = False) -> None:
     """Ends the idea's requests among these that wait for Hunter, or are approved and not done. idea must
-    be locked. Commits."""
+    be locked. Commits. held: for one that was held then, of an idea that was set aside. idea mustn't be
+    locked: the request is waited for, and then the idea, in the order the jobs take them."""
     # One that is held just now is left: the job that ends it waits for the idea. Should another hold
     # it, the spec's view leaves it out (gone), and the next request or step of his ends it
     asked = (await db.execute(
@@ -172,7 +173,10 @@ async def end_requests(db: AsyncSession, idea: Idea, note: str, *which) -> None:
                ApprovalRequest.status.in_(tuple(rules.OPEN))
                | ((ApprovalRequest.status == "approved") & ApprovalRequest.outcome.is_(None)
                   & (ApprovalRequest.level != "L1")))  # an approved L1 is only marked as seen
-        .with_for_update(skip_locked=True))).scalars().all()
+        .order_by(ApprovalRequest.number).with_for_update(skip_locked=not held))).scalars().all()
+    if held and asked and await db.scalar(
+            select(Idea.status).where(Idea.id == idea.id).with_for_update()) not in idea_aside.ASIDE:
+        asked = []  # he picked it up again meanwhile
     for req in asked:
         req.response_note = req.response_note or note
     cancelled = [req for req in asked if req.status in rules.OPEN]

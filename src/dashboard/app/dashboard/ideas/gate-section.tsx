@@ -36,6 +36,9 @@ export default function GateSection({ gate, onStep }: { gate: IdeaGate; onStep: 
     }
   };
 
+  // The request itself says what to do from here on. Kept, the notice would come back once it is approved
+  if (notice && gate.request) setNotice(null);
+
   const pr = pullRequest(gate);
   return (
     <div style={{ borderTop: '1px solid var(--border)', paddingTop: '10px', marginBottom: '10px' }}>
@@ -54,7 +57,8 @@ export default function GateSection({ gate, onStep }: { gate: IdeaGate; onStep: 
           >{STEP_LABELS[step]}</button>
         ))}
       </div>
-      {notice && !gate.request && <div role="status" style={{ ...muted, marginTop: '4px' }}>{notice}</div>}
+      {gate.next && <div style={{ ...muted, marginTop: '4px', overflowWrap: 'anywhere' }}>{`Next: ${gate.next}`}</div>}
+      {notice && <div role="status" style={{ ...muted, marginTop: '4px' }}>{notice}</div>}
       {problem && <div role="alert" style={{ fontSize: '12px', color: '#EF4444', marginTop: '4px', overflowWrap: 'anywhere' }}>{problem}</div>}
     </div>
   );

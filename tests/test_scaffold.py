@@ -797,11 +797,12 @@ async def test_github_is_a_step_of_its_own_and_private(client, made, db, told):
     assert "is on GitHub already" in await refused(client, made.idea, 409, "/github")
 
 
-async def test_a_deleted_idea_is_not_named_as_the_next_step(client, made, db, told):
-    """Deleted while GitHub was asked: the repo is there, and the project stays."""
+@pytest.mark.parametrize("meanwhile", ["ideas set deleted_at = now()", "projects set stage = 'parked'"])
+async def test_a_first_build_that_cannot_start_is_not_the_next_step(client, made, db, told, meanwhile):
+    """The idea was deleted or the project parked while GitHub was asked: the repo is there all the same."""
     await publish(client, made)
     assert "/build" in told[-1]
-    await db.execute("update ideas set deleted_at = now()")
+    await db.execute(f"update {meanwhile}")
     await scaffold._published(uuid.uuid4(), await db.fetchval("select id from projects"),
                               "Lazerhal/quote-tracker", made.folder, sessions())
     assert "is on GitHub, private" in told[-1] and "/build" not in told[-1]

@@ -1,5 +1,6 @@
 """The idea pipeline as a whole (src/idea_gates.py): where each idea stands, the backlog, dropping and picking
 up, and the first build by Forge (src/first_build.py), in the API and in Telegram."""
+import asyncio
 import json
 import uuid
 
@@ -7,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from src import first_build, idea_aside, idea_build, idea_gates, idea_intake, idea_spec, scaffold
-from src.db.models import Idea
+from src.db.models import ApprovalRequest, Idea
 from tests.test_approvals import told  # noqa: F401 (fixture)
 from tests.test_austin_build_weekly import SPEC, FakeModel, idea, ref, sessions  # noqa: F401 (fixture)
 from tests.test_austin_projects import apx, bot, send  # noqa: F401 (fixtures)
@@ -396,6 +397,24 @@ async def test_setting_it_aside_ends_what_was_asked(client, idea, ready, db, tol
     await move(client, ready, "backlog")
     row = await db.fetchrow("select status, response_note from approval_requests where number = $1", int(repo[2:]))
     assert tuple(row) == ("cancelled", "Not needed any more: you set the idea aside")
+
+
+async def test_a_request_held_by_an_approve_at_that_moment_ends_too(client, ready, db):
+    """The move doesn't pass by a request that is being approved just then: it waits, and ends it."""
+    key = (await client.post(f"/api/ideas/{ready['id']}/repo", json={})).json()["key"]
+    async with sessions()() as other:
+        req = (await other.execute(select(ApprovalRequest).where(ApprovalRequest.number == int(key[2:]))
+                                   .with_for_update())).scalar_one()
+        moving = asyncio.create_task(move(client, ready, "backlog"))
+        for _ in range(100):
+            if await db.fetchval("select status from ideas") == "backlog":
+                break
+            await asyncio.sleep(0.05)
+        assert not moving.done()
+        req.status = "awaiting_confirm"
+        await other.commit()
+    assert (await asyncio.wait_for(moving, 10))["gate"]["stage"] == "backlog"
+    assert await db.fetchval("select status from approval_requests where number = $1", int(key[2:])) == "cancelled"
 
 
 async def test_a_spec_under_way_is_not_kept_for_an_idea_he_dropped(client, idea, db, told):
