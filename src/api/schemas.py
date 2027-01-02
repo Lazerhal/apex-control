@@ -720,6 +720,15 @@ class ScoutResearchRequest(RequestModel):
             raise ValueError("cannot be blank")
         return value.strip()
 
+class ScoutScanRequest(RequestModel):
+    """One scan of a live project (src/scout/scans.py)."""
+    model_config = ConfigDict(extra="forbid")
+
+    project: ProjectKeyRef
+    kind: Literal["growth", "competitors"]
+    # True: Austin sends what came of it to Telegram
+    tell: bool = False
+
 class ScoutSource(BaseModel):
     title: str
     url: str
@@ -837,6 +846,8 @@ class ApprovalDecision(RequestModel):
     model_config = ConfigDict(extra="forbid")
 
     note: Optional[str] = Field(default=None, max_length=2_000)
+    # Of a Ventures draft, to approve it: the version whose words were on the screen
+    draft_version: Optional[int] = Field(default=None, ge=1)
 
 
 class ApprovalConfirm(RequestModel):

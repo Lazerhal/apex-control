@@ -20,7 +20,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/ingestors/` — External service data collectors
 - `src/dashboard/` — Next.js frontend (panelised)
 - `src/forge_worker/` — Forge worker: builds queued change requests with headless Claude Code
-- `src/scout/` — Scout: web research with sources
+- `src/scout/` — Scout: web research with sources, and scans of where the live projects' audience is and what their competitors do
 - `src/scribe/` — Scribe: each project's documents as markdown, checked and scored
 - `src/vision.py` — Pictures sent to Austin: what a screenshot shows, what a receipt says
 - `src/semantic/` — Semantic search: what APEX holds about every project, found by meaning
@@ -32,6 +32,7 @@ The main APEX application. Contains the FastAPI backend, Next.js dashboard, back
 - `src/github_ingest.py` — Sentinel's GitHub ingestor: commits, open PRs and CI for the Integrations page
 - `src/findings_ingest/` — Sentinel's findings ingestor: Sentry errors, Plausible traffic and PostHog's app funnel into findings
 - `src/daily_findings.py` — Oracle's daily findings: a look each morning across everything APEX stores
+- `src/ventures/` — Ventures: the business roles, and the drafts they prepare for your OK
 - `src/connector/` — The Claude connector: Claude sessions read APEX and, on this PC, propose changes
 - `src/ledger/` — Ledger: income from Stripe and Gumroad (read only), and the register of every
   project's costs, dependencies and status
@@ -115,6 +116,59 @@ folder, as the user the API runs as. It prints the answer, the sources and the t
 If it says Grok started with or called a tool it may not have, that is a tool name this version of
 Grok uses: the name is in the message, and it goes in `SEARCH_TOOLS` only if it is a search on
 xAI's side.
+
+### Growth and competitor scans
+
+    /scout growth DCL          # in Telegram: where the project's audience is
+    /scout competitors DCL     # what its competitors offer, ask, and changed since the last scan
+    .venv/bin/python -m src.scout.scans --about        # what would be said about each project; asks nobody
+    .venv/bin/python -m src.scout.scans growth DCL     # one scan now, saves nothing
+
+Two scans of a live project (`src/scout/scans.py`), built on the research above: the same search, the same page
+reader and the same models. They only read public pages. Scout signs up, lists, posts and writes nowhere.
+
+- **Growth:** directories, communities and newsletters the project's audience uses. Each with what a page says
+  of it, why it may fit (the model's reading, and marked so) and what the place itself says about promotion.
+- **Competitors:** up to six, with what they say they are, offer and ask. The next scan reads the same pages
+  again, and code compares them: other prices, a sentence that is gone, a competitor that wasn't named before.
+  A page that can't be read keeps what it said, with its old date, for two scans.
+
+**Every claim is a quote.** The model only points at a sentence; code keeps it if it stands word for word on the
+page, and stores the page and the day it was read. On other people's pages it has to stand near the name it is
+about. On a competitor's own pages its name needn't be near; there a sentence that names another competitor is left
+out, but one of its maker's other products can't be told apart by code, so read the quote. What can't be found again is
+dropped. Words that forbid promotion win over the model's reading, wherever they stand on the pages read, and a page is
+a competitor's own only if its address has the whole name and it speaks of the same kind of product. Two companies
+with one name in one trade can't be told apart: look at the address. A scan that found little says so (`result: thin` or `nothing`, and `notes` in words) and fills nothing in.
+
+**What leaves this PC** is the project's name and the sentences of its short description
+(`docs/project-overview.md`) that are surely fit to be public: in the searches, and to Nemotron. When in doubt, a
+sentence stays: one with a number (in words too), money, a plan, how it is built or who is behind it, a link, a list,
+what stands under a heading of its own, and a sentence that leans on one that stayed. A line break ends no sentence.
+If nothing is left, the project isn't scanned, and the page says why. `--about` shows what goes out and what stays,
+for each project, and each scan keeps what it said and searched for. The goal, the
+status note, costs, figures and code are never read for it. A local-only project (VLF, BAT) is scanned only when
+asked: its name isn't searched for, and only the model on this PC reads. A project that isn't live can't be
+scanned: what it is isn't public yet. Grok isn't used.
+
+**Few requests.** At most 10 searches, and 30 pages one after the other, with each site's `robots.txt` asked first
+(`src/scout/robots.py`, RFC 9309, its `Crawl-delay` too, and at least 2 seconds between two reads of a site). A
+site that refuses its `robots.txt`, or asks for more than 30 seconds between reads, is left alone; then what the
+search engine shows of the page is used, and the claim says so.
+
+**By itself** the `scout-scans` job looks at 4:40 and does at most one scan a day: each live project with a public
+Live URL (products, content sites and SaaS), each kind again after `SCOUT_SCAN_DAYS` (30). A failed one is tried
+again after 3 days. `SCOUT_SCANS=false` leaves only those that are asked for. `/pause` holds the job too.
+
+**Findings.** A place whose words on promotion were found and don't forbid it, a changed price, and a competitor
+that two sites name for the first time become findings (`Source: scout ...`, low, L1: suggestions). At most 2 new ones a
+scan, while fewer than 4 of Scout's wait for an answer (2 a project). A rejected one stays away.
+
+**Reading them** from another module: `GET /api/scout/scans` (the newest of each live project and kind, whole;
+`?project=KEY&kind=growth`), `GET /api/scout/scans/history`, or `latest()` and `history()` in Python. The fields
+are in `src/scout/scan_rules.py` (`Scan`). `POST /api/scout/scans` with `{"project", "kind"}` starts one and answers
+202 at once; 409 while another is going. Each scan is kept as an event (`scout.scan`), so there is no table of its
+own. The Scout page shows them all.
 
 ## Reuse registry and the Reuse page
 
@@ -722,6 +776,7 @@ approve - Approve a request: /approve A-n, optionally with a note
 reject - Reject a request: /reject A-n, optionally with a reason
 confirm - Finish approving an L3 request: /confirm A-n code, within 60 seconds
 promote - Move an action type up a level after a clean record: /promote type
+ventures - Drafts for your OK: /ventures, or /ventures A-n for one to copy
 pause - Pause APEX: no new builds, no overnight batch, nothing approved automatically
 resume - Go on after /pause
 gpu - GPU work: /gpu, /gpu gaming [hours], /gpu using [hours], or /gpu clear
@@ -731,7 +786,7 @@ shutdown - Shut the PC down: you approve, then confirm a code
 reboot - Restart the PC: you approve, then confirm a code
 ups - The UPS and power events: /ups, or /ups cancel to stop a safe shutdown
 grok - Grok's repos and lessons: /grok, /grok add owner/name, /grok lessons, /grok ok L-n or L2-L9
-scout - Research a question: /scout question, or /scout private question
+scout - Research a question: /scout question; or scan a live project: /scout growth KEY, /scout competitors KEY
 new - Start a new conversation with Hermes
 today - Today's and tomorrow's calendar events
 inbox - The 10 newest emails
@@ -1056,6 +1111,76 @@ makes every new request wait for you. Builds already running finish. `/resume` g
 To try it at the keyboard: `.venv/bin/python -m src.approvals demo` files an L2 test request
 that does nothing when decided; `--level L3` files one that needs `/confirm`, `--level L1` a
 suggestion.
+
+## Ventures
+
+The business side of APEX (`src/ventures/`, the Ventures page, `/ventures` in Telegram): roles that say
+what they see and prepare drafts for people outside, such as a post or an email. **Nothing here sends or
+posts anything.** A draft waits for your yes, and one you approve is marked approved and ready for you to
+copy.
+
+| Role | Behind it | What it shows | What it drafts |
+| --- | --- | --- | --- |
+| CEO | Oracle | what waits on Oracle's list of the day, and the last weekly review | |
+| CFO | Ledger | costs a month, income of the last 30 days, what renews within 14 days | |
+| COO | Sentinel and Forge | failing checks, machine alerts, jobs that went wrong, Forge requests that failed or wait for your review | |
+| CMO | the local model, Scout | how the last look for promotion went | how a live project could be promoted |
+
+Each role also shows the approval requests that belong with it (`oracle` and `idea` with the CEO, `ledger`
+and `money` with the CFO, and so on). They are decided on the Approvals page as always.
+
+**A draft** is an approval request of type `outreach.<kind>` with its parts in
+`proposed_action["draft"]`, so there is no table of its own. `outreach` is L2 for good: it waits for
+your OK and never moves up. Austin sends you each new one with all of its words.
+
+- Approve or turn down: `/approve A-n`, `/reject A-n <reason>`, or the page. A reason you give goes along
+  with the project's next promotion drafts.
+- Change the words while it waits: Edit on the page, or `/ventures A-n edit <new words>` (`subject` for an
+  email's subject). The first version stays. Only you can change one, and an approved one stays as it is.
+- Copy: the Copy button, or `/ventures A-n`, which sends the words in a message of their own. Then "I've
+  posted it" takes it off the list (the request's outcome, `ok`).
+- One nobody decides on expires after 30 days. Turning a draft down doesn't count in the friction log.
+
+### Promotion suggestions
+
+Every morning at 9:00 the `ventures-promotion` job (`src/ventures/promotion.py`) looks at the projects in
+stage live that have an address and a description. Each gets one draft a week at most, none while its last
+one waits, and four wait in all at most. Four ways take turns: a social post, a post for a forum or group, an
+email to the owner of a site or newsletter, and a directory listing. `VENTURES_PROMOTION=false` in `.env`
+turns it off (then restart `apex-api`). By hand, from the live folder:
+
+```sh
+.venv/bin/python -m src.ventures.promotion             # what it would draft now; files nothing
+.venv/bin/python -m src.ventures.promotion GGD         # for one project, also within the week
+.venv/bin/python -m src.ventures.promotion GGD --save  # and files it for your OK
+```
+
+The `local` model (on this PC, so nothing leaves it and it costs nothing) writes the words. It gets the
+project's name and description, what was merged lately in the overnight batch's words, and the newest Scout
+report about the project's audience or growth unless that is private, and what its newest growth scan says of the
+places there. For you, a draft names up to three places that the scan found for it, each with what the place says
+about promotion; those that forbid it are left out. Visitors, income, costs, goals and tasks
+are left out, since a draft is meant for strangers. Code then checks the words: names and numbers have to be in
+that material, claims such as "best", "free" or "customers say" only where the material makes them, and the only
+link is the project's own. It is asked once more when that fails, and then there is no draft. These checks
+stop the usual slips, not every wrong word (a made-up name that opens a sentence gets through), so read a draft before you approve it. Where it says "a forum
+or group", finding one that allows such posts is yours.
+
+### Adding a role, or a kind of draft
+
+1. Write `src/ventures/<id>.py` with a `Role` (`src/ventures/base.py` says what each field is): `kinds` are the
+   drafts it may file, `view` is an async function that gets a database session and returns `Line`s, and
+   `approvals` are the types of request shown under it. Another kind for a role that is there is one more entry
+   in its `kinds`.
+2. Name it in `ROLES` in `src/ventures/roles.py`. The page, Telegram and the API take it from there.
+3. File drafts with `drafts.file(db, Draft(role=..., kind=..., where=..., text=..., why=..., sources=[...]),
+   project)`. What only the role needs (which lead, which list) goes in `details`. It is stored in the
+   approval request, which anyone signed in to the dashboard can read.
+
+A part that is to act on an approved draft takes requests with `status = 'approved'`, a level other than L1 and
+no `outcome`, sends exactly `drafts.of(req).text`, and reports the outcome (`approvals.record_outcome`). A
+failure drops `outreach` to L1 for good, as it is one of the types that never move up. It also sets the
+role's `after`, the line that says what an approval does. Nothing does this yet.
 
 ## Claude connector
 

@@ -139,6 +139,11 @@ async def kill_scores() -> None:
     await run_job()
 
 
+async def ventures_promotion() -> str | None:
+    from src.ventures.promotion import run_job
+    return await run_job()
+
+
 async def semantic_index() -> str | None:
     from src.semantic.index import run_job
     return await run_job()
@@ -187,6 +192,11 @@ async def ledger_income() -> None:
     # supervisor says so
     from src.ledger.sync import raise_if_failed, sync_all
     raise_if_failed(await sync_all())
+
+
+async def scout_scans() -> str | None:
+    from src.scout.scans import run_job
+    return await run_job()
 
 
 async def reuse_check() -> None:
@@ -363,6 +373,16 @@ JOBS = (
         run=service_ingest, timeout_seconds=10 * 60, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
     JobSpec(
+        id="scout-scans", name="Scout's scans",
+        description="At most one scan a day: where a live project's audience is, or what its "
+                    "competitors do, each again after SCOUT_SCAN_DAYS. Reads public pages only, as "
+                    "their sites allow, and makes at most two findings a scan. Off when SCOUT_SCANS "
+                    "is false.",
+        # Away from the overnight batch (1:30) and the looks that start at 5:10
+        trigger=lambda tz: CronTrigger(hour=4, minute=40, timezone=tz),
+        # It begins nothing new after 35 minutes, and is given up after 55 (MOST_SECONDS)
+        run=scout_scans, timeout_seconds=3600, grace_seconds=2 * 3600, module="scout", quiet=True),
+    JobSpec(
         id="reuse-check", name="Reuse registry",
         description="Puts the known cross-project patterns in the reuse registry, finds where each "
                     "project has one, and checks that what the entries point to is still there. "
@@ -450,6 +470,15 @@ JOBS = (
         # Early, so that it is there for the day. Only APEX's own tables are read
         trigger=lambda tz: CronTrigger(hour=6, minute=20, timezone=tz),
         run=kill_scores, timeout_seconds=300, module="oracle", quiet=True),
+    JobSpec(
+        id="ventures-promotion", name="Promotion suggestions",
+        description="Has the local model draft how a live project could be promoted, one draft a week "
+                    "for each at most. A draft waits for Hunter's OK (outreach, L2) and nothing is sent. "
+                    "Waits for another day while APEX is paused or the GPU is held; off when "
+                    "VENTURES_PROMOTION is false.",
+        trigger=lambda tz: CronTrigger(hour=9, minute=0, timezone=tz),
+        # Two answers a project at most, each 185 s (src/llm.py) after its turn on the GPU
+        run=ventures_promotion, timeout_seconds=60 * 60, grace_seconds=6 * 3600, quiet=True),
     JobSpec(
         id="semantic-index", name="Semantic search index",
         description="Indexes new and changed findings, notes, tasks and other items for semantic "

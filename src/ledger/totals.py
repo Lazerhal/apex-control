@@ -94,6 +94,16 @@ def _number(value) -> float | None:
     return number if math.isfinite(number) else None
 
 
+async def whole_accounts(db, now: datetime) -> set[tuple[str, str]]:
+    """The income accounts (source, account) read whole for the last MONTH_DAYS days and up to
+    INCOME_FRESH ago."""
+    month_ago = now - timedelta(days=MONTH_DAYS)
+    return {(s.source, s.account) for s in await db.scalars(select(IncomeSource))
+            if s.read_through is not None and s.read_through >= now - INCOME_FRESH
+            and (s.backfilled_at is not None
+                 or (s.backfill_until is not None and s.backfill_until <= month_ago))}
+
+
 async def _income_known(db, now: datetime) -> set[uuid.UUID]:
     """The projects whose income Ledger reads: a US dollar record at any time, and every account
     of theirs read whole for the last MONTH_DAYS days and up to INCOME_FRESH ago: those a key is
@@ -120,10 +130,7 @@ async def _income_known(db, now: datetime) -> set[uuid.UUID]:
             needed.setdefault(pid, set()).add((source, account))
     if not seen:
         return set()
-    whole = {(s.source, s.account) for s in await db.scalars(select(IncomeSource))
-             if s.read_through is not None and s.read_through >= now - INCOME_FRESH
-             and (s.backfilled_at is not None
-                  or (s.backfill_until is not None and s.backfill_until <= month_ago))}
+    whole = await whole_accounts(db, now)
     # With none of its accounts read any more Ledger knows nothing of its income now
     return {pid for pid, accounts in seen.items()
             if accounts & whole and needed.get(pid, set()) <= whole}
