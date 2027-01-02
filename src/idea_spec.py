@@ -199,13 +199,15 @@ def earlier(idea: Idea) -> list[Version]:
     return [_version(one, one["text"]) for one in reversed(_state(idea)["earlier"])]
 
 
+def stands(idea: Idea) -> dict | None:
+    """Who approved the current version and when, whatever the idea's status is now."""
+    now, given = current(idea), _state(idea)["approved"]
+    return given if now and isinstance(given, dict) and given.get("version") == now.number else None
+
+
 def approval(idea: Idea) -> dict | None:
     """Who approved the current version and when, or None while it isn't approved."""
-    now, given = current(idea), _state(idea)["approved"]
-    if (idea.status != SPEC_APPROVED or now is None or not isinstance(given, dict)
-            or given.get("version") != now.number):
-        return None
-    return given
+    return stands(idea) if idea.status == SPEC_APPROVED else None
 
 
 def approved(idea: Idea) -> Version | None:

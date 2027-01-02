@@ -375,6 +375,49 @@ ones, dimmed and still not counted, each with Unhide (`/forge unhide KEY-n`). On
 shows again by itself. `POST /api/change-requests/{ref}/hide` and `/unhide`;
 `GET /api/change-requests?include_hidden=true` lists them too.
 
+## Prototype scorecard
+
+How a new build turned out (original plan §12.11), on five lines from 1 to 10, where higher is better:
+leverage, quality, speed, monetization and maintainability. It is under the projects on the Projects page
+and at `GET /api/prototype-scores`; press The five lines for what each value rests on. A new build is a
+project whose main branch had its first commit at most 90 days ago, as its checkout on this PC says. The
+day it came into APEX says nothing about that. Parked and retired projects and plain ideas have none.
+
+| Line | Points for |
+|---|---|
+| Leverage | 6: known parts (the reuse registry's patterns) that another of your projects has too, all from three on. 4: parts of it that are in the reuse registry, all from two on |
+| Quality | 5: no critical or high problem open and nothing hosted down (2.5 less for each critical one or part down, 1 for each high one). 5: the checks on its main branch pass |
+| Speed | 10: live within 14 days of its first commit, none from 90. Until it is live the days so far count, once there are more than 14, for 6 at most |
+| Monetization | 6, once it is live or earns: it earned something in 30 days (4), and that covers its costs. 4: its code takes payment or has affiliate links (2 when only its documents name a way to earn). Left out for infrastructure and governed systems |
+| Maintainability | 4: how complete its documents are, one less for each that its code left behind. 3: a test file for every ten code files. 3: three outside services at most, none left at ten |
+
+The score is the average of the lines times 10. From 70 the build went well, from 45 it is mixed, below
+that it needs work. With it comes one next step: what is broken now, or else what costs the most points.
+The plan names only the five lines, so the points and limits are a first choice, all of them in
+`src/prototype_rules.py`.
+
+**What isn't known** is said and never guessed: a line needs more than half of its points known, and the
+score three fifths of the lines, or there is only what is missing. A host that wasn't read lately, or that
+doesn't say whether a part is up, leaves that unknown too. APEX knows the day a project went live
+only when it looked at it at most two days before, and it forgets a day that was taken back within three:
+that was a mistake. Income that only the documents name may be an estimate, so it is said to be theirs and
+counts once the project is live. Findings about money, visitors, ideas or documents don't count for quality.
+What a daily finding only repeats (a part that is down, a failing check, a known issue) counts once.
+
+**Your own values.** Change on a line sets yours, which counts instead of the one worked out until you
+press Drop mine.
+
+The hourly `prototype-scores` job reads the main branches, with git and without fetching, and has the
+local model (never an outside one) put a new result into two sentences. A sentence is only kept when it
+is about lines that belong there and has no number, no judgment and no word of substance that isn't in
+their facts; without one, or once those facts have changed, the plain summary is all there is. Nothing
+here changes a project.
+
+    .venv/bin/python -m src.prototype_score               # every new build; saves nothing
+    .venv/bin/python -m src.prototype_score DCL           # one project, new or not
+    .venv/bin/python -m src.prototype_score DCL --words   # the same, worded by the local model
+    .venv/bin/python -m src.prototype_score --save        # what the job does, now
+
 ## Google (Calendar and Gmail, read-only)
 
 `src/integrations/google.py` reads Google Calendar and Gmail with the scopes
@@ -667,7 +710,7 @@ decide - Log a decision: /decide KEY what because why, or /decide KEY for the on
 summary - Last handoff, documents score and open tasks: /summary KEY
 missing - What a project's documents still lack: /missing KEY
 idea - Log an idea: /idea your idea; /idea ref for what is known of one
-build - Ideas, or a build spec for one: /build, or /build ref
+build - Where each idea stands: /build; go on with one, from a spec to its first build: /build ref
 recommend - Open findings: /recommend or /recommend KEY; /recommend ref status marks one
 weekly - What happened in the last 7 days: /weekly, or /weekly days
 friction - What keeps getting in the way: /friction, or /friction KEY text to log something
@@ -719,7 +762,8 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   opened, merged and failed, and new findings; then ideas logged, approval requests decided, and
   model calls with their cost. Nothing is written and no model is asked. `/weekly review` sends the last
   review Oracle wrote (Oracle's weekly review, above).
-- `/build` lists the ideas with their refs. `/build ref` files an `idea.to_spec` request (L2,
+- `/build` shows where every idea stands, its score and what comes next ("From an idea to a first build" and
+  "Idea scores", below). `/build ref` files an `idea.to_spec` request (L2,
   `POST /api/ideas/{id}/build`); once you approve it, the `idea-specs` job (every 5 minutes, two at
   a time, not while APEX is paused) asks the local model on this PC, never an outside one, for a
   short build spec, keeps it on the idea, marks the idea `spec_ready`, and Austin tells you.
@@ -727,8 +771,40 @@ a secret if someone sends a lone word, so do not paste secrets into the chat.
   gives none for (an error, a timeout, an empty answer) is tried again in the next rounds, 12 tries
   at most, then the request ends as failed without counting against `idea.to_spec`; so does one
   whose idea was deleted or moved on meanwhile. What you do with the spec then is under "An idea's
-  build spec", below. Scaffolding a repo from the spec (`idea.scaffold`, L3) comes with the idea
-  pipeline in Stage 6.
+  build spec", below, and the repo after that under "A repo from an approved spec".
+
+### From an idea to a first build
+
+An idea goes through these steps, and nothing goes on to the next one by itself: each has a gate that only
+you open (`src/idea_gates.py`).
+
+| Step | What you send | What it waits for |
+|---|---|---|
+| Idea | `/idea ...` | your answers to Austin's questions, if you like |
+| Spec | `/build ref` | `/approve`, then you read it: `/build ref approve 1` |
+| Repo and project | `/build ref repo` | `/approve`, and `/confirm` with the code |
+| On GitHub | `/build ref repo github` | `/approve`, and `/confirm` with the code |
+| First build | `/build ref start` | `/approve`, then you merge the pull request |
+
+`/build` lists what waits for you first, each with its next command, then what APEX is working on, the
+backlog and what is built. The Ideas page says the same under each idea, and Wait for you counts them
+(`GET /api/idea-gates`). It is worked out from what each step keeps, so it is never behind.
+
+- **Not now:** `/build ref backlog` keeps an idea for later, `/build ref drop` lets it go (`rejected`; it
+  stays readable), and `/build ref resume` picks either up again, with the spec and the approval it had.
+  The Ideas page has a button for each. Setting an idea aside ends the requests and questions that were
+  open for it. `/build ref` on one in the backlog that has no spec yet asks for the spec right away. An
+  idea that became a project is past this: park the project.
+- **The first build:** `/build ref start` takes the first open task of the new project (`/build ref start
+  T-002` another one) and files a request that shows word for word what Forge would be told. It is a code
+  change, so L2 (`forge.code_change.first_build`), and it always waits for your OK, also if
+  `forge.code_change` ever moves up. Once you approve it, the `idea-scaffolds` job queues it like any `/forge`
+  within a minute (not while APEX is paused), unless the task or the project changed since you read it
+  (`src/first_build.py`). Forge opens a pull request, and from then on you use `/forge`. A build that failed
+  or was cancelled can be asked for again.
+- **Forge's own GitHub login** (`FORGE_GH_CONFIG_DIR`) doesn't see a new private repo by itself: invite that
+  account with write access on GitHub (the repo's Settings, Collaborators) before the first build, and
+  accept it there. Otherwise the build fails with git's reason, and you can ask again.
 
 ### /idea: idea intake
 
@@ -765,7 +841,7 @@ Once `/build ref` has drafted a spec, it waits for you, in Telegram and on the I
 idea, then Read the spec):
 
 - **Approve it:** `/build ref approve 2`, with the version you read, or Approve this version. The
-  idea is then `spec_approved`, and that is what the scaffold step starts from. Nothing else happens.
+  idea is then `spec_approved`, and that is what its repo starts from (below). Nothing else happens.
 - **Have it changed:** `/build ref redo <what to change>`, or Ask for another draft. That files an
   `idea.to_spec` request like the first one (L2, so `/approve` it); the local model then writes the
   spec again with that change and leaves the rest. Without a change it starts over from the idea as it
@@ -785,6 +861,48 @@ The local model works from the idea and, where they are there, from what you ans
 about it and from its score's explanation; never from another model's guesses. Everything is on the
 idea: the newest text in `structured_description`, the rest in `clarification_state` under `spec`. The
 page uses `/api/ideas/{id}/spec` (`src/api/routers/idea_specs.py`); only you can change or approve.
+
+### A repo from an approved spec
+
+Once you have approved a spec, `/build ref repo` works out the project it would become and files an
+`idea.scaffold` request that says exactly what will be made: the name, the project key, the type, the
+folder and every file (`src/scaffold.py`). The Ideas page does the same under Repo and project, and
+shows what is in each file. Nothing is made until you `/approve` it and `/confirm` the code (L3, and
+the type never moves up). About a minute later the `idea-scaffolds` job:
+
+- makes the folder in `~/repos` (`SCAFFOLD_DIR`), a git repo with the starter files in one commit;
+- registers the project in APEX, in planning, with the spec's first steps as its tasks;
+- links the idea to it (`promoted`), and Austin tells you.
+
+To choose something yourself, ask again with it; the new request replaces the one that waits:
+
+    /build 3fa2c1 repo key=QTR name=Quote tracker type=saas folder=quote-tracker
+
+What you read is what is made: the job works it out again and compares it with the text you approved.
+When the spec, the templates or anything else changed since, it makes nothing and says so, in Telegram and
+on the Ideas page. It never
+writes over a folder, a repo or a project key that is there. A try that fails takes away what it made and
+drops `idea.scaffold` to L1 like any failure (`/promote idea.scaffold` brings it back to L3); one that APEX
+was stopped in is cleared up and done again. While APEX is paused it waits. When you delete the project, the
+idea goes back to its approved spec and can become one again; the folder stays, and the next one
+is called `quote-tracker-2`.
+
+**GitHub** is a step of its own, for when you want it: `/build ref repo github` (or Put it on GitHub on the
+Ideas page) files a request (`idea.scaffold.github`, L3 too) for a new repo of the same name under
+`GITHUB_USERNAME`, always private, with the main branch as it is at that moment. It uses the `gh` login of
+the user the API runs as, which has to be allowed to make repos. If a repo of that name is there, or the
+folder has a remote already, APEX leaves it alone. Every version of every file that would go up is looked
+through for keys and passwords first. It deletes nothing on GitHub: when a push fails, Austin says what to
+look for. The repo's address goes into APEX, not into the files of the repo.
+
+**The files** (`src/scaffold_files.py`): `docs/` and `APEX.md` as Scribe writes them, filled in from the
+spec, with *Missing* where it says nothing; the spec itself in `docs/spec.md`; a `README.md`, `CLAUDE.md` and
+`.gitignore`; and whatever else the type's folder in apex-project-templates has, from the checkout in
+`~/repos/apex-project-templates` (`SCAFFOLD_TEMPLATES_DIR`) as it last got it from GitHub. In a template's
+Markdown, `[Project Name]`, `[repo]`, `[stage]` and the made-up APEX ID are filled in. The templates' own
+`APEX.md` and `docs/project-overview.md` are not used: they are in an older form that APEX can't read back,
+and the SaaS one states DIY Cutlist's facts. A file that looks like it holds a key or a password stops it.
+There is no code to start from yet: a template that gets some passes it on as it is.
 
 ### /friction: Oracle's friction log
 
@@ -818,6 +936,55 @@ There is no table for it and no setting: a report is a note on the project with 
 for a public repo), and a mark is a `friction.marked` event. No model reads anything. Oracle's
 daily look (Daily findings, below) reads this list (`friction_log()`) for what keeps coming back.
 
+## Idea scores
+
+Every idea gets a score from 10 to 100, with a recommendation: build now, research more, backlog or
+reject (original plan §21). It shows on the Ideas page, factor by factor when you open an idea, and
+in `/build`'s list. The rules are plain code in `src/idea_rules.py`: ten factors, each from 1 to 10,
+where **higher is always better** (a 9 for complexity is a simple idea).
+
+| Factor | Weight | Factor | Weight |
+|---|---|---|---|
+| Time to MVP | 10 | Distribution potential | 15 |
+| Complexity | 10 | Maintenance burden | 10 |
+| Personal fit | 10 | Strategic fit | 10 |
+| Code reuse potential | 5 | Monetization likelihood | 15 |
+| Cost to validate | 10 | Personal life improvement | 5 |
+
+The score is the weighted average times 10. From 62 it says build now; from 50 research more, or
+backlog when a test isn't cheap (cost to validate under 5); from 40 backlog; below that reject. The
+plan names the factors and the recommendations but no weights or limits: those are a first choice. To
+change them, edit `src/idea_rules.py` and raise `RULES` there; the next round works every score out
+again without asking the model.
+
+**Where the values come from.** The `idea-scores` job (every 5 minutes, three ideas at a time, not
+while APEX is paused) asks the local model on this PC, never an outside one, when an idea is new and
+when its text or your answers to Austin's questions change. While those questions are open it waits
+for them, an hour at most since the last change. A value only counts when it is a whole number from 1
+to 10, has a reason, and quotes words that really are in the idea (for code reuse and strategic fit,
+also in APEX's list of projects and reusable parts). Code checks that and does the maths.
+
+**What isn't known** stays unknown, never a middling 5. The score then comes from the factors that are
+known, and the explanation says between which scores it could land; when that could change the
+recommendation, it says research more and what to find out first. With less than 70 of the 100 points
+of weight known there is no score, only what is missing. An idea of fewer than 15 different words
+isn't sent to the model at all.
+
+**Your own values.** Open an idea, press The ten factors, then Change. Your value counts instead of the
+model's, also after Score again, until you press Drop mine. The model's suggestion stays beside it.
+
+Scoring is `idea.score`, L4: the scores APEX gives by itself are in the morning brief, several of them
+in one line, and each is on the Approvals page. It changes
+nothing else about the idea. An answer that can't be used is tried again in the next rounds, 6 times at
+most. When the model gives no answer at all (it is down, or too slow) the idea is tried again until it
+has its score: once an hour after the sixth time, and once a day after about a day. Austin then says
+which ideas have no score, in one message a day at most. The page says why, and Score again starts
+over. A promoted, archived, rejected or killed idea keeps the score it had.
+
+    .venv/bin/python -m src.idea_score               # every idea with its score
+    .venv/bin/python -m src.idea_score a1b2c3        # asks the model about one; saves nothing
+    .venv/bin/python -m src.idea_score a1b2c3 --save # the same, and keeps it
+
 ## Approvals
 
 Anything in APEX that wants to act on something you should know about files an approval request
@@ -846,10 +1013,10 @@ type back one level at once (L4 to L3, L2 to L1, and L3 to L1, never to L2, whic
 the confirm code) and Austin says so. A sub-type (`sentinel.restart.retry`) shares its parent's
 level and record. Only runs filed at the type's current level, since its last change, count: after
 20 clean ones in a row Austin offers to move it up one level, which only you can do:
-`/promote <type>`. Money, secrets, deploys, outreach, shutdown and reboot never move up, nor do
-types outside the master plan's table. The one exception: after a failure drops shutdown or
-reboot to L1, `/promote machine.shutdown` (or `machine.reboot`) brings it back to L3, with its
-confirm code, and never higher. The dashboard lists every type's level and clean runs
+`/promote <type>`. Money, secrets, deploys, outreach, shutdown, reboot and new repos never move up,
+nor do types outside the master plan's table. The one exception: after a failure drops shutdown,
+reboot or new repos to L1, `/promote machine.shutdown` (or `machine.reboot`, `idea.scaffold`) brings
+it back to L3, with its confirm code, and never higher. The dashboard lists every type's level and clean runs
 (`GET /api/approvals/levels`).
 
 A late or wrong code, or one sent from the other place (a Telegram code on the dashboard), ends

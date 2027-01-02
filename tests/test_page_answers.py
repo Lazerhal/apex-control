@@ -25,12 +25,13 @@ KEPT = DASHBOARD / "page-answers.json"
 WRITE = os.environ.get("PAGE_ANSWERS") == "write"
 # What the pages read. {id} is the first project's, or the idea's (url())
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
-/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/spec
-/api/ideas/{id}/spec/versions/{id} /api/events
+/api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/score /api/ideas/{id}/spec
+/api/ideas/{id}/spec/versions/{id} /api/ideas/{id}/repo /api/idea-gates /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
 /api/decisions /api/findings
-/api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts /api/reports
+/api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts
+/api/prototype-scores /api/reports
 /api/reuse /api/scout/reports /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
 /api/ventures /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
@@ -117,6 +118,13 @@ async def made_up(client, db) -> dict[str, str]:
     await db.execute("update projects set owner = 'Example Owner'")
     # The pages are pictured as if every time in the answers had passed
     await db.execute("update approval_requests set expires_at = null")
+    # A new build, and what the hourly job would have seen of it
+    day = datetime.now(timezone.utc).date()
+    await db.execute("update projects set metadata = coalesce(metadata, '{}') || $2 where id = $1", second["id"],
+                     json.dumps({"prototype": {"first": str(day - timedelta(days=40)), "commit": "a" * 40, "code": 24,
+                                               "tests": 2, "looked": str(day), "waiting": str(day),
+                                               "own": {"leverage": {"value": 8, "reason": "Two more blogs can use it"},
+                                                       "quality": {"value": 4, "reason": "It loses drafts"}}}}))
     return {"project": first["id"], "idea": idea["id"]}
 
 
