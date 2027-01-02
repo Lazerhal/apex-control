@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from src.api.routers.task_board import FINISHED_STATUSES
 from src.db.session import get_db
 from src.db.models import Project, Task, Idea, Recommendation, not_parked
 
@@ -13,8 +14,10 @@ async def get_summary(db: AsyncSession = Depends(get_db)):
     total_proj = await db.execute(select(func.count(Project.id)).where(Project.deleted_at.is_(None)))
     # A parked project still counts as a project (by_stage names it) and its costs are still
     # money spent; its tasks and findings are left out
+    # A task that is not done or cancelled counts as open, also with no status, as on the Tasks page
     live_tasks = select(func.count(Task.id)).join(Project, Task.project_id == Project.id).where(
-        Project.deleted_at.is_(None), not_parked(), Task.status == "open")
+        Project.deleted_at.is_(None), not_parked(),
+        Task.status.is_(None) | Task.status.not_in(FINISHED_STATUSES))
     open_tasks = await db.execute(live_tasks)
     critical_tasks = await db.execute(live_tasks.where(Task.priority == "critical"))
     new_ideas = await db.execute(select(func.count(Idea.id)).where(Idea.status == "new", Idea.deleted_at.is_(None)))

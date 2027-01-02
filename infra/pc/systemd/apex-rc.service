@@ -1,0 +1,15 @@
+[Unit]
+Description=APEX Claude Remote Control (tmux)
+After=network-online.target
+
+[Service]
+Type=forking
+User=lazerhal
+WorkingDirectory=/home/lazerhal/repos
+Environment=PATH=/home/lazerhal/.nvm/versions/node/v20.20.2/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/tmux -L apex-rc new-session -d -s apex-rc "claude remote-control"
+ExecStop=/usr/bin/tmux -L apex-rc kill-session -t apex-rc
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
