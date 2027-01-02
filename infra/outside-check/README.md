@@ -48,7 +48,7 @@ You have it when the new bot has sent you a test message and the last line says 
 sudo systemctl stop apex-signal.timer
 ```
 
-Wait for the 🔴 message, 15 to 20 minutes later. Then start it again, and the ✅ one follows within 10
+Wait for the 🔴 message, 10 to 20 minutes later. Then start it again, and the ✅ one follows within 10
 minutes:
 
 ```sh
