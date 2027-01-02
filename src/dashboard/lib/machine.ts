@@ -332,10 +332,10 @@ export function shownReadings(now: MachineNow): MachineReading[] {
   return now.sensors.filter(r => !unused.has(r.sensor));
 }
 
-// The line on the Fans card that says which were left out, so a fan that never worked is still named
+// The line under the readings that says which were left out, so a fan that never worked is still named
 export function unusedNote(now: MachineNow): string {
   const names = (now.unused_fans ?? []).map(s => describeSensor(s).label);
-  return names.length ? `Left out, because they never turned: ${names.join(', ')}.` : '';
+  return names.length ? `Fan plugs left out, because nothing on them ever turned: ${names.join(', ')}.` : '';
 }
 
 // True when a reading shows inside its percentage's detail line (detailOf) rather than on its own:

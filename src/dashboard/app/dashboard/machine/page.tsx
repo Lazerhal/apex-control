@@ -916,9 +916,6 @@ export default function MachinePage() {
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
                   {ago(g.readings.reduce((a, r) => (r.taken_at > a ? r.taken_at : a), g.readings[0].taken_at), loadedAt)}
                 </div>
-                {g.group === 'fans' && unusedNote(now) && (
-                  <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px', lineHeight: 1.5 }}>{unusedNote(now)}</div>
-                )}
               </div>
             ))}
             {windows && !windows.connected && (
@@ -931,6 +928,7 @@ export default function MachinePage() {
             )}
           </div>
         )}
+        {unusedNote(now) && <p style={{ fontSize: '11px', color: 'var(--text-muted)', margin: '8px 0 0', lineHeight: 1.5 }}>{unusedNote(now)}</p>}
       </Section>
 
       <Section title="History" note={data.hours > 24 * 7

@@ -210,6 +210,22 @@ async def test_fan_control_s_speeds_going_silent_is_one_thing(session, db, agent
         assert sum(bool(rule.pattern().match(sensor)) for rule in alerts.RULES) == 1
 
 
+async def test_a_board_fan_that_goes_silent_with_them_is_still_said(session, db, agent):
+    await turned(db, FAN, TOP)
+    agent.configs["normal"] = config(CPU_CURVE, fans=[fan("CPU fan", "CPU", "/lpc/nct6799d/0/control/1", rpm_sensor=FAN),
+                                                      fan("Top", "CPU", rpm_sensor=TOP)])
+    await switched(db, "normal", 100)
+    await ran(db, 60, 61)
+    await fan_check.look(session, NOW)
+    await sent_by_fan_control(db, 60, 21, 1)
+    await sent_by_fan_control(db, 20, 0, 0)
+    await db.execute("insert into machine_readings (taken_at, source, sensor, value) "
+                     "select now() - make_interval(mins => m), 'windows', $1, 900 from generate_series(21, 60) m", FAN)
+    got = await watched(session)
+    assert got["watch.silent.fan.cpu_fan.for_min"] >= 20 and got["watch.silent.fan_speeds.for_min"] >= 20
+    assert got["watch.silent.fan.top.for_min"] == 0
+
+
 async def test_closed_fan_control_is_said_as_that_and_it_has_time_to_start(session, db, agent):
     await turned(db, TOP)
     await ran(db, 60, 61)

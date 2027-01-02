@@ -236,7 +236,7 @@ describe('the fan curve check', () => {
     const r = sensor => ({ sensor, value: 0, unit: '', source: 'linux', taken_at: at(0) });
     const now = { sensors: [r('fan.cpu_fan.rpm'), r('fan.system_fan_1.rpm')], sources: [], alerts: [], unused_fans: ['fan.system_fan_1.rpm'] };
     assert.deepEqual(m.shownReadings(now).map(x => x.sensor), ['fan.cpu_fan.rpm']);
-    assert.equal(m.unusedNote(now), 'Left out, because they never turned: system fan 1.');
+    assert.equal(m.unusedNote(now), 'Fan plugs left out, because nothing on them ever turned: system fan 1.');
     assert.equal(m.unusedNote({ ...now, unused_fans: [] }), '');
     assert.equal(m.shownReadings({ ...now, unused_fans: undefined }).length, 2); // an API from before this
     assert.deepEqual(m.groupReadings([r('watch.warm.cpu.at_c'), r('fan.cpu_fan.rpm')]).flatMap(g => g.readings.map(x => x.sensor)), ['fan.cpu_fan.rpm']);
