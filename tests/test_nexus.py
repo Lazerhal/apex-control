@@ -1,6 +1,7 @@
 """The Nexus map (src/nexus.py, GET /api/nexus): which module an event goes from and to, each module's
 state in words, and how much the page may draw."""
 import ast
+import importlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -86,31 +87,33 @@ def test_no_dashboard_user_matches_nobody():
 
 
 def emitted_sources():
-    """(file, source) of every emit() in src whose source can be read off: a word, or a name the file
-    gives a word to."""
-    for path in Path("src").rglob("*.py"):
-        tree = ast.parse(path.read_text())
-        names = {}
-        for node in tree.body:
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    pairs = (zip(target.elts, node.value.elts) if isinstance(target, ast.Tuple)
-                             and isinstance(node.value, ast.Tuple) else [(target, node.value)])
-                    names.update({t.id: v.value for t, v in pairs
-                                  if isinstance(t, ast.Name) and isinstance(v, ast.Constant)})
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == "emit":
-                given = (node.args[1:2] or [k.value for k in node.keywords if k.arg == "source"] or [None])[0]
-                source = given.value if isinstance(given, ast.Constant) else names.get(getattr(given, "id", None))
-                if isinstance(source, str):
-                    yield str(path), source
+    """(file, source) of every event that src writes. The source is None where only running the code tells."""
+    for path in sorted(Path("src").rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+            given = [k.value for k in node.keywords if k.arg == "source"]
+            if name == "emit":
+                given = node.args[1:2] or given or [ast.Constant(None)]
+            elif name != "Event" or not given:
+                continue
+            try:  # a word, or a name the file has for one
+                module = importlib.import_module(".".join(path.with_suffix("").parts))
+                source = eval(ast.unparse(given[0]), dict(vars(module)))
+            except (NameError, AttributeError):
+                source = None
+            yield path.as_posix(), source
 
 
 def test_every_part_that_writes_events_is_known():
     """A new source of events has to be put on the map: in SOURCES, or in OUTSIDE if it is no module."""
     found = set(emitted_sources())
     assert {"scheduler", "forge_worker", "scribe", "api"} <= {source for _, source in found}
-    assert [x for x in sorted(found) if x[1] not in nexus.SOURCES and x[1] not in nexus.OUTSIDE] == []
+    assert [x for x in found if x[1] and x[1] not in nexus.SOURCES and x[1] not in nexus.OUTSIDE] == []
+    # Where the source is given by the caller. Another file here needs a look: can the map know its sources?
+    assert {path for path, source in found if source is None} == {
+        "src/events.py", "src/api/routers/events.py", "src/findings_ingest/store.py"}
 
 
 def test_every_module_named_is_on_the_map():

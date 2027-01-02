@@ -265,6 +265,17 @@ describe('startLive', () => {
     assert.equal(h.maps.length, 1);
   });
 
+  test('a load that fails when the stream opens is said too, once', async () => {
+    let fail = false;
+    const h = live({ load: () => (fail ? Promise.reject(new Error('down')) : Promise.resolve(mapOf())) });
+    await tick();
+    fail = true;
+    h.sources[0].onopen();
+    await tick();
+    assert.equal(h.errors.length, 1);
+    assert.equal(h.statuses.at(-1), 'reconnecting');
+  });
+
   test('stopping ends everything', async () => {
     const h = live();
     await tick();

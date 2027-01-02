@@ -168,8 +168,7 @@ export function startLive(deps: LiveDeps): () => void {
   let again = false;
 
   const refreshQuietly = () => {
-    const mine = round;
-    refresh().catch(e => { if (mine === round) deps.onError(e); });
+    refresh().catch(() => {}); // already said
   };
   // Asks for the map in a moment. Every request but the first two of a start comes through here, so they
   // are RING_MS apart at least, however fast or slow the answers are
@@ -198,7 +197,11 @@ export function startLive(deps: LiveDeps): () => void {
       seen = new Set(map.recent.map(t => t.seq));
       deps.onMap(map, trips);
     };
-    const current: Promise<void> = run().finally(() => {
+    const current: Promise<void> = run().catch(e => {
+      // Said here, whoever asked. The stream opens again after a failure
+      if (mine === round) deps.onError(e);
+      throw e;
+    }).finally(() => {
       if (mine !== round) return;
       loading = null;
       if (again) knock();
