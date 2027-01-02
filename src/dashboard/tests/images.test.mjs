@@ -88,10 +88,15 @@ describe('the list, before it is read again', () => {
     const after = images.withAsked(before, [before.images[0], item('c', 'GGD')], 'GGD');
     assert.deepEqual([after.waiting, after.total, after.images.length], [before.waiting + 1, 3, 3]);
   });
-  test('counts what its filter hides as waiting, and does not show it', () => {
+  test('does not show what its filter hides, nor count it when a load may have done so', () => {
     const after = images.withAsked(before, [item('c', null)], 'GGD');
-    assert.deepEqual([after.waiting, after.total, after.images.length], [2, 2, 2]);
+    assert.deepEqual([after.waiting, after.total, after.images.length], [1, 2, 2]);
+    assert.equal(images.withAsked({ ...before, waiting: 0 }, [item('c', null), item('d', null)], 'GGD').waiting, 2);
     assert.equal(images.withAsked(before, [item('c', null)], 'all').images[0].id, 'c');
+  });
+  test('only a list that shows what was asked for ends the word about it', () => {
+    assert.deepEqual([['all', ''], ['all', 'GGD'], ['GGD', 'GGD'], ['GGD', ''], ['GGD', 'DCL']]
+      .map(([filter, project]) => images.shows(filter, project)), [true, true, true, false, false]);
   });
   test('loses what was deleted', () => {
     assert.deepEqual(images.withoutDeleted(before, 'b'), { ...before, waiting: 0, total: 1, images: [before.images[1]] });

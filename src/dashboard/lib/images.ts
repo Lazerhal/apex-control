@@ -75,13 +75,20 @@ export function formOf(image: Pick<ImageItem, 'prompt' | 'project' | 'shape'>): 
   return { prompt: image.prompt, project: image.project?.key ?? '', shape: image.shape, count: 1 };
 }
 
+// Whether a list filtered by this ("all" or a project's key) has the images of a project ('': of none)
+export function shows(filter: string, project: string): boolean {
+  return filter === 'all' || filter === project;
+}
+
 // The list with what the API just said was asked for, or was deleted: it holds whether or not the next
 // load works. filter: what the list is filtered by, "all" or a project's key
 export function withAsked(list: ImageList, asked: ImageItem[], filter: string): ImageList {
   const known = new Set(list.images.map(i => i.id));
   const fresh = asked.filter(i => !known.has(i.id)); // a load can have brought them before the answer
-  const added = fresh.filter(i => filter === 'all' || i.project?.key === filter).reverse();
-  return { ...list, waiting: list.waiting + fresh.length, total: list.total + added.length, images: [...added, ...list.images] };
+  const added = fresh.filter(i => shows(filter, i.project?.key ?? '')).reverse();
+  // Of one that the filter hides, nothing says whether the count has it already: at least these wait
+  const waiting = added.length === fresh.length ? list.waiting + fresh.length : Math.max(list.waiting, asked.length);
+  return { ...list, waiting, total: list.total + added.length, images: [...added, ...list.images] };
 }
 
 export function withoutDeleted(list: ImageList, id: string): ImageList {
