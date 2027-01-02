@@ -214,6 +214,9 @@ class Settings(BaseSettings):
     # none are taken. MACHINE_ALERTS=false keeps the readings and sends no alerts
     machine_monitor: bool = True
     machine_alerts: bool = True
+    # The fan curve check every 15 minutes and the watch over the cooling every minute
+    # (src/machine/fan_check.py, fan_watch.py). They only look and tell. false: neither runs
+    fan_check: bool = True
     # The disks to read, as paths, comma separated (e.g. "/,/mnt/f")
     machine_disks: str = "/"
     # The Windows-side agent, Morpheus (windows/morpheus_agent, src/machine/morpheus.py). Its own

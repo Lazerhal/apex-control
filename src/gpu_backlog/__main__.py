@@ -5,6 +5,9 @@
     .venv/bin/python -m src.gpu_backlog check --claude    # one to Claude too: paid, 5 cents at most
     .venv/bin/python -m src.gpu_backlog run               # its work now, whatever the hour
 
+With GPU_BACKLOG=false, run does nothing and says so: the setting is the off switch for all of this work.
+For one time only, put GPU_BACKLOG=true in front of the command.
+
 run stops like the nightly job does once something else wants the GPU. From a shell it can't see what
 runs in the API's own queue, only its holds, /pause and how busy the card is.
 """
@@ -110,6 +113,10 @@ async def _check_claude(settings) -> int:
 
 
 async def run(settings) -> int:
+    if not settings.gpu_backlog:
+        print("The GPU backlog is off (GPU_BACKLOG=false), so nothing was run. To run it this once:\n"
+              "GPU_BACKLOG=true .venv/bin/python -m src.gpu_backlog run")
+        return 1
     print("Working. Ctrl+C stops it: what is done is kept.")
     done = await run_round(settings, any_hour=True)
     for line in (*done.done, *done.notes):
