@@ -763,28 +763,30 @@ async def test_the_trial_needs_a_login(anon):
 
 def test_the_allowance_used_over_a_new_period():
     assert grok_trial._allowance_used([
-        {"allowance_before": 40, "allowance_after": 3, "alone": True},
-        {"allowance_before": 3, "allowance_after": 3.065, "alone": True},
-        {"allowance_before": 5, "allowance_after": 20, "alone": False},  # a review ran too
-        {"allowance_before": 5, "allowance_after": None, "alone": True}, {}]) == (3.06, 2)
+        {"allowance_before": 40, "allowance_after": 3}, {"allowance_before": 3, "allowance_after": 3.065},
+        {"allowance_before": 5, "allowance_after": None}, {}]) == (3.06, 2)
     assert grok_trial._allowance_used([{}]) == (None, 0)
 
 
-@pytest.mark.parametrize("review,used,jobs", [(False, 2.5, 1), (True, None, 0)])
-async def test_what_a_job_used_is_read_later(client, apx, worker, lane, db, review, used, jobs):  # noqa: F811
+# When a review ended, in minutes from the later reading, and how many it took
+@pytest.mark.parametrize("ended,took,used,jobs", [
+    (None, 0, 2.5, 1), (-60, 5, 2.5, 1), (0, 1, None, 0), (5, 10, None, 0), (20, 10, 2.5, 1)])
+async def test_what_a_job_used_is_read_later(client, apx, worker, lane, db, ended, took, used, jobs):  # noqa: F811
     async def readings():
         return [e["payload"] for e in await worker_events(db) if e["kind"] == "forge.grok_allowance"]
     await run_grok(client, worker, db)
     await worker.run_once()
     assert await readings() == [] and len(lane.calls("allowance")) == 1  # its figure has not moved yet
-    if review:
-        await db.execute("insert into model_runs (id, task_type, model, provider, routing_class) "
-                         "values (gen_random_uuid(), 'grok.review', 'grok', 'xai', 'plan')")
     worker.allowance_due.at = 0
     await worker.run_once()
     await worker.run_once()
     (reading,) = await readings()
-    assert (reading["allowance_before"], reading["allowance_after"], reading["alone"]) == (10, 12.5, not review)
+    assert (reading["allowance_before"], reading["allowance_after"]) == (10, 12.5)
+    if ended is not None:
+        await db.execute("insert into model_runs (id, task_type, model, provider, routing_class, duration_ms, created_at) "
+                         "select gen_random_uuid(), 'grok.review', 'grok', 'xai', 'plan', $1, "
+                         "created_at + $2 * interval '1 minute' from events where kind = 'forge.grok_allowance'",
+                         took * 60_000, ended)
     trial = (await client.get(f"{URL}/grok-trial")).json()
     assert (trial["allowance_used"], trial["allowance_jobs"]) == (used, jobs)
 

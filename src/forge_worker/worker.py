@@ -721,12 +721,9 @@ class Worker:
             return
         self.allowance_due = None  # once, also if it fails
         after = (await grok.read_allowance(due.program))[0]
-        async with self.sessions() as session:
-            runs = await session.scalar(select(func.count()).select_from(ModelRun).where(
-                ModelRun.provider == "xai", ModelRun.created_at >= due.began))
-        # Grok's reviews use the same allowance, and its figure does not say which run used what
+        # Since when: src/grok_trial.py leaves the job out if anything else used Grok meanwhile
         await self.event("forge.grok_allowance", due.job, allowance_before=due.before.used,
-                         allowance_after=after and after.used, alone=runs <= 1)
+                         allowance_after=after and after.used, since=due.began.isoformat())
 
     async def grok_jobs_problem(self) -> str | None:
         """Why no Grok job may start now, or None: as many as a week may have ran in the last 7 days."""
