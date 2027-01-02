@@ -189,6 +189,11 @@ async def ledger_income() -> None:
     raise_if_failed(await sync_all())
 
 
+async def scout_scans() -> str | None:
+    from src.scout.scans import run_job
+    return await run_job()
+
+
 async def reuse_check() -> None:
     from src.reuse.check import run_job
     await run_job()
@@ -362,6 +367,16 @@ JOBS = (
         trigger=lambda tz: IntervalTrigger(minutes=30, timezone=tz),
         run=service_ingest, timeout_seconds=10 * 60, grace_seconds=30 * 60, module="sentinel",
         quiet=True),
+    JobSpec(
+        id="scout-scans", name="Scout's scans",
+        description="At most one scan a day: where a live project's audience is, or what its "
+                    "competitors do, each again after SCOUT_SCAN_DAYS. Reads public pages only, as "
+                    "their sites allow, and makes at most two findings a scan. Off when SCOUT_SCANS "
+                    "is false.",
+        # Away from the overnight batch (1:30) and the looks that start at 5:10
+        trigger=lambda tz: CronTrigger(hour=4, minute=40, timezone=tz),
+        # It begins nothing new after 35 minutes, and is given up after 55 (MOST_SECONDS)
+        run=scout_scans, timeout_seconds=3600, grace_seconds=2 * 3600, module="scout", quiet=True),
     JobSpec(
         id="reuse-check", name="Reuse registry",
         description="Puts the known cross-project patterns in the reuse registry, finds where each "
