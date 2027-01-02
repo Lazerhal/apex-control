@@ -211,7 +211,7 @@ async def test_forge_grok_queues_for_grok_and_shows_the_trial(api, apx, db):
     await bot.cmd_forge(update, SimpleNamespace(args=None))
     assert "0 of 1 jobs finished" in replies[0] and "Rescued" not in replies[0]
     assert "Failed before Grok started, not counted: 1" in replies[0]
-    assert "Allowance used: Grok did not say" in replies[0] and "after v1" not in replies[0]
+    assert "Allowance used: not measured yet" in replies[0] and "after v1" not in replies[0]
 
 
 def test_the_trial_text_says_when_to_stop():
@@ -220,11 +220,11 @@ def test_the_trial_text_says_when_to_stop():
         "jobs": 7, "finished": 6, "waiting": 0, "in_review": 1, "merged": 5, "merged_with_help": 2,
         "merged_unknown": 1, "failed": 1, "cut_off": 1, "not_started": 0, "closed": 0, "rescued": 3, "judged": 5,
         "over_limit": True, "runs": 7,
-        "input_tokens": 1_000_000, "output_tokens": 50_000, "allowance_used": 12.5})
+        "input_tokens": 1_000_000, "output_tokens": 50_000, "allowance_used": 12.5, "allowance_jobs": 4})
     assert "Merged as Grok wrote it: 2" in text and "could not check who fixed what: 1" in text
     assert "Rescued: 3 of 5" in text and "before Grok started" not in text
     assert "Cut off by a restart of the worker, not counted: 1" in text
-    assert "about 12.5% of a period, 1,050,000 tokens in 7 runs" in text and "More than 3 in 10" in text
+    assert "about 12.5% of a period for the 4 measured. Tokens: 1,050,000 in 7 runs" in text and "More than 3 in 10" in text
 
 
 @pytest.mark.parametrize("text", ["/forge", "/forge APX", "/forge APX   ", "/forge ZZZ Add a thing",

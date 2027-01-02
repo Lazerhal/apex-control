@@ -190,7 +190,7 @@ async def test_builds_a_request_into_a_pr(client, apx, worker, lane, repo, setti
     assert "Nothing was run" in pr["body"] and "Grok does not review this PR" in pr["body"]
     assert "What Grok did" in pr["body"] and "Claude" not in pr["body"]
     (finished,) = [e for e in await worker_events(db) if e["kind"] == "forge.grok_finished"]
-    assert (finished["payload"]["allowance_before"], finished["payload"]["allowance_after"]) == (10, 12.5)
+    assert finished["payload"]["allowance_before"] == 10 and len(lane.calls("allowance")) == 1
     run = await db.fetchrow("select * from model_runs")
     assert (run["task_type"], run["provider"], run["model"], run["routing_class"], run["status"]) == (
         "forge.grok", "xai", "grok-5", "plan", "ok")
@@ -263,7 +263,7 @@ async def test_without_a_reserve_only_the_weekly_limit_holds(client, apx, worker
     settings.grok_reserve_percent = 0
     assert (await run_grok(client, worker, db))["status"] == "review"
     (finished,) = [e for e in await worker_events(db) if e["kind"] == "forge.grok_finished"]
-    assert finished["payload"]["allowance_before"] is None and finished["payload"]["allowance_after"] is None
+    assert finished["payload"]["allowance_before"] is None and worker.allowance_due is None
     settings.grok_jobs_per_week = 1
     await new_cr(client, text="Another", model="grok")
     await worker.run_once()
@@ -596,14 +596,12 @@ async def test_a_token_in_its_last_message_is_not_in_the_title(client, apx, work
 
 
 async def test_a_job_cancelled_as_grok_ends_gets_no_pr(client, apx, worker, lane, repo, db, monkeypatch):  # noqa: F811
-    real, asked = grok.read_allowance, []
+    real = worker.log_model_run
 
-    async def cancelled_meanwhile(*args):
-        asked.append(args)
-        if len(asked) == 2:  # the check after the run
-            await db.execute("update change_requests set status = 'cancelled'")
-        return await real(*args)
-    monkeypatch.setattr(grok, "read_allowance", cancelled_meanwhile)
+    async def cancelled_meanwhile(*args, **kwargs):  # right after the run
+        await db.execute("update change_requests set status = 'cancelled'")
+        await real(*args, **kwargs)
+    monkeypatch.setattr(worker, "log_model_run", cancelled_meanwhile)
     assert (await run_grok(client, worker, db))["status"] == "cancelled"
     assert created(lane) == [] and git("branch", "--list", "forge/*", cwd=repo["origin"]) == ""
 
@@ -640,7 +638,9 @@ def test_what_a_change_may_hold():
 
 @pytest.mark.parametrize("name", [
     "README.md", "infra/searxng/README.md", "src/api/routers/ideas.py", "src/api/routers/findings.py",
-    "tests/test_task_board.py", "src/dashboard/lib/ideas.ts", "src/dashboard/tests/event-feed.test.mjs"])
+    "tests/test_task_board.py", "src/dashboard/lib/ideas.ts", "src/dashboard/tests/event-feed.test.mjs",
+    "src/dashboard/app/dashboard/page.tsx", "src/dashboard/app/dashboard/projects/[id]/page.tsx",
+    "src/dashboard/components/activity-feed.tsx"])
 def test_files_it_may_change(name):
     assert may_change(name)
 
@@ -649,7 +649,12 @@ def test_files_it_may_change(name):
     ".github/workflows/tests.yml", "src/auth.py", "tests/test_auth.py", "src/approvals.py", "src/config.py",
     "src/api/routers/approvals.py", "src/api/routers/costs.py", "src/api/routers/ledger.py", "src/ledger/stripe.py",
     "src/dashboard/lib/costs.ts", "src/dashboard/lib/ledger.ts", "src/dashboard/lib/api.ts",
-    "src/dashboard/lib/approvals.ts", "src/dashboard/app/login/page.tsx", "src/dashboard/app/dashboard/ideas/page.tsx",
+    "src/dashboard/lib/approvals.ts", "src/dashboard/app/login/page.tsx", "src/dashboard/app/dashboard/layout.tsx",
+    *(f"src/dashboard/app/dashboard/{page}/page.tsx" for page in (
+        "approvals", "costs", "forge", "images", "machine", "reports", "scout", "ventures", "new")),
+    "src/dashboard/app/dashboard/costs/ledger-section.tsx", "src/dashboard/app/dashboard/ideas/gate-section.tsx",
+    "src/dashboard/app/dashboard/projects/[id]/removal-section.tsx", "src/dashboard/components/sidebar.tsx",
+    "src/dashboard/components/shop-desk.tsx", "src/dashboard/app/api/proxy/[...path]/route.ts",
     "src/dashboard/package.json", "src/db/models.py", "src/db/migrations/versions/x.py", "src/grok_guard.py",
     "src/grok_review.py", "src/forge_worker/grok.py", "tests/test_forge_grok.py", "tests/conftest.py",
     "src/machine/power.py", "src/telegram_bot/bot.py", ".env.example", "requirements.txt", "CLAUDE.md",
@@ -703,7 +708,7 @@ async def test_a_merged_job_counts_who_wrote_it(client, apx, worker, lane, repo,
     trial = (await client.get(f"{URL}/grok-trial")).json()
     assert (trial["merged"], trial["merged_with_help"], trial["rescued"]) == (1, helped, helped)
     assert trial["merged_unknown"] == (1 if others is None else 0)
-    assert trial["allowance_used"] == 2.5 and trial["runs"] == 1 and trial["over_limit"] is False
+    assert trial["allowance_used"] is None and trial["runs"] == 1 and trial["over_limit"] is False
 
 
 async def happened(db, kind, number, **payload):
@@ -757,9 +762,42 @@ async def test_the_trial_needs_a_login(anon):
 
 
 def test_the_allowance_used_over_a_new_period():
-    assert grok_trial._allowance_used([{"allowance_before": 40, "allowance_after": 3},
-                                       {"allowance_before": 3, "allowance_after": 5.25}, {}]) == 5.2
-    assert grok_trial._allowance_used([{}]) is None
+    assert grok_trial._allowance_used([
+        {"allowance_before": 40, "allowance_after": 3, "alone": True},
+        {"allowance_before": 3, "allowance_after": 3.065, "alone": True},
+        {"allowance_before": 5, "allowance_after": 20, "alone": False},  # a review ran too
+        {"allowance_before": 5, "allowance_after": None, "alone": True}, {}]) == (3.06, 2)
+    assert grok_trial._allowance_used([{}]) == (None, 0)
+
+
+@pytest.mark.parametrize("review,used,jobs", [(False, 2.5, 1), (True, None, 0)])
+async def test_what_a_job_used_is_read_later(client, apx, worker, lane, db, review, used, jobs):  # noqa: F811
+    async def readings():
+        return [e["payload"] for e in await worker_events(db) if e["kind"] == "forge.grok_allowance"]
+    await run_grok(client, worker, db)
+    await worker.run_once()
+    assert await readings() == [] and len(lane.calls("allowance")) == 1  # its figure has not moved yet
+    if review:
+        await db.execute("insert into model_runs (id, task_type, model, provider, routing_class) "
+                         "values (gen_random_uuid(), 'grok.review', 'grok', 'xai', 'plan')")
+    worker.allowance_due.at = 0
+    await worker.run_once()
+    await worker.run_once()
+    (reading,) = await readings()
+    assert (reading["allowance_before"], reading["allowance_after"], reading["alone"]) == (10, 12.5, not review)
+    trial = (await client.get(f"{URL}/grok-trial")).json()
+    assert (trial["allowance_used"], trial["allowance_jobs"]) == (used, jobs)
+
+
+async def test_a_failed_later_reading_holds_nothing_up(client, apx, worker, lane, db, monkeypatch):  # noqa: F811
+    await run_grok(client, worker, db)
+
+    async def broken(*_):
+        raise OSError("gone")
+    monkeypatch.setattr(grok, "read_allowance", broken)
+    worker.allowance_due.at = 0
+    await new_cr(client, text="Something else")
+    assert await worker.run_once() is True and worker.allowance_due is None
 
 
 # ── The check by hand ─────────────────────────────────────────────

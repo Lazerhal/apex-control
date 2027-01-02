@@ -40,6 +40,9 @@ GROK_MODEL = "grok"  # built by the Grok lane (see grok.py)
 SUPPORTED_MODELS = frozenset({"claude", LITE_MODEL, GROK_MODEL})
 GROK_TASK_TYPE = "forge.grok"  # in model_runs
 GROK_STARTED = "forge.grok_started"  # in events
+# Grok's own figure for the allowance does not move right after a job: in the trial's seven jobs it
+# read the same just before and just after each one
+ALLOWANCE_SETTLES_SECONDS = 600
 MAX_ERROR_LENGTH = 4000
 MAX_CLAUDE_MD_LENGTH = 50_000
 # The only MCP configuration Claude gets: no servers
@@ -131,6 +134,16 @@ class Job:
         return {"change_request_id": str(self.id), "key": self.key, **extra}
 
 
+@dataclass
+class AllowanceDue:
+    """A Grok job whose use of the allowance is still to be read."""
+    job: Job
+    program: str
+    before: grok.Allowance
+    began: datetime
+    at: float  # time.monotonic()
+
+
 class Worker:
     def __init__(self, settings: WorkerSettings, engine: AsyncEngine):
         self.settings = settings
@@ -140,6 +153,7 @@ class Worker:
         self.paused = False  # whether the last claim found APEX paused (/pause), to log changes once
         self.cleanup_problems: dict[str, str] = {}  # key -> why its cleanup last failed
         self.cleanup_retry_at: dict[str, float] = {}  # key -> time.monotonic() to try again
+        self.allowance_due: AllowanceDue | None = None  # the last Grok job's use, still to be read
 
     # ── The loop ──────────────────────────────────────────────────
 
@@ -231,6 +245,10 @@ class Worker:
                 except Exception as e:  # nor must a cleanup that went wrong
                     logger.warning("Forge worker could not clean up after cancelled requests: %s",
                                    type(e).__name__)
+                try:
+                    await self.read_allowance_used()
+                except Exception as e:  # nor a figure that is only for the trial's count
+                    logger.warning("Forge worker could not read what a Grok job used: %s", type(e).__name__)
                 job = await self.claim()
                 if job is None:
                     return False
@@ -671,7 +689,7 @@ class Worker:
             await self.finish(job, "failed", "Grok's start could not be recorded, so it was not started; "
                                              "queue the request again")
             return
-        run, started = grok.GrokRun(key=login["key"]), time.monotonic()
+        run, started, began = grok.GrokRun(key=login["key"]), time.monotonic(), datetime.now(timezone.utc)
         try:
             await grok.start(s, run, login, job.worktree, limit, lambda: self.wait_until_not_building(job),
                              grok.prompt(job.key, job.project_key, job.text, rules))
@@ -683,16 +701,32 @@ class Worker:
             finally:
                 await self.log_model_run(job, run, started, provider="xai",
                                          model=run.model or s.grok_model or "grok", routing_class=ON_A_PLAN)
-        after = (await grok.read_allowance(program))[0] if before else None
+        self.allowance_due = AllowanceDue(job, program, before, began,
+                                          time.monotonic() + ALLOWANCE_SETTLES_SECONDS) if before else None
         await self.event("forge.grok_finished", job, "ok" if run.succeeded else "error",
                          turns_used=run.turns, timed_out=run.timed_out, stopped_because=run.stopped,
                          exit_code=run.exit_code, allowance_before=before and before.used,
-                         allowance_after=after and after.used, allowance_ends=before and before.ends)
+                         allowance_ends=before and before.ends)
         if (status := await self.current_status(job)) != "building":
             # Cancelled while Grok was finishing: no PR for it. finish() leaves its status alone
             await self.finish(job, "failed", f"the request became {status} before its change was published")
             return
         await self.conclude(job, run, limit)
+
+    async def read_allowance_used(self) -> None:
+        """Asks Grok once more how much of the allowance is used, a while after a Grok job, for the
+        trial's count. A restart of the worker, or another Grok job before then, skips it."""
+        due = self.allowance_due
+        if due is None or time.monotonic() < due.at:
+            return
+        self.allowance_due = None  # once, also if it fails
+        after = (await grok.read_allowance(due.program))[0]
+        async with self.sessions() as session:
+            runs = await session.scalar(select(func.count()).select_from(ModelRun).where(
+                ModelRun.provider == "xai", ModelRun.created_at >= due.began))
+        # Grok's reviews use the same allowance, and its figure does not say which run used what
+        await self.event("forge.grok_allowance", due.job, allowance_before=due.before.used,
+                         allowance_after=after and after.used, alone=runs <= 1)
 
     async def grok_jobs_problem(self) -> str | None:
         """Why no Grok job may start now, or None: as many as a week may have ran in the last 7 days."""

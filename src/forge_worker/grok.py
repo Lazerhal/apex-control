@@ -73,12 +73,24 @@ MAX_DIFF = 300_000  # characters, for a few very long lines
 # What it may change: Forge Lite's files (docs, and the API's simplest routes with their tests) and
 # a few more that hold no safety rule and that the PR's checks test. Named one by one, for the
 # reasons given in lite.py. Nothing about sign-in, approvals, money, migrations, secrets, power or
-# Forge itself belongs here, nor the dashboard's pages, which no check builds.
+# Forge itself belongs here.
+# The dashboard's pages too: the PR's checks build them. Left out are the ones about what is named
+# above (approvals, costs, ventures, machine, forge, reports with its spending, and images, the layout
+# and the menu, which use the login), an idea's steps that wait for an approval, removing a project,
+# and Scout, where a private project's questions are asked.
+PAGES = (*(f"src/dashboard/app/dashboard/{name}.tsx" for name in (
+    "page", "decisions/page", "findings/page", "findings/daily-section", "findings/friction-section",
+    "ideas/page", "ideas/score-section", "integrations/page", "map/page", "projects/page",
+    "projects/prototype-section", "projects/[id]/page", "reports/kill-score-section",
+    "reports/review-section", "reuse/page", "reuse/prompt-section", "reuse/suggestions-section",
+    "tasks/page", "workflow/page")), "src/dashboard/app/dashboard/workflow/workflow.module.css", *(
+    f"src/dashboard/components/{name}.tsx" for name in (
+        "activity-feed", "nexus-view", "nexus-wall", "project-changes")))
 CODE_FILES = (*lite.CODE_FILES, *(
     path for name in ("findings", "task_board")
     for path in (f"src/api/routers/{name}.py", f"tests/test_{name}.py")), *(
     path for name in ("event-feed", "findings", "ideas", "tasks")
-    for path in (f"src/dashboard/lib/{name}.ts", f"src/dashboard/tests/{name}.test.mjs")))
+    for path in (f"src/dashboard/lib/{name}.ts", f"src/dashboard/tests/{name}.test.mjs")), *PAGES)
 ALLOWED_TEXT = f"docs (*.md, except CLAUDE.md and AGENTS.md) and these files: {', '.join(CODE_FILES)}"
 
 
@@ -505,7 +517,7 @@ You are in a checkout of the project. Your tools are read_file, grep, search_rep
 # How to work
 - Read the files involved before you change them, and follow the style around your change.
 - Keep the change small, and change nothing the request does not ask for.
-- When you change how code behaves, change or add its test too.
+- When you change how code behaves, change or add its test too. A dashboard page has none: the pull request's checks only build it.
 - You may only change {ALLOWED_TEXT}. If the request needs any other file, change nothing and say so: it is then a job for Claude.
 - You cannot run commands or tests, so check your change by reading it again. Never say that you ran anything.
 - Never write a key, token or password, not even a made-up one.

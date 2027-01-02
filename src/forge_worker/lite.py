@@ -41,7 +41,7 @@ TURN_CHECK_SECONDS = 0.5
 # The only code it may change: named one by one, as a file's name does not show whether a safety
 # rule depends on it (src/scout/pipeline.py keeps private projects' questions on this PC). A file
 # belongs here only if it holds no such rule and the PR's checks test it: nothing else will have
-# been run. So none of the dashboard, which no check builds.
+# been run. So none of the dashboard, whose look no check sees.
 CODE_FILES = tuple(path for name in ("dashboard", "handoffs", "ideas", "notes", "tasks")
                    for path in (f"src/api/routers/{name}.py", f"tests/test_{name}.py"))
 # And docs: any .md file, but not in hidden folders, and not the instructions for AI agents

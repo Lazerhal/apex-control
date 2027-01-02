@@ -805,8 +805,10 @@ def grok_trial_text(trial: dict) -> str:
     if trial["judged"]:
         lines.append(f"Rescued: {trial['rescued']} of {trial['judged']} (the trial stops above about 3 in 10)")
     used = trial["allowance_used"]
-    lines.append(f"Allowance used: {'Grok did not say' if used is None else f'about {used:g}% of a period'}, "
-                 f"{trial['input_tokens'] + trial['output_tokens']:,} tokens in {trial['runs']} runs")
+    measured = ("not measured yet" if used is None else
+                f"about {used:g}% of a period for the {trial['allowance_jobs']} measured")
+    lines.append(f"Allowance used: {measured}. "
+                 f"Tokens: {trial['input_tokens'] + trial['output_tokens']:,} in {trial['runs']} runs")
     if trial["over_limit"]:
         lines.append("\nMore than 3 in 10 needed rescuing. The plan is to stop here and move it to after v1, if you agree.")
     return "\n".join(lines)
