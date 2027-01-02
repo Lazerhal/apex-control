@@ -63,7 +63,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/new — start a new conversation with Hermes\n"
         "/status — portfolio summary\n"
         "/projects — list projects\n"
-        "/project <KEY> — one project and its unfinished tasks\n"
+        "/project <KEY> — one project and its unfinished tasks; add remove or restore to take it out of APEX "
+        "or bring it back\n"
         "/task <KEY> <title> — add a task (without a title: the unfinished tasks)\n"
         "/note <KEY> <text> — add a note (without a text: the last notes)\n"
         "/decide <KEY> <what> because <why> — log a decision (without a text: the ones that stand)\n"
@@ -1860,7 +1861,10 @@ async def approval_watch(bot, interval: float = FORGE_POLL_SECONDS):
 
 # ── /project, /note and /task ─────────────────────────────────────
 
-PROJECT_USAGE = "Usage:\n/project <KEY> — a project and its unfinished tasks, e.g. /project APX"
+PROJECT_USAGE = ("Usage:\n/project <KEY> — a project and its unfinished tasks, e.g. /project APX\n"
+                 "/project <KEY> remove — take it out of APEX (you approve it first; nothing is deleted)\n"
+                 "/project <KEY> restore — bring it back\n"
+                 "/project removed — the ones that are out")
 NOTE_USAGE = ("Usage:\n/note <KEY> <text> — add a note to a project\n"
               "/note <KEY> — its last 5 notes")
 TASK_USAGE = ("Usage:\n/task <KEY> <title> — add a task to a project (more lines become its description)\n"
@@ -1989,8 +1993,70 @@ def project_command(usage: str, adds: bool):
     return decorate
 
 
+async def remove_step(project: dict) -> str:
+    """/project <KEY> remove: files the request, and shows what it does."""
+    filed = await api_json("POST", f"/api/projects/{project['id']}/removal", "ask for the removal", owner=True)
+    key = filed["key"]
+    return (f"{filed['description']}\n\n{key} filed ({filed['level']}). Approve it with /approve {key}, then "
+            f"/confirm {key} <code> within 60 seconds. It is done within a minute of that, or after /resume while "
+            f"APEX is paused, and I tell you. /reject {key} leaves the project where it is.")
+
+
+def removed_line(project: dict) -> str:
+    day = datetime.fromisoformat(project["removed_at"]).astimezone(local_zone())
+    key = f" ({project['key']})" if project["key"] else ""
+    return f"{one_line(project['name'])}{key}, removed {day.strftime('%b')} {day.day}"
+
+
+async def removed_projects() -> str:
+    """/project removed: what is out of APEX."""
+    found = await api_json("GET", "/api/projects/removed", "fetch the removed projects")
+    if not found:
+        return "No project was removed from APEX."
+    lines = ["Out of APEX, with everything kept:", *(removed_line(p) for p in found)]
+    return "\n".join([*lines, "", "/project <KEY> restore brings one back; one without a key comes back on "
+                      "the Projects page."])
+
+
+async def restore_step(key: str) -> str:
+    """/project <KEY> restore."""
+    key = key.upper()
+    found = [p for p in await api_json("GET", "/api/projects/removed", "fetch the removed projects")
+             if p["key"] == key]
+    if not found:
+        raise ApiProblem(f"No removed project has the key {one_line(key, 20)}. /project removed lists them.")
+    if len(found) > 1:
+        raise ApiProblem(f"{len(found)} removed projects had the key {key}. Choose one under Removed projects "
+                         "on the Projects page.")
+    back = await api_json("POST", f"/api/projects/{found[0]['id']}/restore", "bring it back", owner=True,
+                          check_first=f" /project {key} shows whether it is back.")
+    left = (f"\nThe idea it came from ({', '.join(back['ideas_left'])}) moved on meanwhile and stays as it is."
+            if back["ideas_left"] else "")
+    return f"{one_line(back['name'])} ({key}) is back in APEX, in {back['stage']}, as it was.{left}"
+
+
+@owner_only
+async def cmd_project(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/project <KEY>, and remove or restore after it, or /project removed."""
+    words = (update.effective_message.text or "").lower().split()[1:]
+    if words == ["removed"]:
+        answer = removed_projects()
+    elif len(words) == 2 and words[1] == "restore":  # not one that find_project() knows
+        answer = restore_step(words[0])
+    else:
+        return await show_project(update, context)
+    try:
+        reply = await answer
+    except ApiProblem as e:
+        reply = str(e)
+    for piece in split_message(reply):
+        await update.effective_message.reply_text(piece, disable_web_page_preview=True)
+
+
 @project_command(PROJECT_USAGE, adds=False)
-async def cmd_project(project: dict, text: str) -> str:
+async def show_project(project: dict, text: str) -> str:
+    if text.lower() == "remove":
+        return await remove_step(project)
     if text:
         return PROJECT_USAGE
     tasks = await api_json("GET", f"/api/projects/{project['id']}/tasks", "fetch the tasks")
@@ -2521,7 +2587,7 @@ def made_text(idea: dict, repo: dict) -> str:
     """Where an idea that became a project stands."""
     project, ref = repo["project"], repo["idea_ref"]
     if project is None:
-        return f"{one_line(idea['title'])} ({ref}) became a project that is deleted now."
+        return f"{one_line(idea['title'])} ({ref}) became a project that was removed from APEX."
     lines = [f"{one_line(idea['title'])} ({ref}) is a project: {project['key']}, {one_line(project['name'])}"]
     if project["local_path"]:
         lines.append(f"Folder: {project['local_path']}")

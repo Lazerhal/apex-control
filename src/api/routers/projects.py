@@ -6,7 +6,8 @@ from src.db.session import get_db
 from src.db.models import Project, DocSyncState
 from src.api.schemas import ProjectCreate, ProjectUpdate, ProjectResponse, MessageResponse, SafeText
 from src.events import emit
-from src import scaffold
+from src import project_removal
+from src.api.routers.project_removals import hunter
 from datetime import datetime, timezone
 from typing import NoReturn
 import uuid
@@ -26,6 +27,13 @@ async def _key_taken(db: AsyncSession, e: IntegrityError, key: str | None) -> No
     if "uq_projects_key_live" in str(e.orig):
         raise HTTPException(status_code=409, detail=f"Project key {key} is already in use")
     raise e
+
+
+async def _key_is_free(db: AsyncSession, key: str | None) -> None:
+    """A removed project keeps its key, so that it can come back with it: nobody gets it by accident."""
+    if key and (gone := await project_removal.removed_with_key(db, key)):
+        raise HTTPException(status_code=409, detail=(
+            f"{key} belongs to {gone.name}, which was removed from APEX. Bring that one back, or choose another key"))
 
 
 async def _write_or_key_taken(db: AsyncSession, key: str | None) -> None:
@@ -80,6 +88,7 @@ async def list_projects(stage: SafeText | None = None, type: SafeText | None = N
 
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
 async def create_project(data: ProjectCreate, db: AsyncSession = Depends(get_db)):
+    await _key_is_free(db, data.key)
     project = await _add_with_free_apex_id(db, data)
     doc_sync = DocSyncState(project_id=project.id, sync_status="in_sync", last_db_write=datetime.now(timezone.utc))
     db.add(doc_sync)
@@ -118,6 +127,8 @@ async def update_project(project_id: uuid.UUID, data: ProjectUpdate, db: AsyncSe
     if "key" in changes and project.key is not None and changes["key"] != project.key:
         raise HTTPException(status_code=409,
                             detail=f"Project key {project.key} cannot be changed once set")
+    if changes.get("key") != project.key:
+        await _key_is_free(db, changes.get("key"))
     for field, value in changes.items():
         setattr(project, field, value)
     await _write_or_key_taken(db, changes.get("key"))
@@ -127,14 +138,18 @@ async def update_project(project_id: uuid.UUID, data: ProjectUpdate, db: AsyncSe
     return project
 
 @router.delete("/{project_id}", response_model=MessageResponse)
-async def delete_project(project_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Project).where(Project.id == project_id, Project.deleted_at.is_(None)))
+async def delete_project(project_id: uuid.UUID, actor: str = Depends(hunter), db: AsyncSession = Depends(get_db)):
+    """Takes the project out of APEX at once, by Hunter's own hand. The dashboard and Austin file a request
+    instead (POST .../removal). POST .../restore brings it back."""
+    result = await db.execute(select(Project).where(Project.id == project_id, Project.deleted_at.is_(None))
+                              .with_for_update())
     project = result.scalar_one_or_none()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    project.deleted_at = datetime.now(timezone.utc)
-    await scaffold.release_idea(db, project.id)
+    try:
+        removed = await project_removal.take_out(db, project, actor)
+    except project_removal.RemovalRefused as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from None
     await db.commit()
-    await emit("project.deleted", "api", module="core", project_id=project.id,
-               payload={"apex_id": project.apex_id, "name": project.name})
-    return {"message": f"Project {project.name} deleted"}
+    await project_removal.told(removed, actor)
+    return {"message": f"Project {removed.name} deleted"}

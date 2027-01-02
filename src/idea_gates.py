@@ -155,7 +155,7 @@ def _new(idea: Idea, build: str, aside: tuple[str, ...]) -> Standing:
 def _as_project(known: Known, build: str) -> Standing:
     project = known.project
     if project is None or not project.key:
-        return Standing("closed", None, "It became a project that is deleted now.")
+        return Standing("closed", None, "It became a project that was removed from APEX.")
     key = project.key
     if project.stage in first_build.OVER:
         return Standing("closed", None, f"Its project {key} is {project.stage}.")

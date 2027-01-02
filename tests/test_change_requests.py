@@ -162,10 +162,10 @@ async def test_many_concurrent_creates(client, apx):
     assert sorted(int(r.json()["key"].split("-")[1]) for r in responses) == list(range(1, 11))
 
 
-async def test_numbering_continues_when_a_key_moves(client, apx):
+async def test_numbering_continues_when_a_key_moves(client, apx, db):
     await new_cr(client, "APX")
-    # The project is deleted and its key given to a new one: APX-1 must not be reused
-    await client.delete(f"/api/projects/{apx['id']}")
+    # Its key is given to a new project: APX-1 must not be reused
+    await db.execute("update projects set key = null")
     await new_project(client, "APX", "apex two")
     assert (await new_cr(client, "APX"))["key"] == "APX-2"
 
@@ -232,7 +232,8 @@ async def test_list_what_ended_since_whenever_it_was_asked(client, apx, db):
 
 async def test_deleted_projects_requests_are_hidden(client, apx):
     await new_cr(client)
-    await client.delete(f"/api/projects/{apx['id']}")
+    await client.post(f"{URL}/APX-1/cancel")
+    assert (await client.delete(f"/api/projects/{apx['id']}")).status_code == 200
     assert (await client.get(URL)).json() == []
     assert (await client.get(f"{URL}/APX-1")).status_code == 404
     assert (await client.patch(f"{URL}/APX-1", json={"status": "planning"})).status_code == 404

@@ -352,7 +352,8 @@ or retired, its open finding is marked quiet. Parked and retired projects get no
 
 ## Parked projects and hidden Forge requests
 
-Both take things out of view without deleting anything.
+Both take things out of view without deleting anything. To take a project out of APEX altogether, see
+Removing a project, below.
 
 **A parked project** has the stage `parked`, set from the stage menu on its own page (or `PATCH
 /api/projects/{id}`). Its tasks, findings, Forge requests, CI and pull requests stay out of the
@@ -373,6 +374,41 @@ and `/weekly`; the request, its events and the logs stay. "Show hidden" on the F
 ones, dimmed and still not counted, each with Unhide (`/forge unhide KEY-n`). One that is queued again
 shows again by itself. `POST /api/change-requests/{ref}/hide` and `/unhide`;
 `GET /api/change-requests?include_hidden=true` lists them too.
+
+## Removing a project
+
+For a project that shouldn't be in APEX at all, such as one that was only a test. `/project KEY remove`, or
+Remove from APEX at the end of the project's own page, shows what it would do and files a request
+(`oracle.park_project.remove`, L3): `/approve` it, then `/confirm` the code. Within a minute of that (not while
+APEX is paused) the `project-removals` job does it, and Austin tells you (`src/project_removal.py`).
+
+| | Parked | Removed |
+|---|---|---|
+| Where you see it | still on the Projects page | only under Removed projects, at the end of that page |
+| Its tasks, findings and requests | out of most pages, until you ask for them | out of every page, list, count and search |
+| Its monthly costs | in the totals | out of the totals; a bill only it used counts as shared |
+| Scheduled jobs and its documents | go on | leave it alone |
+| Asks for your OK | no, a stage like any other | `/approve` and a code |
+| Undo | pick another stage | Bring back, or `/project KEY restore` |
+
+- **Nothing is deleted.** The project gets a date in `deleted_at` and keeps everything else. Its folder on this PC
+  and its repo on GitHub are never touched, and no service is cancelled: what is paid for elsewhere goes on. If Grok
+  reviews its repo, it goes on with that until `/grok remove owner/name`.
+- **Bringing it back** needs no code, since it only undoes: Bring back on the Projects page, or `/project KEY
+  restore`. `/project removed` lists what is out. An idea that became the project goes back to its approved spec when
+  it is removed and comes along again, unless you went on with the idea meanwhile.
+- **What doesn't come back:** requests that were still waiting for your OK are cancelled, and stay so.
+- **Forge first:** while it has a request of the project in hand, or the project is being put on GitHub, APEX
+  refuses, and says what to wait for or cancel. An open pull request stays open. APEX's own project (`APX`) can't be
+  removed.
+- **Its key stays its own**, so that it can come back with it. Only `/build ref repo key=KEY` can give it to another
+  project, and the request says so; then the old one can't come back while that one is there.
+- **What happened stays:** the activity feed, old approvals, model calls and purchases on the Costs page, and reviews
+  that were already written still name it. Settings in `.env` that name its key are passed over.
+
+`GET /api/projects/{id}/removal` says what it would do or what is waiting, `POST` files the request,
+`POST /api/projects/{id}/restore` brings it back and `GET /api/projects/removed` lists them. `DELETE
+/api/projects/{id}` does it at once, without a request: nothing in APEX uses it, and only your own login may.
 
 ## Prototype scorecard
 
@@ -702,7 +738,7 @@ Send BotFather `/setcommands`, pick the bot, and paste this list:
 ```
 status - Portfolio summary
 projects - List projects
-project - One project and its unfinished tasks: /project KEY
+project - One project and its unfinished tasks: /project KEY; /project KEY remove or restore takes it out or back
 task - Add a task: /task KEY title, or /task KEY for the unfinished ones
 note - Add a note: /note KEY text, or /note KEY for the last ones
 decide - Log a decision: /decide KEY what because why, or /decide KEY for the ones that stand
@@ -792,7 +828,7 @@ backlog and what is built. The Ideas page says the same under each idea, and Wai
   stays readable), and `/build ref resume` picks either up again, with the spec and the approval it had.
   The Ideas page has a button for each. Setting an idea aside ends the requests and questions that were
   open for it. `/build ref` on one in the backlog that has no spec yet asks for the spec right away. An
-  idea that became a project is past this: park the project.
+  idea that became a project is past this: park or remove the project.
 - **The first build:** `/build ref start` takes the first open task of the new project (`/build ref start
   T-002` another one) and files a request that shows word for word what Forge would be told. It is a code
   change, so L2 (`forge.code_change.first_build`), and it always waits for your OK, also if
@@ -881,8 +917,8 @@ When the spec, the templates or anything else changed since, it makes nothing an
 on the Ideas page. It never
 writes over a folder, a repo or a project key that is there. A try that fails takes away what it made and
 drops `idea.scaffold` to L1 like any failure (`/promote idea.scaffold` brings it back to L3); one that APEX
-was stopped in is cleared up and done again. While APEX is paused it waits. When you delete the project, the
-idea goes back to its approved spec and can become one again; the folder stays, and the next one
+was stopped in is cleared up and done again. While APEX is paused it waits. When you remove the project (Removing a
+project, above), the idea goes back to its approved spec and can become one again; the folder stays, and the next one
 is called `quote-tracker-2`.
 
 **GitHub** is a step of its own, for when you want it: `/build ref repo github` (or Put it on GitHub on the

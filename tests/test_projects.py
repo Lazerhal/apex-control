@@ -127,9 +127,12 @@ async def test_key_is_unique_among_live_projects(client, project, db):
     res = await client.patch(f"/api/projects/{other['id']}", json={"key": "APX"})
     assert res.status_code == 409
     assert await db.fetchval("select count(*) from projects where key = 'APX'") == 1
-    # A deleted project's key can be given to another
+    # A removed project keeps its key: it may come back with it
     await client.delete(f"/api/projects/{project['id']}")
-    assert (await client.patch(f"/api/projects/{other['id']}", json={"key": "APX"})).status_code == 200
+    for res in (await client.patch(f"/api/projects/{other['id']}", json={"key": "APX"}),
+                await client.post("/api/projects", json={"name": "three", "type": "saas", "key": "APX"})):
+        assert res.status_code == 409 and "APX belongs to demo, which was removed" in res.json()["detail"]
+    assert await db.fetchval("select count(*) from projects") == 2
 
 
 # ── apex_id clashes ───────────────────────────────────────────────

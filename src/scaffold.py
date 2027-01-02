@@ -98,6 +98,7 @@ class Plan:
     title: str
     project: starter.Project
     guessed_type: bool
+    key_was: str | None = None  # the removed project that had this key
 
     @property
     def target(self) -> Path:
@@ -142,7 +143,9 @@ class Plan:
             f"spec you approved for {self.title} ({project.idea_ref}).",
             "",
             f"Name: {project.name}",
-            f"Project key: {project.key} (it can't be changed later)",
+            f"Project key: {project.key} (it can't be changed later)"
+            + (f". It was the key of {self.key_was}, which you removed: that one can't come back while this "
+               "one has it" if self.key_was else ""),
             f"Type: {project.type}" + (f", {about}" if about else "")
             + (" (a guess from the spec)" if self.guessed_type else ""),
             f"Folder: {project.local_path} (new, branch {starter.BRANCH}, one commit)",
@@ -295,11 +298,14 @@ async def make_plan(db: AsyncSession, idea: Idea, options: Options, guessed_type
     name = _name(options.name, idea)
     where = await _folder(db, options.folder, name, name_ref)
     approved_at = given.get("at") if given else None
+    key = await _key(db, options.key, name)
     plan = Plan(
         idea_id=idea.id, title=starter.default_name(idea.title),
+        key_was=await db.scalar(select(Project.name).where(Project.key == key, Project.deleted_at.is_not(None))
+                                .order_by(Project.deleted_at.desc()).limit(1)),
         guessed_type=options.type is None if guessed_type is None else guessed_type,
         project=starter.Project(
-            name=name, key=await _key(db, options.key, name), type=kind, folder=where,
+            name=name, key=key, type=kind, folder=where,
             local_path=f"{get_settings().scaffold_dir.rstrip('/')}/{where}", spec=spec,
             approved_on=datetime.fromisoformat(approved_at).astimezone(zone()).date() if approved_at else None,
             idea_ref=name_ref, template=await _template(folder, commit, kind, types[kind])))
@@ -659,12 +665,15 @@ def _rows(db: AsyncSession, plan: Plan, apex_id: str, day: date) -> Project:
     return project
 
 
-async def release_idea(db: AsyncSession, project_id: uuid.UUID) -> None:
-    """The project is being deleted: the idea it came from can become one again. Its folder and its repo on
-    GitHub stay. The caller commits."""
+async def release_idea(db: AsyncSession, project_id: uuid.UUID) -> list[uuid.UUID]:
+    """The project is being removed: the idea it came from can become one again. Its folder and its repo on
+    GitHub stay. Returns which idea it was. The caller commits."""
+    released = []
     for idea in await db.scalars(select(Idea).where(Idea.promoted_to_project_id == project_id,
                                                     Idea.status == "promoted").with_for_update()):
         idea.status, idea.promoted_to_project_id = idea_spec.SPEC_APPROVED, None
+        released.append(idea.id)
+    return released
 
 
 async def _scaffold(request_id: uuid.UUID, number: int, action: dict, description: str,

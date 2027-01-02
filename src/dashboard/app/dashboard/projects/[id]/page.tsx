@@ -4,6 +4,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { api, apiFetch, type Project } from '@/lib/api';
 import { isFinished } from '@/lib/tasks';
 import { ProjectChanges } from '@/components/project-changes';
+import RemovalSection from './removal-section';
 
 type Task = { id: string; apex_task_id: string; title: string; priority: string; type: string; status: string; description?: string; estimated_effort?: string; assigned_to?: string; created_at: string; };
 type Note = { id: string; content: string; source: string; created_at: string; };
@@ -81,7 +82,7 @@ export default function ProjectDetailPage() {
   };
 
   if (loading) return <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--mono)', fontSize: '13px' }}>Loading...</div>;
-  if (!project) return <div style={{ color: 'var(--text-muted)' }}>Project not found</div>;
+  if (!project) return <div style={{ color: 'var(--text-muted)' }}>Project not found. If you removed it, the Projects page brings it back.</div>;
 
   const stageColor = STAGE_COLORS[project.stage] || '#6B7280';
   const openTasks = tasks.filter(t => !isFinished(t));
@@ -191,6 +192,7 @@ export default function ProjectDetailPage() {
               ))}
             </div>
           </Section>
+          <RemovalSection key={`removal-${project.id}`} projectId={project.id} stage={project.stage} />
         </div>
       )}
 

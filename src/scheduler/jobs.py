@@ -172,6 +172,11 @@ async def idea_scaffolds() -> None:
         await first_build.run_job()
 
 
+async def project_removals() -> None:
+    from src.project_removal import run_job
+    await run_job()
+
+
 async def ledger_income() -> None:
     # Every account is read and saved first; then a failed read makes the job fail, so the
     # supervisor says so
@@ -493,4 +498,11 @@ JOBS = (
                     "Forge a project's first build once he approved it. Waits while APEX is paused.",
         trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
         run=idea_scaffolds, timeout_seconds=600, grace_seconds=10 * 60, quiet=True),
+    JobSpec(
+        id="project-removals", name="Project removals",
+        description="Takes a project out of APEX once Hunter approved and confirmed it "
+                    "(/project KEY remove). Its data, folder and repo stay. Waits while APEX is paused.",
+        trigger=lambda tz: IntervalTrigger(minutes=1, timezone=tz),
+        # Only APEX's own tables
+        run=project_removals, timeout_seconds=60, grace_seconds=10 * 60, quiet=True),
 )

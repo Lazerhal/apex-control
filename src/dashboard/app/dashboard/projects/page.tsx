@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, type Project } from '@/lib/api';
 import PrototypeSection from './prototype-section';
+import RemovedSection from './removed-section';
 
 const STAGE_COLORS: Record<string, string> = {
   live: '#10B981',
@@ -29,9 +30,8 @@ export default function ProjectsPage() {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<string>('all');
 
-  useEffect(() => {
-    api.getProjects().then(setProjects).catch(console.error).finally(() => setLoading(false));
-  }, []);
+  const load = () => api.getProjects().then(setProjects).catch(console.error).finally(() => setLoading(false));
+  useEffect(() => { load(); }, []);
 
   const filtered = filter === 'all' ? projects : projects.filter(p => p.stage === filter);
   const stages = ['all', ...Array.from(new Set(projects.map(p => p.stage)))];
@@ -90,6 +90,7 @@ export default function ProjectsPage() {
       </div>
 
       <PrototypeSection />
+      <RemovedSection onRestored={load} />
     </div>
   );
 }

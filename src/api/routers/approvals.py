@@ -117,13 +117,16 @@ async def create_approval(data: ApprovalCreate, request: Request, db: AsyncSessi
     # only Hunter's own request through at once; the idea-specs job acts on every approved one
     # A repo's is filed by /build too (POST /api/ideas/{id}/repo): the job makes what its text says
     # And its project's first build (POST /api/idea-gates/{id}/start), for the same reason
+    # A project's removal by its own page or Austin (POST /api/projects/{id}/removal): the job acts on it
     from src.first_build import KIND as FIRST_BUILD
     from src.idea_build import KIND as IDEA_SPEC
+    from src.project_removal import KIND as REMOVAL
     from src.scaffold import KIND as IDEA_REPO
     for kind, path in ((IDEA_SPEC, "ideas/{id}/build"), (IDEA_REPO, "ideas/{id}/repo"),
-                       (FIRST_BUILD, "idea-gates/{id}/start")):
+                       (FIRST_BUILD, "idea-gates/{id}/start"), (REMOVAL, "projects/{id}/removal")):
         if data.type == kind or data.type.startswith(kind + "."):
-            raise HTTPException(status_code=422, detail=f"{kind} is filed with /build "
+            command = "/project KEY remove" if kind == REMOVAL else "/build"
+            raise HTTPException(status_code=422, detail=f"{kind} is filed with {command} "
                                                         f"(POST /api/{path})")
     # An L4 is approved as it is filed, so only APEX's own parts (the bot key) and the owner
     # file one that way; anyone else's waits for an OK
