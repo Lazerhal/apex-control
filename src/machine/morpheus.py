@@ -25,6 +25,7 @@ once, within CARRY_OUT_WITHIN of its approval, and its outcome counts like any o
 drops the type back a level. When the agent can't be reached the request waits for the next
 round, and fails once CARRY_OUT_WITHIN has passed.
 """
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -35,7 +36,7 @@ import httpx
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src import approval_rules as rules
+from src import approval_rules as rules, outside_check
 from src.config import agent_host_is_local, get_settings
 from src.db.models import ApprovalRequest
 from src.events import emit
@@ -77,8 +78,14 @@ POWER_WITHIN = timedelta(minutes=5)
 # up to 5 seconds for another action to end). A call that still times out waits for the next
 # round: every action sets a state, so doing it twice does no harm
 TIMEOUT = httpx.Timeout(60, connect=5)
+# A shutdown's answer that never comes is given up sooner: the check outside the PC must still hear
+# of it within the agent's shortest notice, 60 seconds. The agent needs 25 at most (5 for another
+# action to end, 20 for shutdown.exe)
+SHUTDOWN_TIMEOUT = httpx.Timeout(40, connect=5)
 # /health answers at once: a status check never ties up the API waiting on a stalled host
 HEALTH_TIMEOUT = httpx.Timeout(5, connect=3)
+# No connection to the agent, so the call never reached it
+NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
 # The agent's answers that mean "try again later", not "refused"
 RETRY_STATUSES = frozenset({429, 503})
 # The agent ran it, or refused this action or value: the only answers that count for or
@@ -94,6 +101,10 @@ FAN_STEP = "machine.fan_step"
 
 class AgentError(Exception):
     """The agent could not be reached, or did not answer in time."""
+
+
+class AgentSilent(AgentError):
+    """The call may have reached the agent, but its answer didn't come: it may have been done."""
 
 
 class AgentRefused(Exception):
@@ -135,8 +146,8 @@ async def call(method: str, path: str, body: dict | None = None,
             res = await client.request(method, path, json=body,
                                        headers={"X-Morpheus-Key": settings.apex_morpheus_key})
     except httpx.HTTPError as e:
-        raise AgentError(f"Morpheus did not answer at {settings.morpheus_url} "
-                         f"({type(e).__name__})") from None
+        raise (AgentError if isinstance(e, NOT_SENT) else AgentSilent)(
+            f"Morpheus did not answer at {settings.morpheus_url} ({type(e).__name__})") from None
     try:
         data = res.json()
     except ValueError:
@@ -540,7 +551,8 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
             try:
                 answer = await call("POST", "/actions", {"action": step["action"],
                                                          "value": step["value"], "request": name},
-                                    transport=transport)
+                                    transport=transport,
+                                    timeout=SHUTDOWN_TIMEOUT if step["action"] == "shutdown" else TIMEOUT)
             except (AgentError, AgentUnsure):
                 await fans_say(step, False)
                 raise
@@ -554,6 +566,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
             if step["action"] in POWER_ACTIONS:
                 note = f"{name}: " + power_summary(step["action"], answer.get("in_seconds"),
                                                    repeated=answer.get("repeated") is True)
+            if step["action"] == "shutdown":
+                # So the check outside the PC doesn't take it for a failure
+                await outside_check.announce_shutdown(answer.get("in_seconds"))
             done.append(step)
         outcome = "ok"
         if skipped:
@@ -563,6 +578,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
     except AgentError as e:
         # Not the action's failure: it waits for the next round, until it is too late
         logger.warning("%s waits: %s", name, e)
+        if req.type == SHUTDOWN_KIND and isinstance(e, AgentSilent):
+            # It may be on its way, and the PC may be off before the next round asks again
+            await outside_check.announce_shutdown()
         return None
     except AgentNotAdded as e:
         logger.warning("%s not added: %s", name, e)
@@ -572,6 +590,9 @@ async def _carry_out(db: AsyncSession, request_id, transport) -> str | None:
             "or cancelled."))
     except AgentUnsure as e:
         logger.warning("%s: %s", name, e)
+        if req.type == SHUTDOWN_KIND:
+            # It may be on its way. If the PC stays up, the next signal after the notice says so
+            await outside_check.announce_shutdown()
         return await _record(db, request_id, "failed", counts=False, note=(
             f"{name} ({req.title}): Morpheus couldn't say that it was done ({e}), so it may or "
             "may not have happened, and it won't be tried again. Check the PC, and file it "
@@ -655,7 +676,6 @@ def main() -> None:
         python -m src.machine.morpheus ask display_timeout 15
     """
     import argparse
-    import asyncio
     import sys
     parser = argparse.ArgumentParser(prog="python -m src.machine.morpheus")
     sub = parser.add_subparsers(dest="command", required=True)

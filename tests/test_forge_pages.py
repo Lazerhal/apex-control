@@ -2,6 +2,7 @@
 the sandbox) and src/forge_look.py (what is said on the PR). The browser is a small script, the
 sandbox one that only moves the paths, and the site a made-up one; the real three aren't in CI."""
 import asyncio
+import base64
 import json
 import os
 import re
@@ -9,7 +10,10 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -243,6 +247,21 @@ def test_which_answer():
     answers = {"/a": 1, "/a/{id}": 2, "/a/{id}/b": 3, "/a/new": 4, "/a.b/{id}": 5}
     assert [look_inside.answer_to(path, answers) for path in (
         "/a", "/a/7", "/a/7/b", "/a/new", "/a/7/c", "/axb/1", "/a/")] == [1, 2, 3, 4, None, None, None]
+
+
+def test_a_picture_is_answered_as_one():
+    front = look_inside.Front({"front_port": 0, "api": "/api/proxy"}, {"/images/{id}": {"id": 1}},
+                              {"/images/{id}/file": base64.b64encode(b"\x89PNG\xff").decode()})
+    with front:
+        threading.Thread(target=front.serve_forever, daemon=True).start()
+        at = f"http://127.0.0.1:{front.server_address[1]}/api/proxy/images/7"
+        with urllib.request.urlopen(f"{at}/file?small=true") as res:
+            assert (res.headers["Content-Type"], res.read()) == ("image/png", b"\x89PNG\xff")
+        with urllib.request.urlopen(at) as res:
+            assert json.loads(res.read()) == {"id": 1}
+        with pytest.raises(urllib.error.HTTPError, match="404"):
+            urllib.request.urlopen(urllib.request.Request(f"{at}/file", method="DELETE"))
+        front.shutdown()
 
 
 FAKE_CHROME = '''import sys, urllib.request

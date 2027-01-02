@@ -5,6 +5,7 @@ from src.ventures.ceo import CEO
 from src.ventures.cfo import CFO
 from src.ventures.cmo import CMO
 from src.ventures.coo import COO
+from src.ventures.cro import CRO
 
-ROLES: tuple[Role, ...] = (CEO, CFO, COO, CMO)
+ROLES: tuple[Role, ...] = (CEO, CFO, COO, CMO, CRO)
 BY_ID = {role.id: role for role in ROLES}

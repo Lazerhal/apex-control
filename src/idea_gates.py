@@ -77,6 +77,8 @@ class Standing:
     next: str | None = None        # what he can send Austin
     request: str | None = None     # the approval request that waits for him, e.g. A-12
     url: str | None = None         # the pull request to look at
+    build: str | None = None       # the change request of its first build, e.g. QUO-1
+    lost: tuple[str, ...] = ()     # those before it that came to nothing, oldest first
     can: tuple[str, ...] = ()      # of MOVES and START: the steps the Ideas page has a button for
 
 
@@ -86,6 +88,7 @@ class Known:
     requests: dict[str, ApprovalRequest]  # by type: it waits for Hunter, or is approved and not done
     project: Project | None = None
     builds: tuple[ChangeRequest, ...] = ()  # of the project, oldest first
+    started: frozenset[str] = frozenset()   # the keys of those that a first-build approval queued
     tasks: dict[str, Task] = field(default_factory=dict)  # of the project, if a first build is asked for
 
 
@@ -157,17 +160,26 @@ def _as_project(known: Known, build: str) -> Standing:
     if project is None or not project.key:
         return Standing("closed", None, "It became a project that is deleted now.")
     key = project.key
-    if project.stage in first_build.OVER:
-        return Standing("closed", None, f"Its project {key} is {project.stage}.")
     alive = [cr for cr in known.builds if cr.status not in first_build.GAVE_UP]
-    if merged := next((cr for cr in alive if cr.status == "merged"), None):
+    merged = next((cr for cr in alive if cr.status == "merged"), None)
+    cr = merged or next((cr for cr in alive if cr.status in ("review", "approved")), None) or next(iter(alive), None)
+    # Which ones are the idea's own, for the Workflow page: another request of the project may be merged first
+    own = [one for one in known.builds if one.key in known.started]
+    its = next((one for one in reversed(own) if one.status not in first_build.GAVE_UP), cr)
+    builds = {"build": its and its.key, "lost": tuple(
+        one.key for one in own or known.builds
+        if one.status in first_build.GAVE_UP and (not its or one.number < its.number))}
+    if project.stage in first_build.OVER:
+        return Standing("closed", None, f"Its project {key} is {project.stage}.", **builds)
+    if merged:
         return Standing("built", None, f"It is {key} now, and its first build is merged ({merged.key}).",
-                        f"/forge {key} <what to change> asks for more", url=merged.pr_url)
-    if cr := next((cr for cr in alive if cr.status in ("review", "approved")), None):
+                        f"/forge {key} <what to change> asks for more", url=merged.pr_url, **builds)
+    if cr and cr.status in ("review", "approved"):
         return Standing("build", YOU, f"{cr.key} is built, and its pull request waits for you.",
-                        f"Look at it, and merge it on GitHub: {cr.pr_url}" if cr.pr_url else None, url=cr.pr_url)
-    if alive:
-        return Standing("build", APEX, f"Forge has its first build, {alive[0].key} ({alive[0].status}).")
+                        f"Look at it, and merge it on GitHub: {cr.pr_url}" if cr.pr_url else None, url=cr.pr_url,
+                        **builds)
+    if cr:
+        return Standing("build", APEX, f"Forge has its first build, {cr.key} ({cr.status}).", **builds)
     # Not one that a deleted project of the same idea left behind
     requests = {kind: req for kind, req in known.requests.items()
                 if (req.proposed_action or {}).get("project_id") == str(project.id)}
@@ -178,15 +190,17 @@ def _as_project(known: Known, build: str) -> Standing:
                         f"{build} repo github asks to put it there, private")
     req = requests.get(first_build.KIND)
     if req and first_build.still_fits(req.proposed_action, project, known.tasks.get(req.proposed_action.get("task"))):
-        return _asked(req, "build", "have Forge build its first task", "Forge gets its first build within a minute")
+        return _asked(req, "build", "have Forge build its first task", "Forge gets its first build within a minute",
+                      **builds)
     last = known.builds[-1] if known.builds else None
     return Standing("build", YOU, f"The first build, {last.key}, came to nothing ({last.status})." if last
                     else f"{key} is on GitHub, and nothing is built yet.",
-                    f"{build} start shows what Forge would build first, and asks for your OK", can=(START,))
+                    f"{build} start shows what Forge would build first, and asks for your OK", can=(START,),
+                    **builds)
 
 
 async def all_known(db: AsyncSession, ideas: list[Idea]) -> dict[uuid.UUID, Known]:
-    """What the other steps keep about these ideas, in four queries however many there are."""
+    """What the other steps keep about these ideas, in a handful of queries however many there are."""
     requests: dict[str, dict[str, ApprovalRequest]] = defaultdict(dict)
     for req in await db.scalars(
             select(ApprovalRequest)
@@ -197,8 +211,14 @@ async def all_known(db: AsyncSession, ideas: list[Idea]) -> dict[uuid.UUID, Know
         # The newest of a type, as each step's own open_request() has it
         requests[str((req.proposed_action or {}).get("idea_id"))][req.type] = req
     ids = [idea.promoted_to_project_id for idea in ideas if idea.promoted_to_project_id]
-    projects, builds, tasks = {}, defaultdict(list), defaultdict(dict)
+    projects, builds, started, tasks = {}, defaultdict(list), defaultdict(set), defaultdict(dict)
     if ids:
+        for idea_id, key in await db.execute(
+                select(ApprovalRequest.proposed_action["idea_id"].astext,
+                       ApprovalRequest.proposed_action["change_request"].astext)
+                .where(ApprovalRequest.type == first_build.KIND,
+                       ApprovalRequest.proposed_action["change_request"].astext.is_not(None))):
+            started[idea_id].add(key)
         projects = {project.id: project for project in await db.scalars(
             select(Project).where(Project.id.in_(ids), Project.deleted_at.is_(None)))}
         for cr in await db.scalars(select(ChangeRequest).where(ChangeRequest.project_id.in_(ids))
@@ -210,6 +230,7 @@ async def all_known(db: AsyncSession, ideas: list[Idea]) -> dict[uuid.UUID, Know
             tasks[task.project_id][task.apex_task_id] = task
     return {idea.id: Known(requests.get(str(idea.id), {}), projects.get(idea.promoted_to_project_id),
                            tuple(builds.get(idea.promoted_to_project_id, ())),
+                           frozenset(started.get(str(idea.id), ())),
                            tasks.get(idea.promoted_to_project_id, {})) for idea in ideas}
 
 

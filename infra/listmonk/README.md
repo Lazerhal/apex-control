@@ -150,6 +150,9 @@ It takes about 150 MB of memory.
    it. The page itself and the list of lists, which would show every project's public lists
    together, are refused on the public address anyway.
 
+8. Optional: let APEX put the newsletters it drafts here, once you approved them. It gets an API user that can
+   prepare campaigns and not start one: see "Newsletters" in APEX's own README (`../../README.md`).
+
 ## Check it
 
 ```sh

@@ -1,0 +1,8 @@
+[Unit]
+Description=APEX image generation, for this PC only (127.0.0.1:8188): a call starts it
+
+[Socket]
+ListenStream=127.0.0.1:8188
+
+[Install]
+WantedBy=sockets.target

@@ -58,6 +58,10 @@ DATABASE_URL = check_database_url(
 from passlib.context import CryptContext  # noqa: E402
 from src.config import Settings  # noqa: E402
 
+from src import outside_check  # noqa: E402
+
+# Never this PC's own outside check: a test's shutdown would silence the real one
+outside_check.CONFIG = Path("/nonexistent/outside-check.json")
 # Never read .env: not the app's settings, and not Alembic's load_dotenv()
 Settings.model_config["env_file"] = None
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
@@ -76,7 +80,9 @@ os.environ.update(
     APEX_DASHBOARD_PASSWORD_HASH=CryptContext(schemes=["bcrypt"]).hash(PASSWORD),
     TELEGRAM_BOT_TOKEN=TELEGRAM_TOKEN,
     TELEGRAM_OWNER_CHAT_ID="1",
+    VENTURES_SHOP_FILE=os.path.join(tempfile.gettempdir(), f"apex-test-{uuid.uuid4().hex}", "shop.json"),
     SCRIBE_DOCS_DIR=tempfile.mkdtemp(prefix="apex-test-docs-"),  # never the real documents
+    IMAGES_DIR=tempfile.mkdtemp(prefix="apex-test-images-"),  # never the real images
     SCAFFOLD_DIR=tempfile.mkdtemp(prefix="apex-test-repos-"),  # nor the real repos
     SCAFFOLD_TEMPLATES_DIR="/nonexistent/apex-project-templates",
     DEBUG="false",
@@ -147,6 +153,8 @@ def database():
         if CONTAINER:
             subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True)
         shutil.rmtree(os.environ["SCRIBE_DOCS_DIR"], ignore_errors=True)
+        shutil.rmtree(Path(os.environ["VENTURES_SHOP_FILE"]).parent, ignore_errors=True)
+        shutil.rmtree(os.environ["IMAGES_DIR"], ignore_errors=True)
 
 
 @pytest.fixture

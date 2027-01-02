@@ -7,10 +7,13 @@ again and commit the file:
 
     PAGE_ANSWERS=write python -m pytest tests/test_page_answers.py
 """
+import base64
 import json
 import os
 import re
+import struct
 import uuid
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,6 +21,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 
+from src import images
 from src.llm import ProviderError
 
 DASHBOARD = Path(__file__).parent.parent / "src" / "dashboard"
@@ -26,14 +30,14 @@ WRITE = os.environ.get("PAGE_ANSWERS") == "write"
 # What the pages read. {id} is the first project's, or the idea's (url())
 READS = """/auth/me /api/dashboard/summary /api/projects /api/projects/{id} /api/projects/{id}/notes
 /api/projects/{id}/tasks /api/projects/{id}/changes /api/tasks /api/ideas /api/ideas/{id}/score /api/ideas/{id}/spec
-/api/ideas/{id}/spec/versions/{id} /api/ideas/{id}/repo /api/idea-gates /api/events
+/api/ideas/{id}/spec/versions/{id} /api/ideas/{id}/repo /api/idea-gates /api/workflow /api/events
 /api/approvals /api/approvals/levels /api/control /api/change-requests /api/costs
 /api/costs/claude-code /api/costs/local-work /api/costs/watchdog /api/ledger /api/ledger/purchases
 /api/decisions /api/findings
-/api/findings/check /api/findings/daily /api/friction /api/integrations /api/kill-scores /api/prompts
-/api/prototype-scores /api/reports
-/api/reuse /api/scout/reports /api/scout/scans /api/gpu /api/machine/now /api/machine/agent /api/machine/modes
-/api/ventures /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/machine/fans
+/api/findings/check /api/findings/daily /api/friction /api/images /api/integrations /api/kill-scores
+/api/prompts /api/prototype-scores /api/reports
+/api/reuse /api/scout/reports /api/scout/scans /api/nexus /api/gpu /api/machine/now /api/machine/agent
+/api/machine/modes /api/ventures /api/ventures/shop /api/machine/rules /api/machine/alerts /api/machine/history /api/machine/power /api/machine/fans
 /api/weekly/reviews""".split()
 NEEDED = {"/api/machine/history": {"sensor": "gpu0.temp_c", "hours": 24}, "/api/reports": {"period": "week"}}
 
@@ -101,6 +105,7 @@ async def made_up(client, db) -> dict[str, str]:
             source="sentry", project_key="EXS", ref="sentry example/1", type="bug-fix", severity="high",
             title="A made-up error on the checkout page", rationale="It happened 12 times.",
             signals=["12 events in 24 hours"], suggested_action="Look at the made-up stack trace.")])
+    from src import approvals
     from src.ventures import drafts
     async with AsyncSessionLocal() as session:
         for kind, subject, said in (
@@ -110,6 +115,29 @@ async def made_up(client, db) -> dict[str, str]:
                 role="cmo", kind=kind, where="A made-up place", subject=subject, text=said,
                 why="It is live.", sources=[drafts.Source(label="Its own description", text="Sells made-up things")]),
                 await session.get(Project, uuid.UUID(first["id"])))
+        # One he approved that is in Listmonk as a draft
+        issue = await drafts.file(session, drafts.Draft(
+            role="cmo", kind="newsletter", where="Listmonk, for the list “Example Shop news”", subject="Two new made-up things",
+            text="Two things are new.\n\n## [A made-up lamp](https://shop.example.com/lamp)\n\nIt lights a made-up room.",
+            sources=[drafts.Source(label="Published Jan 1", text="A made-up lamp", url="https://shop.example.com/lamp")]),
+            await session.get(Project, uuid.UUID(first["id"])))
+        await approvals.approve(session, issue, "made-up", "dashboard")
+        drafts.hand(issue, drafts.Handed(words="In Listmonk, as a draft campaign",
+                                         url="https://lists.example.com/admin/campaigns/1"))
+        await session.commit()
+    from src.ventures import shop
+    res = await client.put("/api/ventures/shop/facts", json={
+        "machines": "", "more": "",
+        "name": "Example Machine Works", "work": "Made-up brackets", "area": "Exampleville",
+        "signature": "Example Owner"})
+    assert res.status_code == 200, res.text
+    asked = shop.Ask(kind="reply", theirs="Hi, could you make one made-up bracket?")
+    async with AsyncSessionLocal() as session:
+        await drafts.file(session, drafts.Draft(
+            role="cro", kind="reply", where="To them. You send it yourself: APEX has no address of theirs",
+            text="Hi,\n\nThanks for your message. The price is [fill in: the price].\n\nExample Owner",
+            why="You asked for a reply to their message.",
+            sources=[drafts.Source(label="What they wrote", text=asked.theirs)], details={"ask": asked.model_dump()}))
     from src.events import emit
     from src.scout import scans
     from src.scout.scan_rules import Claim, Place, Rival, RivalPage, Scan
@@ -138,6 +166,21 @@ async def made_up(client, db) -> dict[str, str]:
         for sensor, value in (("gpu0.temp_c", 52 + minutes % 40 / 10), ("cpu.util_pct", 21 + minutes % 30)):
             await db.execute("insert into machine_readings (taken_at, source, sensor, value) values "
                              "(now() - make_interval(mins => $1), 'linux', $2, $3)", minutes, sensor, value)
+    # A change request at each of Forge's steps, for the Workflow page. The merged one runs on Railway
+    for text, values in (("Show the delivery day", "status = 'building'"),
+                         ("Keep the cart for a week", "status = 'review', pr_number = 13"),
+                         ("Say when something is sold out", "status = 'merged', pr_number = 12, finished_at = now()")):
+        asked = await post("/api/change-requests", project="EXS", text=text)
+        await db.execute(f"update change_requests set {values} where key = $1", asked["key"])
+    await db.execute("update change_requests set pr_url = 'https://github.com/example/shop/pull/' || pr_number "
+                     "where pr_number is not null")
+    await db.execute("insert into service_reads (id, project_id, source, target, name, health, status, checked_at, "
+                     "ok_at, facts) values (gen_random_uuid(), $1, 'railway', 'example', 'shop', 'good', 'SUCCESS', "
+                     "now(), now(), $2)", first["id"], json.dumps([{
+                         "label": "Live", "value": "SUCCESS aaaaaaa Say when something is sold out (#12)",
+                         "at": datetime.now(timezone.utc).isoformat()}]))
+    await db.execute("insert into jobs_registry (id, apscheduler_id, name, last_run, last_result) values "
+                     "(gen_random_uuid(), 'heartbeat', 'Scheduler heartbeat', now(), 'ok')")
     await fans(db)
     await db.execute("update projects set owner = 'Example Owner'")
     # The pages are pictured as if every time in the answers had passed
@@ -178,21 +221,72 @@ async def fans(db):
                 advice | {"id": str(uuid.uuid4()), "profile": "high_performance", "state": "open"}]}))
 
 
+def landscape(width: int, height: int) -> bytes:
+    """A made-up picture: a sun over two hills, as a small PNG."""
+    def at(x: int, y: int) -> bytes:
+        across, down = x / width, y / height
+        if down > 0.7 + 0.5 * (across - 0.3) ** 2:
+            return b"\x3b\x7a\x57"
+        if down > 0.5 + 0.9 * (across - 0.8) ** 2:
+            return b"\x6a\xa8\x7c"
+        if (x - width * 0.3) ** 2 + (y - height * 0.3) ** 2 < (min(width, height) * 0.12) ** 2:
+            return b"\xff\xd1\x66"
+        return b"\x9c\xd0\xee"
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + b"".join(at(x, y) for x in range(width)) for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+def made_up_images(store: images.Store, project_id: str) -> None:
+    """Three that were made, each in another shape, and one that wasn't."""
+    now = datetime.now(timezone.utc)
+    for number, (shape, prompt, project, error) in enumerate((
+            ("square", "A made-up lake at sunrise, soft light, no people", project_id, None),
+            ("wide", "Two green hills under a clear sky, wide view for the top of a made-up page, with room on "
+                     "the right for a headline, calm colours, early morning, a little fog in the valley", project_id, None),
+            ("portrait", "A tall made-up poster of the hills", None, None),
+            ("landscape", "A made-up market with a hundred stalls", project_id,
+             "The graphics card ran out of memory"))):
+        at = (now - timedelta(minutes=5 + 25 * number)).isoformat()
+        picture = images.Picture(
+            id=f"00000000-0000-4000-8000-00000000000{number}", prompt=prompt, shape=shape, created_at=at,
+            seed=number, requested_by="made-up", project_id=project, tries=1)
+        if error:
+            picture.status, picture.error = images.FAILED, error
+            store.save(picture)
+            continue
+        picture.status, picture.made_at, picture.seconds = images.MADE, at, 9.5
+        small = landscape(picture.size[0] // 8, picture.size[1] // 8)
+        store.keep(picture, small, small)
+
+
 @pytest.fixture
-async def answers(client, db):
+async def answers(app, client, db, tmp_path):
     if not WRITE:
         return json.loads(KEPT.read_text())
     ids, found = await made_up(client, db), {}
+    maker = images.Maker(images.Store(tmp_path / "images"))
+    made_up_images(maker.store, ids["project"])
+    app.dependency_overrides[images.get_maker] = lambda: maker
     for path in READS:
         res = await client.get(url(path, ids), params=NEEDED.get(path))
         assert res.status_code == 200, (path, res.text)
         found[path] = res.json()
+    pictures = {}
+    for image in found["/api/images"]["images"]:
+        if image["status"] == images.MADE:
+            path = f"/api/images/{image['id']}/file"
+            pictures[path] = base64.b64encode((await client.get(path)).content).decode()
+    del app.dependency_overrides[images.get_maker]
     # As on a PC where it runs: an error on the page would read as a broken page
     found["/api/machine/agent"].update(reachable=True, version="1.0.0", error=None, choices={
         "fan_config": ["normal", "quiet"], "rgb_profile": ["normal", "off"]})
+    found["/api/images"]["on"] = True
     found["/api/costs/claude-code"]["logs_state"]["folders"] = ["/home/example/.claude/projects"]
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    kept = {"made_up_at": now, "answers": found}
+    kept = {"made_up_at": now, "answers": found, "pictures": pictures}
     KEPT.write_text(json.dumps(kept, indent=1, ensure_ascii=False) + "\n")
     return kept
 
@@ -246,13 +340,22 @@ async def test_every_page_has_its_answers(answers):
     assert len(asked) > 25 and not asked - set(answers["answers"]), "Add them to READS above"
 
 
+def test_there_is_a_picture_for_every_made_image():
+    kept = json.loads(KEPT.read_text())
+    shown = kept["answers"]["/api/images"]["images"]
+    assert {i["status"] for i in shown} == {images.MADE, images.FAILED}
+    assert set(kept["pictures"]) == {f"/api/images/{i['id']}/file" for i in shown if i["status"] == images.MADE}
+    assert all(base64.b64decode(p, validate=True).startswith(b"\x89PNG") for p in kept["pictures"].values())
+
+
 def test_they_hold_no_error():
     def errors(value):
         if isinstance(value, dict):
             return [item for name, item in value.items() if name in ("error", "last_error") and item] \
                 + [e for item in value.values() for e in errors(item)]
         return [e for item in value for e in errors(item)] if isinstance(value, list) else []
-    assert errors(json.loads(KEPT.read_text())) == []
+    # But for the one image that is there to show how a failed one looks
+    assert errors(json.loads(KEPT.read_text())) == ["The graphics card ran out of memory"]
 
 
 def test_nothing_in_them_is_real():
